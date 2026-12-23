@@ -1,0 +1,47 @@
+/// Unix sockets, as a service that a [[Radio]] can be built on: `std.sys.Unix` is not shareable, and
+/// has no way to listen where only this user can connect.
+namespace pocket
+
+pub shareable service UnixSockets {
+    fn dial(path: str) -> std.os.Fd from {} fails { std.sys.IoError };
+    /// Listens at `path`, which appears there only once it is readable by this user alone.
+    fn listen(path: str) -> std.os.Fd from {} fails { std.sys.IoError };
+    /// Lets in a client, or fails `WouldBlock`.
+    fn accept(listener: std.os.Fd) -> std.os.Fd from {} fails { std.sys.IoError };
+}
+
+pub shareable extern service FileModes { fn chmod(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "chmod" }
+
+priv const OWNER_ONLY: u32 = 0o600
+
+priv const LISTEN_BACKLOG: i32 = 128
+
+/// `path` as C wants it, with a zero at the end.
+priv fn c_path(path: str) -> Vec<u8> {
+    let bytes = std.bytes.of_str(path)
+    bytes.push(0)
+    bytes
+}
+
+pub layer UnixSockets.Live: UnixSockets needs { std.os.Libc, FileModes, std.sys.Fs } {
+    fn dial(path: str) -> std.os.Fd fails { std.sys.IoError } { std.os.unix_connect(path) catch { std.os.Errno { code } => fail std.sys.io_of(code, path) } }
+    fn listen(path: str) -> std.os.Fd fails { std.sys.IoError } {
+        // Short, as the path of a Unix socket has to be.
+        let (pid, _) = std.sys.Fs.temp_seed(path)
+        let unprotected = std.path.join(parent_folder(path), ".$pid")
+        remove_quietly(unprotected)
+        let listener = std.os.unix_listen(unprotected, LISTEN_BACKLOG) catch { std.os.Errno { code } => fail std.sys.io_of(code, unprotected) }
+        let protected: Option<std.sys.IoError> = try {
+            let _ = FileModes.chmod(c_path(unprotected), OWNER_ONLY) catch { std.os.Errno { code } => fail std.sys.io_of(code, unprotected) }
+            std.sys.Fs.rename(unprotected, path)?
+            .None
+        } catch { e => .Some(e) }
+        if protected is .Some(error) {
+            remove_quietly(unprotected)
+            close_quietly(move listener)
+            fail error
+        }
+        listener
+    }
+    fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { std.os.unix_accept(listener) catch { std.os.Errno { code } => fail std.sys.io_of(code, "") } }
+}

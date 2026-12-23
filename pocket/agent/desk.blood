@@ -1,0 +1,218 @@
+/// Where the agent and everyone else meet.
+///
+/// The agent runs on one task and shares nothing: what others ask of it waits in an inbox, and what
+/// it knows is published here for them to read. [[AgentDesk]] is the agent's side, [[AgentWatch]] a
+/// front end's, and [[AgentDoor]] the side of whoever lets other processes in.
+namespace pocket
+
+/// Clients are numbered from here; the agent keeps lower numbers for itself.
+pub const FIRST_CLIENT: u64 = 100
+
+/// Something for the agent to do.
+pub enum ToAgent {
+    Ask { control: Control }
+    /// Let go of the device until `LeaseOver` with the same number.
+    Lease { id: u64 }
+    LeaseOver { id: u64 }
+    /// A client wants to share the connection, under a number of its own.
+    Open { client: u64 }
+    /// A client's command to the device.
+    Write { client: u64, payload: str }
+    /// A client wants the device to itself, which it keeps until it leaves.
+    Turn { client: u64 }
+    Leave { client: u64 }
+}
+
+/// Something for a client that shares the connection.
+@derive(Eq, Show)
+pub enum ToClient {
+    /// The answer to `Open`.
+    Opened { error: Option<str> }
+    /// The answer to `Write`.
+    Written { error: Option<str> }
+    /// The answer to `Turn`.
+    Turned { error: Option<str> }
+    /// What the device sent.
+    Event { event: LinkEvent }
+}
+
+pub struct Posted { pub client: u64, pub message: ToClient }
+
+/// The agent's side.
+pub shareable service AgentDesk {
+    /// The next thing to do, waiting for one until `deadline`.
+    fn next(deadline: u64) -> Option<ToAgent>;
+    /// Makes known what the agent knows, and the device as it advertised while it is connected.
+    fn publish(status: AgentStatus, advertisement: Option<Advertisement>, address: str);
+    /// Tells of something that happened.
+    fn tell(move event: AgentEvent);
+    fn send(client: u64, move message: ToClient);
+    /// Whether downloaded recordings are to be deleted from the device, as last asked.
+    fn deletes_after() -> bool;
+    /// Says that the agent has quit.
+    fn close();
+}
+
+/// The side of whoever lets clients in.
+pub shareable service AgentDoor {
+    fn post(move message: ToAgent);
+    /// Everything posted to clients since the last call, in order.
+    fn collect() -> Vec<Posted>;
+    /// The device as it advertised, while it is connected, if its address is `address`.
+    fn connected_device(address: Option<str>) -> Option<Advertisement>;
+    /// Whether the agent looks after the device at `address`, connected or not.
+    fn is_device(address: str) -> bool;
+    /// The agent has quit.
+    fn is_closed() -> bool;
+}
+
+/// Tells whoever serves clients that there is something new at the desk.
+pub shareable service Doorbell { fn ring(); }
+
+/// For an agent without clients.
+pub layer Doorbell.Quiet: Doorbell { fn ring() {} }
+
+/// Events kept for a front end that is slow to read them.
+priv const EVENTS_KEPT: u64 = 256
+
+priv struct DeskState {
+    status: AgentStatus
+    delete_after: bool
+    version: u64 = 0
+    events: std.VecDeque<AgentEvent> = std.VecDeque.new()
+    /// The number of the first event in `events`.
+    first_event: u64 = 0
+    advertisement: Option<Advertisement> = .None
+    address: str = ""
+    posted: Vec<Posted> = []
+    closed: bool = false
+}
+
+priv fn desk_state(delete_after: bool) -> std.sync.Shared<std.sync.Mutex<DeskState>> {
+    std.sync.Shared.new_mutex<DeskState>(DeskState { status: AgentStatus { delete_after }, delete_after })
+}
+
+/// Whether the agent should give up finding or connecting to the device for this.
+priv fn ends_connecting(message: ToAgent) -> bool {
+    match message {
+        .Ask { control } => control is .Release | .Quit | .DownloadOverWifi | .StopWifi
+        .Lease { .. } => true
+        _ => false
+    }
+}
+
+priv fn close_inbox(move inbox: std.sync.Channel<ToAgent>) { let _ = std.sync.Channel.into_vec(move inbox) }
+
+/// The desk of one agent. With `poll`, waits look again that often on [[std.sys.Clock]] instead of
+/// sleeping until something comes, for a clock that is not real.
+pub layer AgentDesk.Live(delete_after: bool, poll: Option<u64>): AgentDesk, AgentWatch, AgentDoor needs { Radio, Doorbell, std.sys.Clock } {
+    let inbox: std.sync.Channel<ToAgent> = std.sync.Channel.unbounded<ToAgent>()
+    defer close_inbox(move inbox)
+    let state: std.sync.Shared<std.sync.Mutex<DeskState>> = desk_state(delete_after)
+
+    fn next(deadline: u64) -> Option<ToAgent> {
+        while true {
+            let taken: Option<ToAgent> = match inbox.try_recv() { .Ok(message) => .Some(move message), .Err(_) => .None }
+            if taken is .Some(_) { return move taken }
+            let now = std.sys.Clock.now()
+            if now >= deadline { return .None }
+            if poll is .Some(step) { pause(std.num.min<u64>(step, deadline - now)) } else {
+                let received: Option<ToAgent> = match inbox.recv_timeout(deadline - now) { .Ok(message) => .Some(move message), .Err(_) => .None }
+                if received is .Some(_) { return move received }
+            }
+        }
+        .None
+    }
+    fn publish(status: AgentStatus, advertisement: Option<Advertisement>, address: str) {
+        let news = std.sync.Shared.with_mutex<DeskState, bool>(state, { (mut s: DeskState) -> bool =>
+            let shown = status.clone()
+            shown.delete_after = s.delete_after
+            let news = s.status != shown || s.advertisement != advertisement
+            if news {
+                s.status = move shown
+                s.advertisement = advertisement.clone()
+                s.version += 1
+            }
+            s.address = address.clone()
+            news
+        })
+        if news { Doorbell.ring() }
+    }
+    fn tell(move event: AgentEvent) {
+        let slot: Option<AgentEvent> = .Some(move event)
+        std.sync.Shared.with_mutex<DeskState, ()>(state, { (mut s: DeskState) -> () =>
+            if s.events.len() == EVENTS_KEPT {
+                let _ = s.events.pop_front()
+                s.first_event += 1
+            }
+            if std.Option.take(mut slot) is .Some(told) { s.events.push_back(move told) }
+            s.version += 1
+        })
+        Doorbell.ring()
+    }
+    fn send(client: u64, move message: ToClient) {
+        let slot: Option<ToClient> = .Some(move message)
+        std.sync.Shared.with_mutex<DeskState, ()>(state, { (mut s: DeskState) -> () => if std.Option.take(mut slot) is .Some(posted) { s.posted.push(Posted { client, message: move posted }) } })
+        Doorbell.ring()
+    }
+    fn deletes_after() -> bool { std.sync.Shared.with_mutex<DeskState, bool>(state, { (mut s: DeskState) -> bool => s.delete_after }) }
+
+    fn close() {
+        std.sync.Shared.with_mutex<DeskState, ()>(state, { (mut s: DeskState) -> () =>
+            s.closed = true
+            s.version += 1
+        })
+        Doorbell.ring()
+    }
+
+    fn status() -> AgentStatus { std.sync.Shared.with_mutex<DeskState, AgentStatus>(state, { (mut s: DeskState) -> AgentStatus => s.status.clone() }) }
+    fn version() -> u64 { std.sync.Shared.with_mutex<DeskState, u64>(state, { (mut s: DeskState) -> u64 => s.version }) }
+    fn events_from(mark: u64) -> (Vec<AgentEvent>, u64) {
+        std.sync.Shared.with_mutex<DeskState, (Vec<AgentEvent>, u64)>(state, { (mut s: DeskState) -> (Vec<AgentEvent>, u64) =>
+            let events: Vec<AgentEvent> = []
+            let end = s.first_event + s.events.len()
+            let at = std.num.max<u64>(mark, s.first_event)
+            while at < end {
+                if s.events.get(at - s.first_event) is .Some(event) { events.push(event.to_owned()) }
+                at += 1
+            }
+            (move events, end)
+        })
+    }
+    fn ask(control: Control) {
+        if control is .DeleteAfter { on } {
+            std.sync.Shared.with_mutex<DeskState, ()>(state, { (mut s: DeskState) -> () =>
+                s.delete_after = on
+                s.status.delete_after = on
+                s.version += 1
+            })
+            Doorbell.ring()
+        } else {
+            let message: ToAgent = .Ask { control: control.clone() }
+            let give_up = ends_connecting(message)
+            let _ = inbox.try_send(move message)
+            Radio.interrupt(give_up)
+        }
+    }
+
+    fn post(move message: ToAgent) {
+        let give_up = ends_connecting(message)
+        let _ = inbox.try_send(move message)
+        Radio.interrupt(give_up)
+    }
+    fn collect() -> Vec<Posted> {
+        std.sync.Shared.with_mutex<DeskState, Vec<Posted>>(state, { (mut s: DeskState) -> Vec<Posted> =>
+            let posted: Vec<Posted> = []
+            std.mem.swap(mut posted, mut s.posted)
+            posted
+        })
+    }
+    fn connected_device(address: Option<str>) -> Option<Advertisement> {
+        std.sync.Shared.with_mutex<DeskState, Option<Advertisement>>(state, { (mut s: DeskState) -> Option<Advertisement> =>
+            let asked = address ?? s.address
+            if same_address(asked, s.address) { s.advertisement.clone() } else { .None }
+        })
+    }
+    fn is_device(address: str) -> bool { std.sync.Shared.with_mutex<DeskState, bool>(state, { (mut s: DeskState) -> bool => s.address.is_empty() || same_address(address, s.address) }) }
+    fn is_closed() -> bool { std.sync.Shared.with_mutex<DeskState, bool>(state, { (mut s: DeskState) -> bool => s.closed }) }
+}

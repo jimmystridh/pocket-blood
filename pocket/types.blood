@@ -1,0 +1,302 @@
+/// The values the protocol deals in: recording names, session keys, firmware versions,
+/// device status.
+namespace pocket
+
+/// True if `value` can be used as a single path component: letters, digits, `.`, `_` and `-`,
+/// and not `.` or `..`.
+///
+/// Recording dates and names become folders and files on disk, and the device is not a trusted
+/// input: a malfunctioning or spoofed peer could list `../` as a name.
+pub fn is_safe_id(value: str) -> bool {
+    if value.len() == 0 || value == "." || value == ".." { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !is_ascii_alphanumeric(b) && b != '.' && b != '_' && b != '-' { return false }
+    }
+    true
+}
+
+pub fn is_ascii_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+pub fn is_ascii_alphanumeric(b: u8) -> bool { is_ascii_digit(b) || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') }
+
+/// Identifies one recording on the device: the date folder it is listed under (`2026-03-28`,
+/// the UTC date of the device's clock) and its name within it, usually its UTC start time as
+/// `YYYYMMDDHHmmss`, sometimes `PH` + `YYMMDDHHmmss`. Both are safe path components.
+@derive(Eq, Hash, std.Json)
+pub struct RecordingId { pub date: str, pub name: str }
+
+impl std.Show for RecordingId {
+    fn show(id: Self, mut s: str) { s.push("${id.date}/${id.name}") }
+}
+
+/// Validates a date folder's name with [[is_safe_id]].
+pub fn check_date(date: str) -> str fails { Error } {
+    if is_safe_id(date) { date.clone() } else { fail .Invalid { what: "recording date", value: date.clone() } }
+}
+
+/// Validates a recording's name with [[is_safe_id]].
+pub fn check_name(name: str) -> str fails { Error } {
+    if is_safe_id(name) { name.clone() } else { fail .Invalid { what: "recording name", value: name.clone() } }
+}
+
+pub fn RecordingId.parse(date: str, name: str) -> RecordingId fails { Error } {
+    RecordingId { date: check_date(date)?, name: check_name(name)? }
+}
+
+/// The file name a download is saved under, `<name>.mp3`.
+pub fn RecordingId.file_name(id: RecordingId) -> str { "${id.name}.mp3" }
+
+/// The start time as `YYYYMMDDHHmmss`, used to sort; `PH` names are read as the time they
+/// carry, not compared as text.
+priv fn time_key(name: str) -> str {
+    if name.starts_with("PH") { "20${name[2..]}" } else { name.clone() }
+}
+
+/// The order recordings were made in: by date, then by start time.
+pub fn RecordingId.chronological_cmp(a: RecordingId, b: RecordingId) -> Ordering {
+    match std.text.cmp(a.date, b.date) {
+        .Equal => std.text.cmp(time_key(a.name), time_key(b.name))
+        .Less => .Less
+        .Greater => .Greater
+    }
+}
+
+/// The UTC start time a recording's name carries, if it has the device's form:
+/// `YYYYMMDDHHmmss` (conversation mode) or `PH` + `YYMMDDHHmmss` (call mode).
+pub fn name_started_at(name: str) -> Option<std.time.Timestamp> {
+    let digits = time_key(name)
+    if digits.len() != 14 || !all_digits(digits) { return .None }
+    let iso = "${digits[0..4]}-${digits[4..6]}-${digits[6..8]}T${digits[8..10]}:${digits[10..12]}:${digits[12..14]}Z"
+    try { .Some(std.time.parse_rfc3339(iso)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// The date folder the device lists a recording of this name under: the UTC date of its start.
+pub fn name_date(name: str) -> Option<str> {
+    match name_started_at(name) {
+        .Some(at) => .Some(std.time.format_date(std.time.utc(at).date))
+        .None => .None
+    }
+}
+
+pub fn all_digits(text: view str) -> bool {
+    for i in 0..text.len() { if !is_ascii_digit(text.byte(i)) { return false } }
+    true
+}
+
+/// A recording as the device lists it. `duration_s` is 0 when the device did not say, or when
+/// the recording was named by hand rather than listed.
+@derive(Eq, Hash, std.Json)
+pub struct Recording { pub id: RecordingId, pub duration_s: u32 = 0 }
+
+/// The approximate size of the file, from the duration at 32 kbps.
+pub fn Recording.estimated_bytes(r: Recording) -> u64 { r.duration_s.to_u64() * BYTES_PER_SECOND }
+
+/// The duration as `MmSSs`, e.g. `1m05s`.
+pub fn Recording.duration_label(r: Recording) -> str { "${r.duration_s / 60}m${two_digits(r.duration_s % 60)}s" }
+
+pub fn two_digits(n: u32) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+impl std.Show for Recording {
+    fn show(r: Self, mut s: str) {
+        s.push("${r.id} (${r.duration_label()}, ~${group_thousands(r.estimated_bytes())} bytes)")
+    }
+}
+
+/// Sorts recordings in the order they were made, whatever order the device listed them in.
+pub fn sort_chronologically(mut recordings: Vec<Recording>) {
+    recordings.sort_by(|a, b| a.id.chronological_cmp(b.id))
+}
+
+/// `1234567` as `1,234,567`.
+pub fn group_thousands(value: u64) -> str {
+    let digits = "$value"
+    let out = std.text.with_capacity(digits.len() + digits.len() / 3)
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push_byte(digits.byte(i))
+    }
+    out
+}
+
+/// The secret that authenticates a BLE connection.
+///
+/// After a hardware reset the device takes the first key it is sent and refuses every other
+/// one. Its first 8 characters are also the password of the device's WiFi access point.
+/// `Show` never reveals it; use [[SessionKey.expose]] where the value itself is needed.
+@derive(Eq)
+pub struct SessionKey { priv text: str }
+
+impl std.Show for SessionKey {
+    fn show(_k: Self, mut s: str) { s.push("****") }
+}
+
+/// The characters of keys made by [[SessionKey.generate]] and the vendor app.
+priv const KEY_ALPHABET: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+
+/// The length of a key made by the vendor app or by [[SessionKey.generate]].
+pub const KEY_LEN: u64 = 16
+
+/// Accepts any non-empty key of printable ASCII without `&`, which would split the command it
+/// is sent in. [[SessionKey.is_canonical]] checks the usual form.
+pub fn SessionKey.parse(value: str) -> SessionKey fails { Error } {
+    let valid = value.len() > 0
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 33 || b > 126 || b == '&' { valid = false }
+    }
+    if !valid { fail .Invalid { what: "session key", value: "(hidden)" } }
+    SessionKey { text: value.clone() }
+}
+
+/// A new random 16-character key of capital letters and digits, for pairing.
+pub fn SessionKey.generate() -> SessionKey needs { std.sys.Random } fails { Error } {
+    let text = ""
+    while text.len() < KEY_LEN {
+        let bytes = std.sys.Random.bytes(32) catch { std.os.Errno { code } => fail io_error("reading random bytes", std.sys.io_of(code, "")) }
+        for b in bytes {
+            // 252 is the largest multiple of 36 a byte holds: rejecting the rest keeps it unbiased.
+            if b < 252 && text.len() < KEY_LEN { text.push_byte(KEY_ALPHABET.byte((b % 36).to_u64())) }
+        }
+    }
+    SessionKey { text }
+}
+
+/// True for 16 ASCII letters and digits, the form the vendor app uses.
+pub fn SessionKey.is_canonical(k: SessionKey) -> bool {
+    if k.text.len() != KEY_LEN { return false }
+    for i in 0..k.text.len() { if !is_ascii_alphanumeric(k.text.byte(i)) { return false } }
+    true
+}
+
+/// The password of the device's WiFi access point: the first 8 characters.
+pub fn SessionKey.wifi_password(k: SessionKey) -> str { k.text[0..std.num.min<u64>(k.text.len(), 8)] }
+
+/// The key itself.
+pub fn SessionKey.expose(k: SessionKey) -> str { k.text.clone() }
+
+/// A firmware version as the device reports it, e.g. `1.8.9`.
+@derive(Eq, Hash)
+pub struct Firmware { pub version: str }
+
+impl std.Show for Firmware {
+    fn show(f: Self, mut s: str) { s.push(f.version) }
+}
+
+/// How well a firmware line is known to work.
+@derive(Copy, Eq, Show)
+pub enum FirmwareSupport {
+    /// 1.7 and 1.8: everything works, WiFi transfer included.
+    Full
+    /// 1.3: BLE works (slowly); WiFi transfer has not been tried.
+    BleOnly
+    /// Anything else has not been tested.
+    Untested
+}
+
+/// Transfer connections a session of the access point serves on firmware not listed in
+/// [[Firmware.files_per_ap_session]]: one works everywhere, at the cost of an AP restart per
+/// file.
+pub const DEFAULT_FILES_PER_AP_SESSION: u64 = 1
+
+pub fn Firmware.new(version: str) -> Firmware { Firmware { version: version.trim() } }
+
+/// `major.minor`, e.g. `1.8` for `1.8.9`.
+pub fn Firmware.line(f: Firmware) -> str {
+    let from: u64 = 0
+    while from < f.version.len() && (f.version.byte(from) == 'v' || f.version.byte(from) == 'V') { from += 1 }
+    let dots: u64 = 0
+    for i in from..f.version.len() {
+        if f.version.byte(i) == '.' {
+            dots += 1
+            if dots == 2 { return f.version[from..i] }
+        }
+    }
+    f.version[from..]
+}
+
+/// True on 1.7 and 1.8, where the WiFi transfer was decoded and confirmed.
+pub fn Firmware.wifi_transfer_known(f: Firmware) -> bool { f.support() == .Full }
+
+/// Transfer connections the device serves per access point session: two on 1.8 (then the port
+/// stops listening), one on 1.7 (it resets the second).
+pub fn Firmware.files_per_ap_session(f: Firmware) -> u64 { if f.line() == "1.8" { 2 } else { DEFAULT_FILES_PER_AP_SESSION } }
+
+pub fn Firmware.support(f: Firmware) -> FirmwareSupport {
+    let line = f.line()
+    if line == "1.7" || line == "1.8" { .Full } else if line == "1.3" { .BleOnly } else { .Untested }
+}
+
+/// Storage on the device, in MB, from `MCU&SPA&<free>&<total>`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Storage { pub free_mb: u64, pub total_mb: u64 }
+
+pub fn Storage.used_mb(s: Storage) -> u64 { s.total_mb.saturating_sub(s.free_mb) }
+
+/// Space in use, whole percent.
+pub fn Storage.used_percent(s: Storage) -> u64 { if s.total_mb == 0 { 0 } else { s.used_mb() * 100 / s.total_mb } }
+
+/// What the device is doing, from `MCU&STE&<n>`.
+@derive(Copy, Eq)
+pub enum DeviceState { Idle, Recording, Paused, Unknown { code: i64 } }
+
+pub fn DeviceState.from_code(code: i64) -> DeviceState {
+    if code == 0 { .Idle } else if code == 1 { .Recording } else if code == 2 { .Paused } else { .Unknown { code } }
+}
+
+/// True while a recording is under way, paused or not.
+pub fn DeviceState.is_recording(s: DeviceState) -> bool { s is .Recording | .Paused }
+
+impl std.Show for DeviceState {
+    fn show(state: Self, mut s: str) {
+        match state {
+            .Idle => s.push("Idle")
+            .Recording => s.push("Recording")
+            .Paused => s.push("Paused")
+            .Unknown { code } => s.push("Unknown ($code)")
+        }
+    }
+}
+
+/// The side switch's position, from `MCU&REC&<position>`. It decides how a recording is named:
+/// `YYYYMMDDHHmmss` in conversation mode, `PH` + `YYMMDDHHmmss` in call mode.
+@derive(Eq, Hash)
+pub enum Mode { Conversation, Call, Other { code: str } }
+
+pub fn Mode.from_code(code: str) -> Mode {
+    if code == "CON" { .Conversation } else if code == "CALL" { .Call } else { .Other { code: code.clone() } }
+}
+
+/// The position as the device names it.
+pub fn Mode.code(m: Mode) -> str {
+    match m { .Conversation => "CON", .Call => "CALL", .Other { code } => code.clone() }
+}
+
+impl std.Show for Mode {
+    fn show(m: Self, mut s: str) {
+        match m {
+            .Conversation => s.push("conversation")
+            .Call => s.push("call")
+            .Other { code } => s.push("unknown ($code)")
+        }
+    }
+}
+
+/// A device seen advertising. Its address is a CoreBluetooth UUID on macOS; `rssi` is the
+/// signal strength in dBm.
+@derive(Eq, Show, std.Json)
+pub struct Advertisement { pub address: str, pub name: Option<str>, pub rssi: Option<i16> }
+
+/// True if its name looks like a Pocket's.
+pub fn Advertisement.is_likely_pocket(a: Advertisement) -> bool {
+    if a.name is .Some(name) { is_pocket_name(name) } else { false }
+}
+
+/// True if a device name looks like a Pocket recorder's (`PKT01…`, `PKT02…` or one containing
+/// "pocket").
+pub fn is_pocket_name(name: str) -> bool {
+    let lower = ascii_lower(name)
+    lower.contains(ascii_lower(DEVICE_NAME_PREFIX)) || lower.contains("pkt02") || lower.contains("pocket")
+}
+
+/// True if two device addresses name the same device (they compare case-insensitively).
+pub fn same_address(a: str, b: str) -> bool { ascii_lower(a) == ascii_lower(b) }

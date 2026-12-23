@@ -1,0 +1,280 @@
+/// Saving, locking and repairing recordings, on the real file system in a temporary folder.
+namespace pocket
+
+pub fn test_recording(duration_s: u32) -> Recording fails { Error } { Recording { id: RecordingId.parse("2026-12-01", "PH261201090000")?, duration_s } }
+
+priv fn bytes(text: str) -> Vec<u8> { std.bytes.of_str(text) }
+
+test "a recording is saved under its date with a sidecar" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, std.Log.Null } {
+        let dir = std.r#test.TempDir.with_prefix("pocket")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = Store { root: std.path.join(dir.path(), "Pocket Recordings") }
+        let saved = store.save(test_recording(30)?, bytes("audio"), true, .Ble)?
+        assert saved.path == "${store.root}/2026-12-01/PH261201090000.mp3"
+        assert std.sys.Fs.read(saved.path)? == bytes("audio")
+        let sidecar = read_sidecar(saved.path).get()?
+        assert sidecar == saved.sidecar
+        assert sidecar.verified && sidecar.size == 5 && sidecar.duration_s == 30 && sidecar.transport == .Ble
+        assert sidecar.sha256 == sha256_hex(bytes("audio"))
+        let json = std.sys.Fs.read_text(sidecar_path(saved.path))?
+        assert json.starts_with("{\n  \"version\": 1,\n  \"verified\": true,\n  \"size\": 5,\n  \"duration_s\": 30,\n  \"sha256\": \"")
+        assert json.ends_with("\n  \"transport\": \"ble\"\n}\n")
+        assert [e.name.clone() for e in std.sys.Fs.list(parent_folder(saved.path))?] == ["PH261201090000.mp3", "PH261201090000.mp3.json"]
+        assert std.sys.Fs.stat(saved.path)?.mode == std.sys.Fs.stat(sidecar_path(saved.path))?.mode
+        assert !store.needs_download(test_recording(30)?.id) && store.has_complete_copy(test_recording(30)?)
+    }
+}
+
+test "a flat store saves beside the others and finds its copies" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.Log.Null } {
+        let store = Store { root: "/recordings", layout: .Flat }
+        let saved = store.save(test_recording(30)?, bytes("audio"), true, .Ble)?
+        assert saved.path == "/recordings/PH261201090000.mp3"
+        assert std.sys.Fs.exists("/recordings/PH261201090000.mp3.json")?
+        assert !store.needs_download(test_recording(30)?.id) && store.has_complete_copy(test_recording(30)?)
+    }
+}
+
+test "layouts parse from their names" {
+    assert parse_layout("dated")? == .Dated && parse_layout(" Flat ")? == .Flat
+    assert "${Layout.Dated} ${Layout.Flat}" == "dated flat"
+    assert (try { let _ = parse_layout("by-date")?; "" } catch { e => "$e" }) == "invalid layout (dated or flat): \"by-date\""
+}
+
+test "what needs downloading" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.Log.Null } {
+        let store = Store { root: "/recordings" }
+        let recording = test_recording(30)?
+        assert store.needs_download(recording.id)
+        let saved = store.save(recording, bytes("audio"), false, .Ble)?
+        assert store.needs_download(recording.id) && !store.has_complete_copy(recording)
+        std.sys.Fs.remove(saved.path)?
+        assert store.needs_download(recording.id)
+        let _ = store.save(recording, bytes("audio"), true, .Ble)?
+        assert !store.needs_download(recording.id) && store.has_complete_copy(recording)
+        let again = store.save(recording, bytes("aud"), false, .Ble)?
+        assert !(read_sidecar(again.path).get()?).verified
+        assert store.needs_download(recording.id) && !store.has_complete_copy(recording)
+        std.sys.Fs.write(sidecar_path(saved.path), bytes("{"))?
+        assert !store.needs_download(recording.id) && !store.has_complete_copy(recording)
+        std.sys.Fs.remove(sidecar_path(saved.path))?
+        assert !store.needs_download(recording.id) && !store.has_complete_copy(recording)
+    }
+}
+
+test "a copy is complete only if it is what was downloaded and listed" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.Log.Null } {
+        let store = Store { root: "/recordings" }
+        let recording = test_recording(30)?
+        let saved = store.save(recording, bytes("audio"), true, .Ble)?
+        assert !store.has_complete_copy(test_recording(45)?)
+        std.sys.Fs.write(saved.path, bytes("audi"))?
+        assert !store.has_complete_copy(recording)
+        std.sys.Fs.write(saved.path, bytes("AUDIO"))?
+        assert !store.has_complete_copy(recording)
+        std.sys.Fs.remove(saved.path)?
+        assert !store.has_complete_copy(recording) && !store.needs_download(recording.id)
+        let _ = store.save(test_recording(0)?, bytes("audio"), true, .Ble)?
+        assert !store.has_complete_copy(test_recording(0)?)
+        let _ = store.save(recording, [], true, .Ble)?
+        assert !store.has_complete_copy(recording)
+    }
+}
+
+test "a failed write leaves an unverified mark and no part file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, std.Log.Null } {
+        let dir = std.r#test.TempDir.with_prefix("pocket")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = Store { root: dir.path() }
+        let path = store.path_for(test_recording(30)?.id)
+        // A folder in the way makes the rename fail after the sidecar is written.
+        std.sys.Fs.make_dir_all("$path/blocker")?
+        let failed = try { let _ = store.save(test_recording(30)?, bytes("audio"), true, .Ble)?; false } catch { Error.Io { .. } => true, _ => false }
+        assert failed && !(read_sidecar(path).get()?).verified
+        assert !std.sys.Fs.exists("$path.part")?
+    }
+}
+
+test "a sidecar is as readable as its recording" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, std.Log.Null } {
+        let dir = std.r#test.TempDir.with_prefix("pocket")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let saved = Store { root: dir.path() }.save(test_recording(30)?, bytes("audio"), true, .Ble)?
+        assert std.sys.Fs.stat(sidecar_path(saved.path))?.mode & 511 == std.sys.Fs.stat(saved.path)?.mode & 511
+    }
+}
+
+test "a write that fails leaves the file as it was" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("pocket")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/a.mp3"
+        std.sys.Fs.write(path, bytes("original"))?
+        std.sys.Fs.make_dir_all("$path.part")?
+        let failed = try { write_whole(path, bytes("new"))?; false } catch { std.sys.IoError { .. } => true }
+        assert failed && std.sys.Fs.read(path)? == bytes("original")
+    }
+}
+
+test "a sidecar written by the Rust version is read" {
+    let json = "{\n  \"version\": 1,\n  \"verified\": true,\n  \"size\": 5,\n  \"duration_s\": 30,\n  \"sha256\": \"ab\",\n  \"downloaded_at\": \"2026-12-23T11:22:33.123456789Z\",\n  \"transport\": \"wifi\"\n}\n"
+    let sidecar = std.json.decode<Sidecar>(json)?
+    assert sidecar.transport == .Wifi && sidecar.downloaded_at == "2026-12-23T11:22:33.123456789Z"
+    assert std.json.format_pretty(std.json.encode<Sidecar>(sidecar))? == json.trim()
+}
+
+test "SHA-256 of the standard vectors" {
+    assert sha256_hex([]) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert sha256_hex(bytes("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "file names and stems" {
+    assert file_name("/a/b.mp3") == "b.mp3" && file_name("b.mp3") == "b.mp3"
+    assert file_stem("/a/b.mp3") == "b" && file_stem("/a/.hidden") == ".hidden" && file_stem("/a/b.mp3.json") == "b.mp3"
+    assert parent_folder("/a/b.mp3") == "/a" && parent_folder("b.mp3") == "."
+}
+
+/// Who a second attempt on the lock at `path` is told has it, or "" if it got the lock.
+priv fn holder_told(path: str) -> str needs { std.sys.Fs, std.Log } {
+    try {
+        let lock = DeviceLock.acquire(path, "pid 2 (download-all)")?
+        lock.release()
+        ""
+    } catch { Error.Locked { holder } => holder, e => "$e" }
+}
+
+test "a second holder of the device lock is refused and told who has it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, std.Log.Null } {
+        let dir = std.r#test.TempDir.with_prefix("pocket")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/state/device.lock"
+        let first = DeviceLock.acquire(path, "pid 1 (watch)")?
+        assert first.path() == path
+        assert holder_told(path) == "pid 1 (watch)"
+        remove_quietly(holder_path(path))
+        assert holder_told(path) == "unknown"
+        first.release()
+        assert std.sys.Fs.exists(path)? && !std.sys.Fs.exists(holder_path(path))?
+        assert holder_told(path) == ""
+    }
+}
+
+// Repair.
+
+/// Frames as the Pocket writes them; those from `silent_from` on are identical, as in a quiet
+/// passage.
+priv fn frames(count: u64, silent_from: u64, seed: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let state = seed
+    for i in 0..count {
+        if i < silent_from { state = push_frame(mut out, state) } else {
+            out.push_bytes(MP3_FRAME_HEADER)
+            out.push_bytes(Vec.filled(140, 0u8))
+        }
+    }
+    out
+}
+
+/// What a download on firmware 1.8.9 saved before the fix: the last 192 bytes of every full
+/// 4096-byte block twice.
+pub fn with_duplicates(audio: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let from: u64 = 0
+    while from < audio.len() {
+        let end = std.num.min<u64>(from + 4096, audio.len())
+        out.push_bytes(audio[from..end])
+        if end - from == 4096 { out.push_bytes(audio[end - 192..end]) }
+        from = end
+    }
+    out
+}
+
+priv fn clean_audio() -> Vec<u8> { frames(300, 150, 0x2545_f491) }
+
+test "frame lengths" {
+    assert frame_length_at(MP3_FRAME_HEADER, 0) == 144
+    assert frame_length_at([0xff, 0xfb, 0x90, 0xc4], 0) == 417 && frame_length_at([0xff, 0xfb, 0x92, 0xc4], 0) == 418
+    assert frame_length_at([0xff, 0xf3, 0xf8, 0xc4], 0) == 0 && frame_length_at([0, 0xf3, 0x48, 0xc4], 0) == 0 && frame_length_at([0xff, 0xf3, 0x48], 0) == 0
+}
+
+test "duplicates are removed through silence too" {
+    let clean = clean_audio()
+    let repair = remove_duplicates(with_duplicates(clean))
+    assert repair.data == clean && repair.removed == clean.len() / 4096 && repair.unrepaired == 0
+}
+
+test "healthy files and files that are not MP3 are left alone" {
+    for audio in [clean_audio(), frames(200, 0, 1), mp3_audio(30)] {
+        let repair = remove_duplicates(audio)
+        assert repair.data == audio && !repair.changed()
+    }
+    let junk: Vec<u8> = [(i % 250).to_u8() for i in 0u64..10_000]
+    assert remove_duplicates(junk).data == junk
+}
+
+test "bytes before the first frame are kept and a duplicate at the very end is removed" {
+    let led: Vec<u8> = [1, 2, 3]
+    led.push_bytes(clean_audio())
+    assert remove_duplicates(with_duplicates(led)).data == led
+    let whole_blocks = frames(256, 256, 0x2545_f491)
+    assert whole_blocks.len() % 4096 == 0
+    let repair = remove_duplicates(with_duplicates(whole_blocks))
+    assert repair.data == whole_blocks && repair.removed == whole_blocks.len() / 4096
+}
+
+test "a break that is not a duplicate is left" {
+    let clean = clean_audio()
+    let damaged: Vec<u8> = clean[0..1000].to_vec()
+    damaged.push_bytes(Vec.filled(50, 0u8))
+    damaged.push_bytes(clean[1000..])
+    let repair = remove_duplicates(damaged)
+    assert repair.data == damaged && repair.unrepaired == 1
+}
+
+test "any duplicated recording round-trips" {
+    for i in 0u64..120 {
+        let count = 1 + i * 37 % 399
+        let audio: Vec<u8> = [(17 * k % 255).to_u8() for k in 0u64..i % 4]
+        audio.push_bytes(frames(count, i * 53 % 500, (i * 7919 + 1).to_u32()))
+        let repair = remove_duplicates(with_duplicates(audio))
+        assert repair.removed == audio.len() / 4096 && repair.data == audio
+        assert remove_duplicates(audio).data == audio
+    }
+}
+
+priv const DAMAGED: str = "/r/PH261201090000.mp3"
+
+priv fn save_damaged(data: Vec<u8>, verified: bool) needs { std.sys.Fs, std.sys.Clock } fails { Error } { let _ = save_recording(DAMAGED, test_recording(60)?, data, verified, .Ble)?; () }
+
+test "a repair keeps the original and moves the sidecar" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.Log.Null } {
+        let clean = clean_audio()
+        let broken = with_duplicates(clean)
+        save_damaged(broken, true)?
+        assert repair_file(DAMAGED, RepairOptions { write: false })?.changed()
+        assert std.sys.Fs.read(DAMAGED)? == broken && !std.sys.Fs.exists("$DAMAGED.orig")?
+        assert (read_sidecar(DAMAGED).get()?).size == broken.len()
+        assert repair_file(DAMAGED, RepairOptions {})?.changed()
+        assert std.sys.Fs.read(DAMAGED)? == clean && std.sys.Fs.read("$DAMAGED.orig")? == broken
+        let sidecar = read_sidecar(DAMAGED).get()?
+        assert sidecar.size == clean.len() && sidecar.sha256 == sha256_hex(clean) && sidecar.verified
+        assert !repair_file(DAMAGED, RepairOptions {})?.changed()
+        assert std.sys.Fs.read("$DAMAGED.orig")? == broken
+    }
+}
+
+test "a repair leaves unverified marks and sidecars of other content alone" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.Log.Null } {
+        let broken = with_duplicates(clean_audio())
+        save_damaged(broken, false)?
+        let _ = repair_file(DAMAGED, RepairOptions { backup: false })?
+        assert !(read_sidecar(DAMAGED).get()?).verified && !std.sys.Fs.exists("$DAMAGED.orig")?
+        save_damaged(broken, true)?
+        let tampered = broken.clone()
+        tampered[10] = tampered[10] ^ 1
+        std.sys.Fs.write(DAMAGED, tampered)?
+        let _ = repair_file(DAMAGED, RepairOptions {})?
+        assert (read_sidecar(DAMAGED).get()?).size == broken.len()
+    }
+}

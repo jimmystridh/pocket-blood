@@ -1,0 +1,46 @@
+/// What several commands share.
+namespace pocket_cli
+
+/// A date folder from a flag.
+pub fn date_from_flag(value: str, flag: str) -> str fails { Failure } {
+    pocket.check_date(value) catch { e => fail failure("$flag must be a plain identifier such as 2026-12-01: $e") }
+    value.clone()
+}
+
+/// A recording named by `--date` and `--timestamp`.
+pub fn recording_from_flags(ctx: Ctx) -> pocket.Recording fails { Failure } {
+    let id = pocket.RecordingId.parse(ctx.args.text("date") ?? "", ctx.args.text("timestamp") ?? "") catch { e => fail failure("--date and --timestamp must be plain identifiers: $e") }
+    pocket.Recording { id, duration_s: 0 }
+}
+
+pub fn recording_fields(r: pocket.Recording) -> Vec<(str, Json)> {
+    [
+        ("date", Json.text(r.id.date))
+        ("name", Json.text(r.id.name))
+        ("duration_s", Json.number(r.duration_s.to_u64()))
+        ("estimated_bytes", Json.number(r.estimated_bytes()))
+    ]
+}
+
+pub fn recording_json(r: pocket.Recording) -> Json { Json.object(recording_fields(r)) }
+
+pub fn saved_json(r: pocket.Recording, saved: pocket.Saved) -> Json {
+    Json.object([
+        ("date", Json.text(r.id.date))
+        ("name", Json.text(r.id.name))
+        ("path", Json.text(saved.path))
+        ("size", Json.number(saved.sidecar.size))
+        ("sha256", Json.text(saved.sidecar.sha256))
+        ("verified", Json.bool(saved.sidecar.verified))
+        ("transport", Json.text(via_name(saved.sidecar.transport)))
+    ])
+}
+
+/// What the store holds for a listed recording.
+pub fn local_state(store: pocket.Store, r: pocket.Recording) -> str needs { std.sys.Fs, std.Log } {
+    let wanted = store.needs_download(r.id)
+    if store.has_complete_copy(r) { "verified" } else if !pocket.file_exists(store.path_for(r.id)) { if wanted { "-" } else { "handed off" } } else if wanted { "unverified" } else { "copy" }
+}
+
+/// `text` in lower case, for JSON.
+pub fn state_json(state: pocket.DeviceState) -> Json { Json.text(if state is .Unknown { code } { "$code" } else { pocket.ascii_lower("$state") }) }

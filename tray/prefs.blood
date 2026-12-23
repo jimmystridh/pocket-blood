@@ -1,0 +1,26 @@
+/// What the app remembers between runs: the delete-after choice, and the device as last seen so the
+/// icon shows its battery from the start.
+namespace pocket_tray
+
+@derive(Eq, Show, std.Json)
+pub struct Prefs {
+    /// Delete recordings from the Pocket once their verified copies are saved.
+    pub delete_after: bool = false
+    pub device: Option<pocket.DeviceInfo> = .None
+}
+
+/// The file beside the device lock, in the state folder.
+pub fn prefs_path(lock_path: str) -> str { std.path.join(pocket.parent_folder(lock_path), "tray.json") }
+
+/// Reads `path`; a missing or unreadable file gives the defaults.
+pub fn load_prefs(path: str) -> Prefs needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch { _ => return Prefs {} }
+    try { std.json.decode<Prefs>(text)? } catch { std.json.Bad { .. } => Prefs {} }
+}
+
+pub fn Prefs.save(p: Prefs, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let json = std.json.encode<Prefs>(p)
+    let text = std.json.format_pretty(json) catch { std.json.Bad { .. } => json.clone() }
+    std.sys.Fs.make_dir_all(pocket.parent_folder(path))?
+    pocket.write_atomically(path, std.bytes.of_str(text))?
+}

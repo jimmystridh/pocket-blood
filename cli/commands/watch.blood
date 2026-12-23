@@ -1,0 +1,112 @@
+/// `watch`.
+namespace pocket_cli
+
+pub fn run_watch(ctx: Ctx) needs { CommandServices } fails { Failure, pocket.Error } {
+    let interval = ctx.args.seconds("interval")
+    if !(interval.is_finite() && interval > 0.0) { fail failure("--interval must be a positive number of seconds") }
+    if ctx.through_agent { fail failure("an agent (the menu bar app or `pocket agent run`) is already connected and downloads new recordings as they are made; see `pocket agent status`") }
+    let options = pocket.WatchOptions { interval: nanoseconds(interval), selection: selection_from_flags(ctx)?, lock: .Some(ctx.vars.lock_path()?) }
+    let store = ctx.store()
+    let (address, key) = ctx.device()?
+    let ui = ctx.ui
+    ui.line(ui.paint("Watching for $address", .Bold))
+    ui.line("  Interval: ${std.text.fmt_f64_fixed(interval, 0)}s")
+    ui.line("  Output:   ${store.root}")
+    ui.line("  Press Ctrl-C to stop.\n")
+
+    let hooks = Hooks.start(ctx.args.text("exec"), ui)
+    let view = WatchView { ui, fetches: FetchView.of(ui) }
+    let outcome = try pocket.watch(address, key, store, options) { event => {
+        hooks.keep_going()
+        if view.on(event) is .Some((recording, saved)) { hooks.submit(recording, saved) }
+    } }
+    view.fetches.finish()
+    let _ = hooks.finish()
+    if Interrupts.pending() {
+        ui.warn("stopped")
+        ui.note("${view.saved} recordings saved.")
+        return
+    }
+    match move outcome {
+        .Ok(stats) => ui.note("${stats.checks} checks, ${stats.saved} recordings saved.")
+        .Err(e) => fail e
+    }
+}
+
+priv struct WatchView {
+    priv ui: Ui
+    priv fetches: FetchView
+    priv current: Option<pocket.Recording> = .None
+    priv saved: u64 = 0
+}
+
+/// Shows `event`; answers a recording just saved.
+priv fn WatchView.on(mut v: WatchView, event: pocket.WatchEvent) -> Option<(pocket.Recording, pocket.Saved)> needs { std.sys.Stdio, std.sys.Clock, Interrupts } {
+    if Interrupts.pending() && !(event is .Sync { event: .Saved { .. } }) { return .None }
+    let ui = v.ui
+    let now = clock_time()
+    match event {
+        .Absent { next_check } => {
+            ui.note("[$now] not in range; next check in ${next_check / pocket.SECOND}s")
+            ui.emit_line(Json.object([("event", Json.text("absent")), ("next_check_s", Json.number(next_check / pocket.SECOND))]))
+        }
+        .Unavailable { error, next_check } => {
+            ui.warn("[$now] $error; next check in ${next_check / pocket.SECOND}s")
+            ui.emit_line(Json.object([("event", Json.text("unavailable")), ("error", Json.text("$error")), ("next_check_s", Json.number(next_check / pocket.SECOND))]))
+        }
+        .Found => {
+            ui.line("[$now] found the device; syncing")
+            ui.emit_line(Json.object([("event", Json.text("found"))]))
+        }
+        .Busy { holder } => {
+            ui.warn("[$now] the device is in use by $holder; skipping this round")
+            ui.emit_line(Json.object([("event", Json.text("busy")), ("holder", Json.text(holder))]))
+        }
+        .Sync { event: progress } => return v.on_sync(progress)
+        .Synced { saved, failed } => {
+            ui.line("[$now] synced: $saved saved, $failed failed")
+            ui.emit_line(Json.object([("event", Json.text("synced")), ("saved", Json.number(saved)), ("failed", Json.number(failed))]))
+        }
+        .Failed { error } => {
+            v.fetches.finish()
+            ui.error("[$now] sync failed: $error")
+            ui.emit_line(Json.object([("event", Json.text("error")), ("error", Json.text("$error"))]))
+        }
+    }
+    .None
+}
+
+priv fn WatchView.on_sync(mut v: WatchView, event: pocket.SyncEvent) -> Option<(pocket.Recording, pocket.Saved)> needs { std.sys.Stdio, std.sys.Clock } {
+    let ui = v.ui
+    match event {
+        .Started { index, total, recording } => {
+            ui.line("  [$index/$total] ${recording.id}")
+            v.fetches.start("${recording.id}")
+            v.current = .Some(recording.clone())
+        }
+        .Fetch { event: progress } => v.fetches.on(progress)
+        .Saved { saved } => {
+            v.fetches.finish()
+            v.saved += 1
+            ui.success("    Saved ${saved.path}")
+            let .Some(recording) = v.current.clone() else { return .None }
+            ui.emit_line(Json.object([("event", Json.text("saved")), ("recording", saved_json(recording, saved))]))
+            return .Some((recording, saved.clone()))
+        }
+        .Failed { recording, error } => {
+            v.fetches.finish()
+            ui.error("    ${recording.id}: $error")
+            ui.emit_line(Json.object([("event", Json.text("failed")), ("recording", recording_json(recording)), ("error", Json.text("$error"))]))
+        }
+    }
+    .None
+}
+
+/// The local time of day.
+pub fn clock_time() -> str needs { std.sys.Clock } { local_time_text("%H:%M:%S") }
+
+/// Now, in local time (UTC if the time zone is not known).
+pub fn local_time_text(format: str) -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    std.time.format_civil(std.time.local(now) catch { _ => std.time.utc(now) }, format)
+}

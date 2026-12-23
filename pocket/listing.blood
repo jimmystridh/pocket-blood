@@ -1,0 +1,84 @@
+/// Turning `MCU&F` / `MCU&LIST` replies into a listing, and knowing when it is complete.
+namespace pocket
+
+/// The recordings of one date, as one `LIST&<date>` answered.
+@derive(Eq)
+pub struct Listing {
+    /// The recordings with safe names, in the order the device sent them.
+    pub recordings: Vec<Recording>
+    /// True when the answer ended with `MCU&LIST&<count>` and the count matches the entries
+    /// received. Without that, an empty or short answer cannot be told from one that arrived
+    /// too late, so nothing should be concluded from it (for example that a deleted recording
+    /// is gone).
+    pub complete: bool
+    /// `date/name` of entries skipped because a name was not safe to use as a path.
+    pub skipped: Vec<str>
+}
+
+/// What a reply meant to a collection in progress: not part of this answer, part of it with
+/// more to follow, or the end of it.
+@derive(Copy, Eq, Show)
+pub enum Step { Ignore, Progress, Done }
+
+/// Accumulates one date's listing.
+pub struct ListingBuilder {
+    priv date: str
+    priv entries: Vec<FileEntry>
+    priv end: ListEnd
+}
+
+/// How a listing ended: no `MCU&LIST` yet, with a count, or with something not a number.
+@derive(Copy, Eq)
+priv enum ListEnd { Missing, Count { n: u32 }, Garbled }
+
+pub fn ListingBuilder.new(date: str) -> ListingBuilder { ListingBuilder { date: date.clone(), entries: [], end: .Missing } }
+
+pub fn ListingBuilder.accept(mut b: ListingBuilder, message: Message) -> Step {
+    match message {
+        // Entries of other dates belong to another (late) answer. A repeated entry is the same
+        // notification delivered twice, which BlueZ does.
+        .File { entry } => {
+            if entry.date != b.date { return .Ignore }
+            if !b.entries.contains(entry) { b.entries.push(entry.clone()) }
+            .Progress
+        }
+        .MalformedFile { .. } => .Progress
+        .ListEnd { count } => {
+            b.end = match count { .Some(n) => .Count { n }, .None => .Garbled }
+            .Done
+        }
+        _ => .Ignore
+    }
+}
+
+/// Every well-formed entry counts towards completeness, including one skipped for an unsafe
+/// name, so such a name cannot make its date incomplete for good. A malformed line makes the
+/// count fall short instead of the listing silently shrinking.
+pub fn ListingBuilder.finish(move b: ListingBuilder) -> Listing needs { std.Log } {
+    let complete = b.end == ListEnd.Count { n: b.entries.len().to_u32() }
+    let listing = Listing { recordings: [], complete, skipped: [] }
+    for entry in b.entries {
+        if is_safe_id(entry.name) {
+            listing.recordings.push(Recording { id: RecordingId { date: b.date.clone(), name: entry.name.clone() }, duration_s: entry.duration_s })
+        } else {
+            std.Log.warn("skipping a recording with an unsafe name: ${entry.date}/${entry.name}")
+            listing.skipped.push("${entry.date}/${entry.name}")
+        }
+    }
+    listing
+}
+
+/// Accumulates the answer to `LIST_DIRS`.
+pub struct DatesBuilder { pub dates: Vec<str> = [] }
+
+pub fn DatesBuilder.accept(mut b: DatesBuilder, message: Message) -> Step needs { std.Log } {
+    match message {
+        .Date { date } => {
+            if !is_safe_id(date) { std.Log.warn("skipping a date with an unsafe name: $date") }
+            else if !b.dates.contains(date) { b.dates.push(date.clone()) }
+            .Progress
+        }
+        .DatesEnd { .. } => .Done
+        _ => .Ignore
+    }
+}

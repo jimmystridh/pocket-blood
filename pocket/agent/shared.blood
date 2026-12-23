@@ -1,0 +1,37 @@
+/// The hub's connection as a [[Radio]], so that everything built on one works through the hub, and
+/// the clock to go with it.
+///
+/// Whoever waits in one of these layers waits in [[Hub.step]], so the monitor and the clients go on
+/// meanwhile. Once the connection is over, nothing waits any more: every call fails or returns at
+/// once, and the session that made it winds up.
+namespace pocket
+
+pub layer Radio.Shared(hub: std.sync.Shared<std.sync.Mutex<Hub>>): Radio, std.sys.Clock needs { AgentServices } {
+    /// The connected device, the only one the hub sees.
+    fn scan(_duration: u64) -> Vec<Advertisement> fails { Error } {
+        match std.sync.Shared.with_mutex<Hub, Option<Advertisement>>(hub, { (mut h: Hub) -> Option<Advertisement> => h.advertised() }) { .Some(found) => [found], .None => [] }
+    }
+    fn find(address: str, _timeout: u64) -> Option<Advertisement> fails { Error } {
+        std.sync.Shared.with_mutex<Hub, Option<Advertisement>>(hub, { (mut h: Hub) -> Option<Advertisement> => if same_address(address, h.credentials.address) { h.advertised() } else { .None } })
+    }
+    fn connect(address: str, _timeout: u64) -> LinkId fails { Error } { std.sync.Shared.with_mutex<Hub, LinkId>(hub, { (mut h: Hub) -> LinkId => h.open_own(address)? }) }
+    fn take_turn(link: LinkId) fails { Error } { std.sync.Shared.with_mutex<Hub, ()>(hub, { (mut h: Hub) -> () => h.take_turn(link.raw)? }) }
+    fn write_command(link: LinkId, payload: str) fails { Error } { std.sync.Shared.with_mutex<Hub, ()>(hub, { (mut h: Hub) -> () => h.write_own(link.raw, payload)? }) }
+    /// The hub keeps audio subscribed for the live copy, so there is nothing to do.
+    fn set_audio_subscription(link: LinkId, _subscribed: bool) fails { Error } {
+        if !std.sync.Shared.with_mutex<Hub, bool>(hub, { (mut h: Hub) -> bool => h.is_seated(link.raw) }) { fail link_error("not connected") }
+    }
+    fn next_event(link: LinkId, deadline: u64) -> Option<Arrival> { std.sync.Shared.with_mutex<Hub, Option<Arrival>>(hub, { (mut h: Hub) -> Option<Arrival> => h.next_own(link.raw, deadline) }) }
+    fn interrupt(_give_up: bool) {}
+    fn disconnect(link: LinkId) fails { Error } { std.sync.Shared.with_mutex<Hub, ()>(hub, { (mut h: Hub) -> () => h.leave(link.raw) }) }
+
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn wall() -> std.time.Timestamp { std.sys.Clock.wall() }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { std.sys.Clock.zone_offset(t)? }
+    /// Sleeping lets the hub go on.
+    fn sleep(d: std.time.Duration) {
+        if d.ns <= 0 { return }
+        let deadline = std.sys.Clock.now() + d.ns.to_u64()
+        std.sync.Shared.with_mutex<Hub, ()>(hub, { (mut h: Hub) -> () => h.go_on_until(deadline) })
+    }
+}

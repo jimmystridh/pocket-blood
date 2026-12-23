@@ -1,0 +1,94 @@
+/// Pairing a reset Pocket with a session key of its own, without the vendor app.
+///
+/// After a hardware reset the device takes the first session key it is sent and refuses every other
+/// one from then on. It drops the connection about a second after taking one, so [[pair]] checks the
+/// pairing over a new connection, setting the clock on the way.
+///
+/// Save the key before calling [[pair]]: once the device takes it, it refuses any other, so the key
+/// must survive the process dying right after it is sent.
+namespace pocket
+
+/// How [[pair]] checks the pairing.
+pub struct PairOptions {
+    /// The pause before each check connection.
+    pub reconnect_delay: u64 = 2_000_000_000
+    /// Check connections to try.
+    pub checks: u32 = 3
+    /// Timings for each connection.
+    pub timing: Timing = Timing {}
+}
+
+/// What [[pair]] reports while it works.
+@derive(Copy, Eq, Show)
+pub enum PairEvent {
+    /// The key is on its way: from here on the device may have taken it.
+    KeySent
+    /// A check connection is starting: its number, from 1.
+    Checking { attempt: u32 }
+}
+
+/// How a pairing went. Every outcome but `Refused` may have left the device with the new key; see
+/// [[PairOutcome.key_may_be_set]].
+pub enum PairOutcome {
+    /// The device took the key and accepted it again over a new connection, which set its clock.
+    Paired { battery: u8, firmware: Firmware }
+    /// The device took the key, but no second connection came through to check it.
+    PairedUnchecked
+    /// The device already has a key and refused this one; nothing changed.
+    Refused
+    /// The device took the key, then refused it over a new connection: it was probably not freshly
+    /// reset.
+    RefusedOnReconnect
+    /// The device did not answer the key. It may have taken it anyway.
+    NoAnswer
+    /// The connection failed after the key was sent.
+    Interrupted { error: Error }
+}
+
+/// Whether the device may now expect the new key, so it must be kept.
+pub fn PairOutcome.key_may_be_set(o: PairOutcome) -> bool { !(o is .Refused) }
+
+/// Sends `key` to the reset device at `address` and checks that it took it.
+///
+/// Fails only before the key is sent (when [[PairEvent.KeySent]] has not been reported), in which
+/// case the device is unchanged.
+pub fn pair(address: str, key: SessionKey, options: PairOptions, on_event: PairEvent -> ()) -> PairOutcome needs { Radio, std.sys.Clock, std.Log } fails { Error } {
+    let connection = Connection.open(address, options.timing)?
+    on_event(.KeySent)
+    let answer = connection.login(key) catch { e => return .Interrupted { error: e } }
+    match move answer {
+        .Accepted { pocket } => pocket.close()
+        .Rejected => return .Refused
+        .NoAnswer { connection: unanswered } => {
+            unanswered.close()
+            return .NoAnswer
+        }
+    }
+    for attempt in 1..options.checks + 1 {
+        pause(options.reconnect_delay)
+        on_event(.Checking { attempt })
+        let checked = check_pairing(address, key, options.timing) catch { e => {
+            std.Log.debug("pairing check $attempt failed: $e")
+            .None
+        } }
+        if checked is .Some(outcome) { return outcome }
+    }
+    .PairedUnchecked
+}
+
+priv fn check_pairing(address: str, key: SessionKey, timing: Timing) -> Option<PairOutcome> needs { Radio, std.sys.Clock, std.Log } fails { Error } {
+    let connection = Connection.open(address, timing)?
+    match move connection.login(key)? {
+        .Accepted { pocket } => {
+            defer Pocket.close(move pocket)
+            pocket.set_time(std.sys.Clock.wall())?
+            let battery = pocket.battery()?
+            .Some(.Paired { battery, firmware: pocket.firmware()? })
+        }
+        .Rejected => .Some(.RefusedOnReconnect)
+        .NoAnswer { connection: unanswered } => {
+            unanswered.close()
+            .None
+        }
+    }
+}

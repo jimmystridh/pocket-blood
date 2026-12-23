@@ -1,0 +1,366 @@
+/// Reading a command line.
+namespace pocket_cli
+
+/// What the command line ended in without a command to run: help, the version, or an error.
+pub struct Stop { pub text: str, pub code: u8 }
+
+/// One option or argument as given.
+pub struct Given { pub id: str, pub values: Vec<str> = [], pub count: u64 = 0 }
+
+/// One command of the line with what was given to it.
+struct Level { given: Vec<Given> = [] }
+
+/// A command line, read: the commands named, outermost first, and what each was given.
+pub struct Parsed { pub commands: Vec<str> = [], levels: Vec<Level> = [] }
+
+/// Everything given for `id`; an option every command takes counts where it was last given.
+priv fn Parsed.given(p: Parsed, id: str) -> Option<Given> {
+    let at = p.levels.len()
+    while at > 0 {
+        at -= 1
+        for g in p.levels[at].given { if g.id == id { return .Some(g.clone()) } }
+    }
+    .None
+}
+
+pub fn Parsed.text(p: Parsed, id: str) -> Option<str> { if p.given(id) is .Some(g) { g.values.get_cloned(0) } else { .None } }
+
+pub fn Parsed.texts(p: Parsed, id: str) -> Vec<str> { if p.given(id) is .Some(g) { g.values.clone() } else { [] } }
+
+pub fn Parsed.flag(p: Parsed, id: str) -> bool { p.given(id) is .Some }
+
+pub fn Parsed.count(p: Parsed, id: str) -> u64 { if p.given(id) is .Some(g) { g.count } else { 0 } }
+
+/// The value of an option that takes a number of seconds.
+pub fn Parsed.seconds(p: Parsed, id: str) -> f64 { parse_decimal(p.text(id) ?? "") ?? 0.0 }
+
+/// The value of an option that takes a whole number.
+pub fn Parsed.whole(p: Parsed, id: str) -> Option<u64> { if p.text(id) is .Some(value) { parse_whole(value) } else { .None } }
+
+/// Reads `args` (without the program's name) as `root` describes them. `width` is how wide help may be.
+pub fn parse_args(root: CommandSpec, args: Vec<str>, width: u64) -> Parsed fails { Stop } {
+    let parsed = Parsed {}
+    parse_level(root, args, 0, width, mut parsed)?
+    parsed
+}
+
+/// The option whose value comes next, or the arguments being collected.
+priv enum Awaiting { Nothing, Value { arg: u64 }, More }
+
+priv fn parse_level(cmd: CommandSpec, args: Vec<str>, from: u64, width: u64, mut parsed: Parsed) fails { Stop } {
+    let given: Vec<Given> = []
+    let positionals = cmd.positionals()
+    let next_positional: u64 = 0
+    let only_values = false
+    let awaiting: Awaiting = .Nothing
+    // An option whose value was read but not yet looked at.
+    let pending: Option<(u64, Vec<str>)> = .None
+    let chosen: Option<u64> = .None
+    let at = from
+    while at < args.len() {
+        let word = args[at].clone()
+        at += 1
+        if !only_values {
+            if awaiting is .Nothing && cmd.find_command(word) is .Some(sub) {
+                if cmd.commands[sub].name == "help" { fail help_asked(cmd, args, at, width) }
+                chosen = .Some(sub)
+                break
+            }
+            if word == "--" {
+                only_values = true
+                continue
+            }
+            if word.starts_with("--") {
+                let (name, attached) = split_long(word)
+                let .Some(index) = cmd.args.find_index { a => a.long == name && name.len() > 0 } else {
+                    settle(cmd, mut given, mut pending, width) catch { Stop { .. } => {} }
+                    fail unknown_long(cmd, name, given, args, at)
+                }
+                let arg = cmd.args[index].clone()
+                if arg.takes_value() {
+                    settle(cmd, mut given, mut pending, width)?
+                    match attached {
+                        .Some(value) => {
+                            take_values(cmd, arg, [value.clone()], mut given)?
+                            awaiting = .Nothing
+                        }
+                        .None => {
+                            pending = .Some((index, []))
+                            awaiting = .Value { arg: index }
+                        }
+                    }
+                } else if attached is .Some(value) {
+                    fail usage_error("unexpected value '$value' for '${arg.shown()}' found; no more were expected", [], usage_with_groups(cmd, given, arg.id))
+                } else {
+                    settle(cmd, mut given, mut pending, width)?
+                    switch_on(cmd, arg, true, width, mut given)?
+                    awaiting = .Nothing
+                }
+                continue
+            }
+            if word.len() > 1 && word.starts_with("-") {
+                let i: u64 = 1
+                let done = false
+                while i < word.len() && !done {
+                    let letter = word[i..word.floor_char_boundary(std.num.min<u64>(i + 4, word.len()))]
+                    let short = first_character(letter)
+                    let .Some(index) = cmd.args.find_index { a => a.short == short } else {
+                        settle(cmd, mut given, mut pending, width) catch { Stop { .. } => {} }
+                        fail unknown_argument(cmd, "-$short", .None, positionals.len() > 0, usage_of(cmd, [], required_ids(cmd)))
+                    }
+                    let arg = cmd.args[index].clone()
+                    settle(cmd, mut given, mut pending, width)?
+                    i += short.len()
+                    awaiting = .Nothing
+                    if !arg.takes_value() {
+                        switch_on(cmd, arg, false, width, mut given)?
+                        continue
+                    }
+                    let rest: str = word[i..].clone()
+                    if rest.len() == 0 {
+                        pending = .Some((index, []))
+                        awaiting = .Value { arg: index }
+                    } else {
+                        let value: str = if rest.starts_with("=") { rest[1..].clone() } else { rest }
+                        take_values(cmd, arg, [value], mut given)?
+                    }
+                    done = true
+                }
+                continue
+            }
+            if awaiting is .Value { arg } {
+                pending = .Some((arg, [word.clone()]))
+                awaiting = .Nothing
+                continue
+            }
+        }
+        if next_positional < positionals.len() {
+            let arg = positionals[next_positional].clone()
+            let index = cmd.find_arg(arg.id) ?? 0
+            if arg.repeated {
+                let collected: Vec<str> = []
+                if pending is .Some((waiting, values)) && waiting == index { collected = values.clone() } else { settle(cmd, mut given, mut pending, width)? }
+                collected.push(word.clone())
+                pending = .Some((index, collected))
+                awaiting = .More
+            } else {
+                settle(cmd, mut given, mut pending, width)?
+                pending = .Some((index, [word.clone()]))
+                next_positional += 1
+                awaiting = .Nothing
+            }
+            continue
+        }
+        settle(cmd, mut given, mut pending, width) catch { Stop { .. } => {} }
+        fail unexpected_word(cmd, word, only_values)
+    }
+    parsed.commands.push(cmd.name.clone())
+    let level = parsed.levels.len()
+    parsed.levels.push(Level {})
+    if chosen is .Some(sub) { parse_level(cmd.commands[sub], args, at, width, mut parsed)? }
+    settle(cmd, mut given, mut pending, width)?
+    validate(cmd, given, chosen is .Some, width)?
+    for arg in cmd.args { if arg.default.len() > 0 && !is_given(given, arg.id) { given.push(Given { id: arg.id.clone(), values: [arg.default.clone()] }) } }
+    parsed.levels[level].given = move given
+}
+
+priv fn split_long(word: str) -> (str, Option<str>) {
+    let end = word.find("=") catch { NotFound { .. } => return (word[2..].clone(), .None) }
+    (word[2..end].clone(), .Some(word[end + 1..].clone()))
+}
+
+pub fn first_character(text: view str) -> str {
+    let end: u64 = 1
+    while end < text.len() && !text.is_char_boundary(end) { end += 1 }
+    text[0..end].clone()
+}
+
+/// Looks at the value of the option read last.
+priv fn settle(cmd: CommandSpec, mut given: Vec<Given>, mut pending: Option<(u64, Vec<str>)>, _width: u64) fails { Stop } {
+    if std.Option.take(mut pending) is .Some((index, values)) { take_values(cmd, cmd.args[index], values, mut given)? }
+}
+
+priv fn take_values(cmd: CommandSpec, arg: ArgSpec, values: Vec<str>, mut given: Vec<Given>) fails { Stop } {
+    if values.len() == 0 { fail value_missing(arg) }
+    if is_given(given, arg.id) { fail given_twice(cmd, arg) }
+    given.push(Given { id: arg.id.clone(), values: values.clone(), count: 1 })
+    for value in values { check_value(arg, value)? }
+}
+
+priv fn switch_on(cmd: CommandSpec, arg: ArgSpec, spelled_out: bool, width: u64, mut given: Vec<Given>) fails { Stop } {
+    match arg.takes {
+        .Help => fail Stop { text: help_page(cmd, spelled_out, width), code: 0 }
+        .Version => fail Stop { text: "${cmd.name} $VERSION\n", code: 0 }
+        .Count => {
+            let before: u64 = 0
+            for g in given { if g.id == arg.id { before = g.count } }
+            given.retain { g => g.id != arg.id }
+            given.push(Given { id: arg.id.clone(), count: std.num.min<u64>(before + 1, 255) })
+        }
+        _ => {
+            if is_given(given, arg.id) { fail given_twice(cmd, arg) }
+            given.push(Given { id: arg.id.clone(), count: 1 })
+        }
+    }
+}
+
+pub fn is_given(given: Vec<Given>, id: str) -> bool { given.find_index { g => g.id == id } is .Some }
+
+pub fn present_ids(given: Vec<Given>) -> Vec<str> { [g.id.clone() for g in given] }
+
+/// `pocket help scan`, `pocket record help start`.
+priv fn help_asked(cmd: CommandSpec, args: Vec<str>, from: u64, width: u64) -> Stop {
+    if from >= args.len() { return Stop { text: help_page(cmd, true, width), code: 0 } }
+    match cmd.find_command(args[from]) {
+        .Some(sub) => help_asked(cmd.commands[sub], args, from + 1, width)
+        .None => usage_error("unrecognized subcommand '${args[from]}'", [], usage_of(cmd, [], required_ids(cmd)))
+    }
+}
+
+priv fn unexpected_word(cmd: CommandSpec, word: str, only_values: bool) -> Stop {
+    let usage = usage_of(cmd, [], required_ids(cmd))
+    if only_values && cmd.find_command(word) is .Some {
+        return usage_error("unexpected argument '$word' found", ["subcommand '$word' exists; to use it, remove the '--' before it"], usage)
+    }
+    if cmd.commands.len() > 0 {
+        let names: Vec<str> = []
+        for sub in cmd.commands { names.append_cloned(sub.names()) }
+        let alike = similar_to(word, names)
+        if alike.len() > 0 { return usage_error("unrecognized subcommand '$word'", [similar_exist("subcommand", alike)], usage) }
+        if cmd.positionals().len() == 0 { return usage_error("unrecognized subcommand '$word'", [], usage) }
+    }
+    unknown_argument(cmd, word, .None, false, usage)
+}
+
+priv fn similar_exist(what: str, alike: Vec<str>) -> str {
+    let quoted_names: Vec<str> = ["'$name'" for name in alike]
+    if alike.len() == 1 { "a similar $what exists: ${quoted_names[0]}" } else { "some similar ${what}s exist: ${std.text.join(quoted_names, ", ")}" }
+}
+
+priv fn long_names(cmd: CommandSpec) -> Vec<str> { [a.long.clone() for a in cmd.args if a.long.len() > 0] }
+
+priv fn unknown_long(cmd: CommandSpec, name: str, given: Vec<Given>, args: Vec<str>, from: u64) -> Stop {
+    let used = present_ids(given)
+    if most_similar_to(name, long_names(cmd)) is .Some(alike) {
+        for a in cmd.args { if a.long == alike && !used.contains(a.id) { used.push(a.id.clone()) } }
+        return unknown_argument(cmd, "--$name", .Some(similar_exist("argument", ["--$alike"])), false, usage_of(cmd, used, required_ids(cmd)))
+    }
+    let nearest: Option<str> = .None
+    let nearest_at = std.u64.MAX
+    for sub in cmd.commands {
+        let .Some(alike) = most_similar_to(name, long_names(sub)) else { continue }
+        for i in from..args.len() {
+            if args[i] != sub.name { continue }
+            if i < nearest_at {
+                nearest = .Some("'${sub.name} --$alike' exists")
+                nearest_at = i
+            }
+            break
+        }
+    }
+    let as_value = nearest is .None && cmd.positionals().len() > 0
+    unknown_argument(cmd, "--$name", nearest, as_value, usage_of(cmd, used, required_ids(cmd)))
+}
+
+priv fn unknown_argument(_cmd: CommandSpec, word: str, tip: Option<str>, as_value: bool, usage: str) -> Stop {
+    let tips: Vec<str> = []
+    if as_value { tips.push("to pass '$word' as a value, use '-- $word'") }
+    if tip is .Some(t) { tips.push(t.clone()) }
+    usage_error("unexpected argument '$word' found", tips, usage)
+}
+
+priv fn given_twice(cmd: CommandSpec, arg: ArgSpec) -> Stop { usage_error("the argument '${arg.shown()}' cannot be used multiple times", [], usage_of(cmd, [], required_ids(cmd))) }
+
+priv fn value_missing(arg: ArgSpec) -> Stop { usage_error("a value is required for '${arg.shown()}' but none was supplied${values_listed(arg)}", [], "") }
+
+priv fn values_listed(arg: ArgSpec) -> str {
+    let values = arg.possible_values()
+    if values.len() == 0 { "" } else { "\n  [possible values: ${std.text.join(values, ", ")}]" }
+}
+
+/// An error on the command line: what is wrong, how to put it right, and how the command is used.
+pub fn usage_error(message: str, tips: Vec<str>, usage: str) -> Stop {
+    let text = "error: $message"
+    if tips.len() > 0 { text.push("\n") }
+    for tip in tips { text.push("\n  tip: $tip") }
+    if usage.len() > 0 { text.push("\n\nUsage: $usage") }
+    text.push("\n\nFor more information, try '--help'.\n")
+    Stop { text, code: 2 }
+}
+
+priv fn check_value(arg: ArgSpec, value: str) fails { Stop } {
+    let problem: str = match arg.takes {
+        .Decimal => decimal_problem(value)
+        .Whole { highest } => whole_problem(value, highest)
+        .Ipv4 => if is_ipv4(value) { "" } else { "invalid IPv4 address syntax" }
+        .Path => {
+            if value.len() == 0 { fail value_missing(arg) }
+            ""
+        }
+        .OneOf { values } => {
+            if values.contains(value) { return }
+            if value.len() == 0 { fail value_missing(arg) }
+            let tips: Vec<str> = []
+            if most_similar_to(value, values) is .Some(alike) { tips.push(similar_exist("value", [alike])) }
+            fail usage_error("invalid value '$value' for '${arg.shown()}'${values_listed(arg)}", tips, "")
+        }
+        _ => ""
+    }
+    if problem.len() > 0 { fail usage_error("invalid value '$value' for '${arg.shown()}': $problem", [], "") }
+}
+
+priv fn decimal_problem(value: str) -> str {
+    if value.len() == 0 { return "cannot parse float from empty string" }
+    if parse_decimal(value) is .Some { "" } else { "invalid float literal" }
+}
+
+/// A decimal number as Rust reads one: `10`, `.5`, `5.`, `1e3`, `+2`, `inf`, `nan`.
+pub fn parse_decimal(text: str) -> Option<f64> {
+    let negative = text.starts_with("-")
+    let body: str = if negative || text.starts_with("+") { text[1..].clone() } else { text.clone() }
+    let word = pocket.ascii_lower(body)
+    let size: f64 = if word == "inf" || word == "infinity" { 1.0 / 0.0 }
+        else if word == "nan" { 0.0 / 0.0 }
+        else {
+            if body.len() == 0 || !(pocket.is_ascii_digit(body.byte(0)) || body.byte(0) == '.') { return .None }
+            let whole = if body.starts_with(".") { "0$body" } else { body }
+            let at: u64 = 0
+            while at < whole.len() && whole.byte(at) != 'e' && whole.byte(at) != 'E' { at += 1 }
+            let digits: str = whole[0..at].clone()
+            if body.starts_with(".") && digits.len() == 2 { return .None }
+            if digits.ends_with(".") { digits.push("0") }
+            digits.push(whole[at..])
+            try { std.num.parse_f64(digits)? } catch { _ => return .None }
+        }
+    .Some(if negative { -size } else { size })
+}
+
+priv fn whole_problem(value: str, highest: u64) -> str {
+    if value.len() == 0 { return "cannot parse integer from empty string" }
+    let bounded = highest != std.u64.MAX
+    let negative = bounded && value.starts_with("-")
+    let digits: str = if negative || value.starts_with("+") { value[1..].clone() } else { value.clone() }
+    if digits.len() == 0 || !pocket.all_digits(digits) { return "invalid digit found in string" }
+    let number = parse_whole(digits)
+    let ceiling: u64 = if bounded { 9_223_372_036_854_775_807 } else { std.u64.MAX }
+    if number is .Some(n) && n <= ceiling {
+        if bounded && (n > highest || (negative && n > 0)) { return "${if negative { "-" } else { "" }}$n is not in 0..=$highest" }
+        return ""
+    }
+    if negative { "number too small to fit in target type" } else { "number too large to fit in target type" }
+}
+
+pub fn parse_whole(text: str) -> Option<u64> {
+    let digits: str = if text.starts_with("+") { text[1..].clone() } else { text.clone() }
+    try { .Some(std.num.parse_u64(digits)?) } catch { _ => .None }
+}
+
+pub fn is_ipv4(text: str) -> bool {
+    let parts = text.split(".")
+    if parts.len() != 4 { return false }
+    for part in parts {
+        if part.len() == 0 || part.len() > 3 || !pocket.all_digits(part) || (part.len() > 1 && part.starts_with("0")) { return false }
+        if (parse_whole(part) ?? 999) > 255 { return false }
+    }
+    true
+}

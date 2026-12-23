@@ -1,0 +1,246 @@
+/// `doctor`: check the setup and say what to fix.
+namespace pocket_cli
+
+/// The newest recordings checked for firmware 1.8.9's duplicates, and how much of each.
+priv const REPAIR_SCAN_LIMIT: u64 = 200
+priv const REPAIR_SCAN_BYTES: u64 = 65_536
+priv const WEAK_SIGNAL_DBM: i16 = -85
+priv const LOW_BATTERY_PERCENT: u8 = 15
+priv const SCAN_SECONDS: u64 = 8
+priv const PERMISSION_BITS: u16 = 511
+priv const OTHERS_PERMISSION_BITS: u16 = 63
+
+@derive(Copy, Eq, Show)
+priv enum Health {
+    /// Nothing to do.
+    Ok
+    /// Optional, or for information.
+    Info
+    /// Works, but something is off.
+    Warn
+    /// A command that needs this will not work.
+    Fail
+}
+
+priv fn Health.name(h: Health) -> str { match h { .Ok => "ok", .Info => "info", .Warn => "warn", .Fail => "fail" } }
+
+priv fn Health.mark(h: Health, ui: Ui) -> str {
+    match h {
+        .Ok => ui.paint("✓", .Green)
+        .Info => ui.paint("·", .Dim)
+        .Warn => ui.paint("!", .Yellow)
+        .Fail => ui.paint("✗", .Red)
+    }
+}
+
+priv struct Check { priv area: str, priv health: Health, priv message: str, priv fix: str = "" }
+
+priv fn check_config(file: ConfigFile) -> Check needs { std.sys.Fs } {
+    let path = file.path()
+    if !file.exists() { return Check { area: "Config", health: .Warn, message: "No config file at $path", fix: "Run: pocket setup  (or pocket pair for a reset device)" } }
+    let mode: u16 = try { std.sys.Fs.stat(path)?.mode & PERMISSION_BITS } catch { _ => 0 }
+    if mode & OTHERS_PERMISSION_BITS != 0 { return Check { area: "Config", health: .Warn, message: "$path is readable by others (mode ${octal(mode)}); it holds your session key, which is also the device's WiFi password", fix: "chmod 600 '$path'" } }
+    Check { area: "Config", health: .Ok, message: path }
+}
+
+priv fn octal(mode: u16) -> str { "${mode >> 6 & 7}${mode >> 3 & 7}${mode & 7}" }
+
+priv fn check_device(settings: Settings) -> Check {
+    let .Some(address) = settings.address.clone() else { return Check { area: "Device", health: .Fail, message: "No device address set", fix: "Run: pocket setup  (or pocket scan to find it)" } }
+    if !settings.has_key() { return Check { area: "Device", health: .Fail, message: "Address $address, but no session key", fix: "Run: pocket setup  (or pocket pair for a reset device)" } }
+    let key = settings.require_key() catch { e => return Check { area: "Device", health: .Fail, message: "$e", fix: "Set it again: pocket setup" } }
+    if key.is_canonical() { return Check { area: "Device", health: .Ok, message: "Address $address, session key set" } }
+    Check { area: "Device", health: .Warn, message: "Address $address; the session key is ${char_count(key.expose())} characters, where keys are 16 letters and digits", fix: "Check the key: pocket setup" }
+}
+
+/// The recordings in `root` and its date folders, whichever layout saved them, newest name first.
+priv fn recordings_in(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    for entry in entries_of(root) {
+        let path = std.path.join(root, entry.name)
+        if entry.kind == .Dir { for file in entries_of(path) { if is_mp3(file.name) { found.push(std.path.join(path, file.name)) } } } else if is_mp3(entry.name) { found.push(path) }
+    }
+    found.sort_by { a, b => std.text.cmp(pocket.file_name(b), pocket.file_name(a)) }
+    found
+}
+
+priv fn entries_of(folder: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } { std.sys.Fs.list(folder) catch { _ => Vec.new() } }
+
+priv fn is_mp3(name: str) -> bool { name.ends_with(".mp3") && name.len() > 4 }
+
+priv fn is_writable(folder: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let probe = std.path.join(folder, ".pocket-doctor-${std.sys.Process.pid()}")
+    try { create_private(probe, "")? } catch { _ => return false }
+    pocket.remove_quietly(probe)
+    true
+}
+
+/// Whether the nearest folder above `path` that exists can be written to.
+priv fn can_be_created(path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let above = pocket.parent_folder(path)
+    while !pocket.file_exists(above) {
+        let next = pocket.parent_folder(above)
+        if next == above { return false }
+        above = next
+    }
+    is_writable(above)
+}
+
+priv fn below(root: str, path: str) -> str { if path.starts_with("$root/") { path[root.len() + 1..].clone() } else { path.clone() } }
+
+/// Whether the start of the file shows firmware 1.8.9's duplicates, which come every ~4 KB.
+priv fn starts_with_duplicates(path: str) -> bool needs { std.sys.Fs } {
+    let head = std.bytes.Bytes.new()
+    try {
+        let file = std.sys.Fs.open(path, .Read)?
+        defer pocket.close_quietly(move file)
+        let read: u64 = std.sys.Fs.read_at(file, 0, REPAIR_SCAN_BYTES, mut head)?
+        if read == 0 { return false }
+    } catch { _ => return false }
+    pocket.remove_duplicates(head.view_of()).changed()
+}
+
+priv fn check_recordings(root: str) -> Vec<Check> needs { std.sys.Fs, std.sys.Process, std.Log } {
+    if !pocket.file_exists(root) {
+        if can_be_created(root) { return [Check { area: "Recordings", health: .Ok, message: "$root (created on the first download)" }] }
+        return [Check { area: "Recordings", health: .Fail, message: "$root does not exist and cannot be created", fix: "pocket config set output.directory <a folder you own>" }]
+    }
+    if !is_writable(root) { return [Check { area: "Recordings", health: .Fail, message: "$root is not writable", fix: "Fix its permissions, or set output.directory to another folder" }] }
+
+    let files = recordings_in(root)
+    let checks: Vec<Check> = [Check { area: "Recordings", health: .Ok, message: "$root: ${files.len()} recording(s)" }]
+    let unverified: Vec<str> = []
+    for file in files { if pocket.read_sidecar(file) is .Some(sidecar) { if !sidecar.verified { unverified.push(file.clone()) } } }
+    if unverified.len() > 0 {
+        checks.push(Check {
+            area: "Recordings", health: .Warn
+            message: "${unverified.len()} download(s) could not be checked against the device's size (e.g. ${below(root, unverified[0])}); they are never deleted from the device"
+            fix: "The next download-all or watch downloads them again."
+        })
+    }
+    let affected: Vec<str> = []
+    for i in 0..std.num.min<u64>(files.len(), REPAIR_SCAN_LIMIT) { if starts_with_duplicates(files[i]) { affected.push(files[i].clone()) } }
+    if affected.len() > 0 {
+        checks.push(Check {
+            area: "Recordings", health: .Warn
+            message: "${affected.len()} recording(s) have the firmware 1.8.9 duplicates that tick about once a second (e.g. ${below(root, affected[0])})"
+            fix: "Run: pocket repair '$root'"
+        })
+    }
+    checks
+}
+
+/// Whether the tool the WiFi transfer would use is there.
+priv fn check_wifi(settings: Settings) -> Check needs { pocket.HostSystem } {
+    let backend = settings.wifi_backend.resolve()
+    let (program, args): (str, Vec<str>) = match backend {
+        .NetworkManager => ("nmcli", ["--version"])
+        .Netsh => ("netsh", ["wlan", "show", "interfaces"])
+        .NetworkSetup => ("networksetup", ["-listallhardwareports"])
+        .Manual | .Auto => return Check { area: "WiFi", health: .Info, message: "${backend.name()}: wifi-transfer asks you to join the device's network yourself" }
+    }
+    let out = pocket.run_program(program, args, 5 * pocket.SECOND)
+    if out.code == 127 { return Check { area: "WiFi", health: .Warn, message: "$program not found; wifi-transfer cannot join the device's network", fix: "Install it, or pass --wifi manual and join the network yourself." } }
+    if out.code != 0 { return Check { area: "WiFi", health: .Warn, message: "$program failed: ${out.summary()}", fix: "Pass --wifi manual to join the device's network yourself." } }
+    Check { area: "WiFi", health: .Ok, message: "${backend.name()} ($program)" }
+}
+
+priv fn check_scan(settings: Settings) -> Check needs { pocket.Radio } fails { pocket.Error } {
+    let found = pocket.Radio.scan(SCAN_SECONDS * pocket.SECOND) catch {
+        pocket.Error.Interrupted => fail .Interrupted
+        e => return Check {
+            area: "Bluetooth", health: .Fail, message: "Scanning failed: $e"
+            fix: "On macOS, allow Bluetooth for your terminal in System Settings > Privacy & Security > Bluetooth. On Linux, check bluetoothd."
+        }
+    }
+    if settings.address is .Some(configured) { for a in found { if pocket.same_address(a.address, configured) { return check_signal(a) } } }
+    let pockets: Vec<str> = ["${a.name.clone() ?? "?"} (${a.address})" for a in found if a.is_likely_pocket()]
+    if pockets.len() > 0 { return Check { area: "Bluetooth", health: .Warn, message: "The configured device is not in range, but these are: ${std.text.join(pockets, ", ")}", fix: "If that is yours: pocket config set device.address <address>" } }
+    Check {
+        area: "Bluetooth", health: .Warn, message: "No Pocket in range after ${SCAN_SECONDS}s (${found.len()} other device(s) seen)"
+        fix: "Press the button to wake it, and close the vendor app: the device takes one connection at a time."
+    }
+}
+
+priv fn check_signal(mine: pocket.Advertisement) -> Check {
+    let weak = if mine.rssi is .Some(strength) { strength < WEAK_SIGNAL_DBM } else { false }
+    let signal = if mine.rssi is .Some(strength) { "$strength dBm" } else { "?" }
+    Check {
+        area: "Bluetooth", health: if weak { .Warn } else { .Ok }
+        message: "Found ${mine.name.clone() ?? "your Pocket"} (${mine.address}), signal $signal"
+        fix: if weak { "Weak signal: move the device closer for downloads." } else { "" }
+    }
+}
+
+priv fn check_firmware(firmware: pocket.Firmware) -> Check {
+    match firmware.support() {
+        .Full => Check { area: "Firmware", health: .Ok, message: "$firmware: everything works, WiFi transfer included" }
+        .BleOnly => Check { area: "Firmware", health: .Info, message: "$firmware: Bluetooth works (slowly); WiFi transfer untested" }
+        .Untested => Check { area: "Firmware", health: .Warn, message: "$firmware has not been tested", fix: "Status and explore output in an issue would help: https://github.com/jimmystridh/pocket-rs/issues" }
+    }
+}
+
+priv struct Readings { priv firmware: pocket.Firmware, priv battery: u8, priv storage: pocket.Storage }
+
+priv fn read_device(address: str, key: pocket.SessionKey) -> Readings needs { pocket.Radio, std.sys.Clock, std.Log } fails { pocket.Error } {
+    let device = pocket.Pocket.connect(address, key)?
+    defer device.close()
+    Readings { firmware: device.firmware()?, battery: device.battery()?, storage: device.storage()? }
+}
+
+priv fn check_connection(settings: Settings) -> Vec<Check> needs { pocket.Radio, std.sys.Clock, std.Log, Interrupts } fails { pocket.Error } {
+    let (address, key): (str, pocket.SessionKey) = try { (settings.require_address()?, settings.require_key()?) } catch { _ => return [Check { area: "Connection", health: .Info, message: "Skipped: no device configured" }] }
+    let read = read_device(address, key) catch {
+        pocket.Error.KeyRejected => return [Check {
+            area: "Connection", health: .Fail, message: "Connected, but the device refused the session key"
+            fix: "A reset device takes the first key it is sent: pocket pair. Otherwise, capture the key again (see the README)."
+        }]
+        e => {
+            check_not_interrupted()?
+            return [Check { area: "Connection", health: .Fail, message: "Could not connect: $e", fix: "Wake the device and close the vendor app." }]
+        }
+    }
+    let used = "${pocket.group_thousands(read.storage.used_mb())} of ${pocket.group_thousands(read.storage.total_mb)} MB used"
+    let checks: Vec<Check> = [Check { area: "Connection", health: .Ok, message: "Authenticated. Firmware ${read.firmware}, battery ${read.battery}%, $used" }, check_firmware(read.firmware)]
+    if read.battery < LOW_BATTERY_PERCENT { checks.push(Check { area: "Connection", health: .Warn, message: "Battery at ${read.battery}%", fix: "Charge it before long downloads." }) }
+    checks
+}
+
+/// Prints the checks; returns whether none failed.
+priv fn report_checks(ui: Ui, checks: Vec<Check>) -> bool needs { std.sys.Stdio } {
+    let width: u64 = 0
+    let fails: u64 = 0
+    let warns: u64 = 0
+    for c in checks {
+        width = std.num.max<u64>(width, c.area.len())
+        if c.health == .Fail { fails += 1 }
+        if c.health == .Warn { warns += 1 }
+    }
+    for c in checks {
+        ui.line("${c.health.mark(ui)} ${padded(c.area, width)}  ${c.message}")
+        if c.health != .Ok && c.fix.len() > 0 { ui.line("  ${spaces(width)}  ${ui.paint("→ ${c.fix}", .Cyan)}") }
+    }
+    ui.line(if fails + warns > 0 { "\n$fails problem(s), $warns warning(s)." } else { ui.paint("\nAll good.", .Green) })
+    ui.emit(Json.object([("checks", Json.list([check_json(c) for c in checks])), ("problems", Json.number(fails)), ("warnings", Json.number(warns))]))
+    fails == 0
+}
+
+priv fn check_json(c: Check) -> Json { Json.object([("area", Json.text(c.area)), ("status", Json.text(c.health.name())), ("message", Json.text(c.message)), ("fix", Json.text(c.fix))]) }
+
+/// The config does not parse: says so, and how to fix it. Returns the exit code.
+pub fn report_broken_config(ui: Ui, path: str, why: str) -> u8 needs { std.sys.Stdio } {
+    let _ = report_checks(ui, [Check { area: "Config", health: .Fail, message: "$path does not parse: $why", fix: "Fix the file by hand, or move it aside and run: pocket setup" }])
+    EXIT_FAILED
+}
+
+pub fn run_doctor(ctx: Ctx) needs { CommandServices } fails { Failure, pocket.Error } {
+    let checks: Vec<Check> = [Check { area: "Version", health: .Ok, message: "pocket $VERSION" }, check_config(ctx.file), check_device(ctx.settings)]
+    checks.append_move(check_recordings(ctx.settings.output_dir))
+    checks.push(check_wifi(ctx.settings))
+    if !ctx.args.flag("no_scan") {
+        ctx.ui.note("Scanning for the device (${SCAN_SECONDS}s)...")
+        checks.push(check_scan(ctx.settings)?)
+    }
+    if ctx.args.flag("connect") { checks.append_move(check_connection(ctx.settings)?) }
+    if !report_checks(ctx.ui, checks) { fail Failure.Reported }
+}

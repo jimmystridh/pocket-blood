@@ -1,0 +1,2 @@
+/// The library's sort with the comparison known at compile time, and through a closure.
+Package { name: "spec", entry: "spec.main" }

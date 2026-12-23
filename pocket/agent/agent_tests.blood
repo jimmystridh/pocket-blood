@@ -1,0 +1,491 @@
+/// The agent against the simulated device.
+namespace pocket
+
+test "it looks again quickly, then less often" {
+    let retry = Retry {}
+    assert retry.delay(0, false) == 5 * SECOND
+    assert retry.delay(59 * SECOND, false) == 5 * SECOND
+    assert retry.delay(60 * SECOND, false) == 30 * SECOND
+    assert retry.delay(599 * SECOND, false) == 30 * SECOND
+    assert retry.delay(600 * SECOND, false) == 120 * SECOND
+    assert retry.delay(3600 * SECOND, true) == 5 * SECOND
+}
+
+test "it connects, reports the device and downloads what is new" {
+    let setup = SimSetup { battery: 64, recordings: [sim_file("2026-12-01", "20261201093000", 3)], poll: STEP }
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.Log.Null, std.tasks.PoolTasks, Stage.Of(2), Radio.Sim(move setup), Doorbell.Quiet, AgentDesk.Live(false, .Some(STEP)), CredentialSource.Unchanged } {
+        let config = staged_config(SIM_KEY)?
+        scope {
+            let agent = fork { act_out(config) }
+            defer finish(move agent)
+            let status = until_synced()?
+            assert is_connected_status(status)
+            let device = status.device.get()?
+            assert device.battery == .Some(64)
+            assert device.firmware == .Some("1.8.9")
+            assert device.usb == .Some(false)
+            assert device.mode == .Some(Mode.Conversation)
+            assert device.state == .Some(DeviceState.Idle)
+            assert device.free_mb == .Some(60_846)
+            let summary = status.last_sync.get()?
+            assert (summary.saved, summary.failed, summary.deleted) == (1, 0, 0)
+            assert files_in("/pocket/rec") == ["20261201093000.mp3", "20261201093000.mp3.json"]
+            let on_device = status.on_device.get()?
+            assert on_device.len() == 1
+            assert on_device[0].downloaded
+            assert SimDevice.is_connected()
+        }
+    }
+}
+
+test "a recording made on the device is copied live, then downloaded" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.Log.Null, std.tasks.PoolTasks, Stage.Of(2), Radio.Sim(SimSetup { poll: STEP }), Doorbell.Quiet, AgentDesk.Live(false, .Some(STEP)), CredentialSource.Unchanged } {
+        let config = staged_config(SIM_KEY)?
+        scope {
+            let agent = fork { act_out(config) }
+            defer finish(move agent)
+            SimDevice.set_clock(std.sys.Clock.wall())
+            let _ = until_synced()?
+            let mark: u64 = 0
+            SimDevice.press_record()
+            let recording = until("recording", has_recording)?.recording.get()?
+            let path = recording.live_path.get()?
+            assert path == "/pocket/live/${recording.name}.mp3"
+            assert !recording.partial
+            pause(3 * SECOND)
+            SimDevice.press_pause()
+            let _ = until("paused", is_paused_status)?
+            pause(2 * SECOND)
+            let (_, recorded) = SimDevice.current_recording().get()?
+            let live = std.sys.Fs.read(path)?
+            assert live.len() == recorded
+            assert recorded > 10_000
+            SimDevice.press_pause()
+            pause(SECOND)
+            SimDevice.press_record()
+
+            let saved = event_after(mut mark, "saved recording", is_saved)?
+            if saved is .Saved { name, path: at, verified, .. } {
+                assert name == recording.name
+                assert verified
+                let whole = SimDevice.recording(name_date(name).get()?, name).get()?
+                assert std.bytes.eq(std.sys.Fs.read(at)?, whole)
+                assert std.bytes.eq(whole[0..recorded], live)
+            }
+            let status = until_synced()?
+            assert status.recording is .None
+            assert !file_exists(path)
+            assert sent("APP&T&") == 0
+        }
+    }
+}
+
+test "deleting afterwards clears what was saved" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.Log.Null, std.tasks.PoolTasks, Stage.Of(2), Radio.Sim(SimSetup { recordings: [sim_file("2026-12-01", "20261201093000", 2), sim_file("2026-12-02", "PH261202080000", 2)], poll: STEP }), Doorbell.Quiet, AgentDesk.Live(true, .Some(STEP)), CredentialSource.Unchanged } {
+        let config = staged_config(SIM_KEY)?
+        scope {
+            let agent = fork { act_out(config) }
+            defer finish(move agent)
+            let status = until_synced()?
+            assert status.last_sync.get()?.deleted == 2
+            assert SimDevice.recording_ids().is_empty()
+            assert status.on_device.get()?.is_empty()
+        }
+    }
+}
+
+test "a link lost mid-recording is rejoined and the copy continued" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.Log.Null, std.tasks.PoolTasks, Stage.Of(2), Radio.Sim(SimSetup { poll: STEP }), Doorbell.Quiet, AgentDesk.Live(false, .Some(STEP)), CredentialSource.Unchanged } {
+        let config = staged_config(SIM_KEY)?
+        scope {
+            let agent = fork { act_out(config) }
+            defer finish(move agent)
+            SimDevice.set_clock(std.sys.Clock.wall())
+            let _ = until_synced()?
+            let mark: u64 = 0
+            SimDevice.press_record()
+            let path = until("recording", has_recording)?.recording.get()?.live_path.get()?
+            pause(2 * SECOND)
+            SimDevice.drop_link()
+            let _ = until("gone") { s => !is_connected_status(s) }?
+            pause(2 * SECOND)
+            let rejoined = until("back") { s => is_connected_status(s) && (if s.recording is .Some(r) { r.elapsed_s >= 3 } else { false }) }?.recording.get()?
+            assert rejoined.partial
+            assert rejoined.live_path == .Some(path.clone())
+            let before = file_length(path)
+            pause(2 * SECOND)
+            assert file_length(path) > before
+            SimDevice.press_record()
+            let _ = event_after(mut mark, "verified recording") { e => if e is .Saved { verified, .. } { verified } else { false } }?
+            assert !file_exists(path)
+        }
+    }
+}
+
+test "a change made to the device shows once the agent looks again" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.Log.Null, std.tasks.PoolTasks, Stage.Of(2), Radio.Sim(SimSetup { poll: STEP }), Doorbell.Quiet, AgentDesk.Live(false, .Some(STEP)), CredentialSource.Unchanged } {
+        let config = staged_config(SIM_KEY)?
+        scope {
+            let agent = fork { act_out(config) }
+            defer finish(move agent)
+            let _ = until_synced()?
+            AgentWatch.ask(.SetUsb { on: true })
+            let status = until("USB on") { s => if s.device is .Some(d) { d.usb == .Some(true) } else { false } }?
+            assert is_connected_status(status)
+            assert SimDevice.usb()
+        }
+    }
+}
+
+priv fn switch_usb_on_as_client() needs { Radio, std.sys.Clock, std.Log } fails { Error } {
+    let client = near_pocket()?
+    defer Pocket.close(move client)
+    let _ = client.set_usb(true)?
+}
+
+test "a change a client made shows once the agent looks again" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.Log.Null, std.tasks.PoolTasks, Stage.Of(2), Radio.Sim(SimSetup { poll: STEP }), Doorbell.Quiet, AgentDesk.Live(false, .Some(STEP)), CredentialSource.Unchanged } {
+        let config = staged_config(SIM_KEY)?
+        scope {
+            let agent = fork { act_out(config) }
+            defer finish(move agent)
+            let _ = until_synced()?
+            provide { Radio.Near } { switch_usb_on_as_client()? }
+            AgentWatch.ask(.Refresh)
+            let status = until("USB on") { s => if s.device is .Some(d) { d.usb == .Some(true) } else { false } }?
+            assert is_connected_status(status)
+        }
+    }
+}
+
+test "it lets go when asked and comes back" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.Log.Null, std.tasks.PoolTasks, Stage.Of(2), Radio.Sim(SimSetup { poll: STEP }), Doorbell.Quiet, AgentDesk.Live(false, .Some(STEP)), CredentialSource.Unchanged } {
+        let config = staged_config(SIM_KEY)?
+        scope {
+            let agent = fork { act_out(config) }
+            defer finish(move agent)
+            let _ = until_synced()?
+            AgentWatch.ask(.Release)
+            let _ = until("released") { s => s.link == .Released }?
+            assert !SimDevice.is_connected()
+            pause(600 * SECOND)
+            assert !SimDevice.is_connected()
+            AgentWatch.ask(.Reconnect)
+            let _ = until("back", is_connected_status)?
+
+            AgentDoor.post(.Lease { id: 1 })
+            let _ = until("leased") { s => s.link == .Released }?
+            let direct = Pocket.connect(SIM_ADDRESS, SessionKey.parse(SIM_KEY)?)?
+            direct.close()
+            AgentDoor.post(.LeaseOver { id: 1 })
+            let _ = until("back after the lease", is_connected_status)?
+        }
+    }
+}
+
+test "the clock is set when a new recording is named off, and a low battery told once" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.Log.Null, std.tasks.PoolTasks, Stage.Of(2), Radio.Sim(SimSetup { battery: 14, poll: STEP }), Doorbell.Quiet, AgentDesk.Live(false, .Some(STEP)), CredentialSource.Unchanged } {
+        let config = staged_config(SIM_KEY)?
+        config.heartbeat = SECOND
+        scope {
+            let agent = fork { act_out(config) }
+            defer finish(move agent)
+            let _ = until_synced()?
+            SimDevice.set_clock(std.time.Timestamp { ns: STAGE_WALL - 86_400_000_000_000 * 300 })
+            SimDevice.press_record()
+            let _ = until("recording", has_recording)?
+            pause(SECOND)
+            assert sent("APP&T&") == 1
+            pause(5 * SECOND)
+            assert events_since(0, is_low_battery) == 1
+            assert events_since(0) { event => if event is .LowBattery { percent } { percent == 14 } else { false } } == 1
+            SimDevice.drop_link()
+            let _ = until("gone") { s => !is_connected_status(s) }?
+            let _ = until("back", is_connected_status)?
+            pause(60 * SECOND)
+            assert events_since(0, is_low_battery) == 1
+        }
+    }
+}
+
+test "an absent device is looked for until it comes" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.Log.Null, std.tasks.PoolTasks, Stage.Of(2), Radio.Sim(SimSetup { recordings: [sim_file("2026-12-01", "20261201093000", 1)], poll: STEP }), Doorbell.Quiet, AgentDesk.Live(false, .Some(STEP)), CredentialSource.Unchanged } {
+        let config = staged_config(SIM_KEY)?
+        scope {
+            let agent = fork { act_out(config) }
+            defer finish(move agent)
+            SimDevice.set_advertising(false)
+            let status = until("searching") { s => s.link is .Searching { .. } }?
+            assert status.device is .None
+            pause(300 * SECOND)
+            SimDevice.set_advertising(true)
+            let _ = until_synced()?
+        }
+    }
+}
+
+test "it holds the device lock only while it works the device" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.Log.Null, std.tasks.PoolTasks, Stage.Of(2), Radio.Sim(SimSetup { poll: STEP }), Doorbell.Quiet, AgentDesk.Live(false, .Some(STEP)), CredentialSource.Unchanged } {
+        let config = staged_config(SIM_KEY)?
+        let path = "/pocket/device.lock"
+        config.lock_path = .Some(path.clone())
+        let held = DeviceLock.acquire(path, "pid 7 (download-all)")?
+        scope {
+            let agent = fork { act_out(config) }
+            defer finish(move agent)
+            let busy = try { until("busy") { s => s.link is .Busy { .. } }?.link } catch { _ => LinkStatus.Starting }
+            held.release()
+            assert busy == .Busy { holder: "pid 7 (download-all)" }
+            let _ = until("connected", is_connected_status)?
+            let refused = try {
+                DeviceLock.acquire(path, "me")?.release()
+                false
+            } catch { Error.Locked { .. } => true, _ => false }
+            assert refused
+            AgentDoor.post(.Lease { id: 1 })
+            let _ = until("leased") { s => s.link == .Released }?
+            DeviceLock.acquire(path, "me")?.release()
+            AgentDoor.post(.LeaseOver { id: 1 })
+            let _ = until("back", is_connected_status)?
+        }
+    }
+}
+
+test "it lets go at once though a refresh waits for a download" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.Log.Null, std.tasks.PoolTasks, Stage.Of(2), Radio.Sim(SimSetup { recordings: [sim_file("2026-12-01", "20261201093000", 1800)], poll: STEP }), Doorbell.Quiet, AgentDesk.Live(false, .Some(STEP)), CredentialSource.Unchanged } {
+        let config = staged_config(SIM_KEY)?
+        scope {
+            let agent = fork { act_out(config) }
+            defer finish(move agent)
+            let _ = until("downloading", is_downloading)?
+            AgentWatch.ask(.Refresh)
+            pause(50 * MILLISECOND)
+            expect_release_within(SECOND)?
+            assert events_since(0, is_problem) == 0
+        }
+    }
+}
+
+test "it lets go at once while connecting" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.Log.Null, std.tasks.PoolTasks, Stage.Of(2), Radio.Sim(SimSetup { faults: Faults { connect_delay: 60 * SECOND }, poll: STEP }), Doorbell.Quiet, AgentDesk.Live(false, .Some(STEP)), CredentialSource.Unchanged } {
+        let config = staged_config(SIM_KEY)?
+        scope {
+            let agent = fork { act_out(config) }
+            defer finish(move agent)
+            let _ = until("connecting") { s => s.link == .Connecting }?
+            expect_release_within(SECOND)?
+            pause(120 * SECOND)
+            assert !SimDevice.is_connected()
+        }
+    }
+}
+
+test "a recording is told of as soon as it is saved" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.Log.Null, std.tasks.PoolTasks, Stage.Of(2), Radio.Sim(SimSetup { recordings: [sim_file("2026-12-01", "20261201093000", 3), sim_file("2026-12-01", "20261201103000", 1800)], poll: STEP }), Doorbell.Quiet, AgentDesk.Live(false, .Some(STEP)), CredentialSource.Unchanged } {
+        let config = staged_config(SIM_KEY)?
+        scope {
+            let agent = fork { act_out(config) }
+            defer finish(move agent)
+            let mark: u64 = 0
+            let saved = event_after(mut mark, "saved recording", is_saved)?
+            if saved is .Saved { name, .. } { assert name == "20261201093000" }
+            assert AgentWatch.status().work != .Idle
+        }
+    }
+}
+
+test "a refused key is told once and a new one taken up" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.Log.Null, std.tasks.PoolTasks, Stage.Of(2), Radio.Sim(SimSetup { key: .Some("OTHERKEY00000000"), poll: STEP }), Doorbell.Quiet, AgentDesk.Live(false, .Some(STEP)), CredentialSource.FromFile("/pocket/key") } {
+        let config = staged_config(SIM_KEY)?
+        std.sys.Fs.make_dir_all("/pocket")?
+        scope {
+            let agent = fork { act_out(config) }
+            defer finish(move agent)
+            let _ = until("refused") { s => s.link == .KeyRefused }?
+            pause(3600 * SECOND)
+            assert events_since(0, is_problem) == 1
+            std.sys.Fs.write("/pocket/key", std.bytes.of_str("OTHERKEY00000000"))?
+            assert until_synced()?.last_sync.get()?.error is .None
+            provide { Radio.Near } {
+                let client = Pocket.connect(SIM_ADDRESS, SessionKey.parse("OTHERKEY00000000")?)?
+                client.close()
+            }
+        }
+    }
+}
+
+test "a paused recording is still paused after a reconnect" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.Log.Null, std.tasks.PoolTasks, Stage.Of(2), Radio.Sim(SimSetup { poll: STEP }), Doorbell.Quiet, AgentDesk.Live(false, .Some(STEP)), CredentialSource.Unchanged } {
+        let config = staged_config(SIM_KEY)?
+        scope {
+            let agent = fork { act_out(config) }
+            defer finish(move agent)
+            SimDevice.set_clock(std.sys.Clock.wall())
+            let _ = until_synced()?
+            SimDevice.press_record()
+            let _ = until("recording", has_recording)?
+            SimDevice.press_pause()
+            let _ = until("paused", is_paused_status)?
+            SimDevice.drop_link()
+            let _ = until("gone") { s => !is_connected_status(s) }?
+            let _ = until("back") { s => is_connected_status(s) && is_paused_status(s) }?
+            SimDevice.press_pause()
+            let _ = until("resumed") { s => !is_paused_status(s) }?
+        }
+    }
+}
+
+test "the live copy kept after a failed download is whole" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.Log.Null, std.tasks.PoolTasks, Stage.Of(2), Radio.Sim(SimSetup { poll: STEP }), Doorbell.Quiet, AgentDesk.Live(false, .Some(STEP)), CredentialSource.Unchanged } {
+        let config = staged_config(SIM_KEY)?
+        scope {
+            let agent = fork { act_out(config) }
+            defer finish(move agent)
+            SimDevice.set_clock(std.sys.Clock.wall())
+            let _ = until_synced()?
+            let mark: u64 = 0
+            for run in 0..40 {
+                SimDevice.set_faults(Faults { stall_after: [10, 10, 10] })
+                SimDevice.press_record()
+                let path = until("recording", has_recording)?.recording.get()?.live_path.get()?
+                pause((400 + run * 13) * MILLISECOND)
+                let (name, whole) = SimDevice.current_recording().get()?
+                SimDevice.press_record()
+                let problem = event_after(mut mark, "problem", is_problem)?
+                if problem is .Problem { text } { assert text.ends_with("; its live copy is kept at $path") }
+                assert file_length(path) == whole
+                let on_device = SimDevice.recording(name_date(name).get()?, name).get()?
+                assert std.bytes.eq(std.sys.Fs.read(path)?, on_device)
+                AgentWatch.ask(.SyncNow)
+                let _ = event_after(mut mark, "saved recording", is_saved)?
+                let _ = until("idle") { s => s.work == .Idle }?
+                // The device takes a moment to end a transfer, and streams nothing until then.
+                pause(SECOND)
+            }
+        }
+    }
+}
+
+test "it is told to let go in any state" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.Log.Null, std.tasks.PoolTasks, Stage.Of(2), Radio.Sim(SimSetup { poll: STEP }), Doorbell.Quiet, AgentDesk.Live(false, .Some(STEP)), CredentialSource.Unchanged } {
+        let config = staged_config(SIM_KEY)?
+        scope {
+            let agent = fork { act_out(config) }
+            defer finish(move agent)
+            SimDevice.set_advertising(false)
+            let _ = until("searching") { s => s.link is .Searching { .. } }?
+            AgentDoor.post(.Lease { id: 1 })
+            let _ = until("leased") { s => s.link == .Released }?
+            AgentDoor.post(.Lease { id: 2 })
+            AgentDoor.post(.LeaseOver { id: 1 })
+            pause(60 * SECOND)
+            assert AgentWatch.status().link == .Released
+            AgentWatch.ask(.Release)
+            AgentDoor.post(.LeaseOver { id: 2 })
+            pause(60 * SECOND)
+            assert AgentWatch.status().link == .Released
+        }
+    }
+}
+
+test "it quits while a lease is held" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.Log.Null, std.tasks.PoolTasks, Stage.Of(2), Radio.Sim(SimSetup { poll: STEP }), Doorbell.Quiet, AgentDesk.Live(false, .Some(STEP)), CredentialSource.Unchanged } {
+        let config = staged_config(SIM_KEY)?
+        scope {
+            let agent = fork { act_out(config) }
+            let leased = try {
+                let _ = until_synced()?
+                AgentDoor.post(.Lease { id: 1 })
+                let _ = until("leased") { s => s.link == .Released }?
+                true
+            } catch { _ => false }
+            pause(SECOND)
+            let asked_at = std.sys.Clock.now()
+            finish(move agent)
+            assert leased && std.sys.Clock.now() - asked_at <= SECOND
+        }
+    }
+}
+
+test "a device that stops answering is connected to again" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.Log.Null, std.tasks.PoolTasks, Stage.Of(2), Radio.Sim(SimSetup { poll: STEP }), Doorbell.Quiet, AgentDesk.Live(false, .Some(STEP)), CredentialSource.Unchanged } {
+        let config = staged_config(SIM_KEY)?
+        scope {
+            let agent = fork { act_out(config) }
+            defer finish(move agent)
+            let synced = until_synced()?
+            SimDevice.set_faults(Faults { mute: true })
+            let _ = until("given up on") { s => !is_connected_status(s) }?
+            if synced.link is .Connected { since } { assert AgentWatch.status().device.get()?.seen_at.ns >= since.ns }
+            SimDevice.set_faults(Faults {})
+            let _ = until("back", is_connected_status)?
+        }
+    }
+}
+
+test "heartbeats do not pile up behind a download" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.Log.Null, std.tasks.PoolTasks, Stage.Of(2), Radio.Sim(SimSetup { recordings: [sim_file("2026-12-01", "20261201093000", 1800)], poll: STEP }), Doorbell.Quiet, AgentDesk.Live(false, .Some(STEP)), CredentialSource.Unchanged } {
+        let config = staged_config(SIM_KEY)?
+        config.heartbeat = SECOND
+        scope {
+            let agent = fork { act_out(config) }
+            defer finish(move agent)
+            let _ = until("downloading", is_downloading)?
+            let before = sent("APP&BAT")
+            let started = std.sys.Clock.now()
+            let _ = until("downloaded") { s => !(s.work is .Downloading { .. }) }?
+            assert std.sys.Clock.now() - started > 20 * SECOND
+            assert sent("APP&BAT") <= before + 2
+        }
+    }
+}
+
+test "Bluetooth being off is not the device being away" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.Log.Null, std.tasks.PoolTasks, Stage.Of(2), Radio.Sim(SimSetup { faults: Faults { adapter_off: true }, poll: STEP }), Doorbell.Quiet, AgentDesk.Live(false, .Some(STEP)), CredentialSource.Unchanged } {
+        let config = staged_config(SIM_KEY)?
+        scope {
+            let agent = fork { act_out(config) }
+            defer finish(move agent)
+            let _ = until("unavailable") { s => s.link is .Unavailable { .. } }?
+            SimDevice.set_faults(Faults {})
+            let _ = until_synced()?
+        }
+    }
+}
+
+test "a command that never goes out gets a new connection" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.Log.Null, std.tasks.PoolTasks, Stage.Of(2), Radio.Sim(SimSetup { recordings: [sim_file("2026-12-01", "20261201093000", 3)], faults: Faults { stuck_command: .Some("APP&LIST_DIRS") }, poll: STEP }), Doorbell.Quiet, AgentDesk.Live(false, .Some(STEP)), CredentialSource.Unchanged } {
+        let config = staged_config(SIM_KEY)?
+        scope {
+            let agent = fork { act_out(config) }
+            defer finish(move agent)
+            let _ = until("dropping the connection") { s => !is_connected_status(s) && sent("APP&BAT") > 0 }?
+            let status = until("synced on a new connection") { s => if s.last_sync is .Some(sync) { sync.saved == 1 } else { false } }?
+            assert is_connected_status(status)
+        }
+    }
+}
+
+priv fn waiting(s: AgentStatus) -> u64 { if s.on_device is .Some(listed) { [1u64 for one in listed if !one.downloaded].len() } else { 0 } }
+
+test "what waits is known before it is downloaded" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.Log.Null, std.tasks.PoolTasks, Stage.Of(2), Radio.Sim(SimSetup { recordings: [sim_file("2026-12-01", "20261201093000", 3), sim_file("2026-12-01", "20261201103000", 120)], poll: STEP }), Doorbell.Quiet, AgentDesk.Live(false, .Some(STEP)), CredentialSource.Unchanged } {
+        let config = staged_config(SIM_KEY)?
+        scope {
+            let agent = fork { act_out(config) }
+            defer finish(move agent)
+            assert waiting(until("downloading", is_downloading)?) == 2
+            let _ = until("one saved") { s => waiting(s) == 1 }?
+            assert waiting(until_synced()?) == 0
+        }
+    }
+}
+
+/// Reads the key from a file, as a configuration changed meanwhile would be.
+priv layer CredentialSource.FromFile(path: str): CredentialSource needs { std.sys.Fs } {
+    fn credentials() -> Option<Credentials> {
+        let text = std.sys.Fs.read_text(path) catch { _ => return .None }
+        let key = SessionKey.parse(text) catch { _ => return .None }
+        .Some(Credentials { address: SIM_ADDRESS, key })
+    }
+}

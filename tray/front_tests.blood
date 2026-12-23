@@ -1,0 +1,251 @@
+namespace pocket_tray
+
+/// What happens next, each time the front end waits for a click. After the last step the user quits.
+priv enum Step {
+    /// Nothing, for this many waits.
+    Wait { times: u64 }
+    Click { click: Click }
+    Status { status: pocket.AgentStatus }
+    Tell { event: pocket.AgentEvent }
+}
+
+/// What the front end did, as lines.
+priv shareable service Seen { fn seen() -> Vec<str>; fn displays() -> Vec<Display>; }
+
+priv struct Script { priv steps: Vec<Step>, priv seen: Vec<str> = [], priv displays: Vec<Display> = [], priv login: LoginItem = .Off }
+
+priv fn script(steps: Vec<Step>) -> std.sync.Shared<std.sync.Mutex<Script>> {
+    let ahead = steps.clone()
+    ahead.reverse()
+    std.sync.Shared.new_mutex<Script>(Script { steps: move ahead })
+}
+
+priv fn Script.next(mut s: Script) -> Step {
+    let .Some(step) = s.steps.try_pop() else { return .Click { click: .Quit } }
+    if step is .Wait { times } { if times > 1 { s.steps.push(.Wait { times: times - 1 }) } }
+    step
+}
+
+priv layer ScriptedShell(steps: Vec<Step>): Shell, Seen needs { FakeAgent, std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<Script>> = script(steps)
+
+    fn show(display: Display) { std.sync.Shared.with_mutex<Script, ()>(state, { (mut s: Script) -> () => s.displays.push(display.clone()) }) }
+    fn notify(notice: Notice) { std.sync.Shared.with_mutex<Script, ()>(state, { (mut s: Script) -> () => s.seen.push("notify ${notice.title}: ${notice.body} [${notice.click.identifier()}]") }) }
+    fn reveal(path: str) { std.sync.Shared.with_mutex<Script, ()>(state, { (mut s: Script) -> () => s.seen.push("reveal $path") }) }
+    fn open_folder(path: str) { std.sync.Shared.with_mutex<Script, ()>(state, { (mut s: Script) -> () => s.seen.push("open $path") }) }
+    fn ask_to_delete(question: Question, confirmed: Click) { std.sync.Shared.with_mutex<Script, ()>(state, { (mut s: Script) -> () => s.seen.push("ask ${question.text} [${confirmed.identifier()}]") }) }
+    fn login_item() -> LoginItem { std.sync.Shared.with_mutex<Script, LoginItem>(state, { (mut s: Script) -> LoginItem => s.login }) }
+    fn set_login_item(on: bool) -> LoginItem { std.sync.Shared.with_mutex<Script, LoginItem>(state, { (mut s: Script) -> LoginItem => s.seen.push("login $on"); s.login = if on { .On } else { .Off }; s.login }) }
+    fn next_click(ns: u64) -> Option<str> {
+        match std.sync.Shared.with_mutex<Script, Step>(state, { (mut s: Script) -> Step => s.next() }) {
+            .Wait { .. } => pocket.pause(ns)
+            .Click { click } => return .Some(click.identifier())
+            .Status { status } => FakeAgent.set_status(status)
+            .Tell { event } => FakeAgent.tell(event)
+        }
+        .None
+    }
+    fn quit() { std.sync.Shared.with_mutex<Script, ()>(state, { (mut s: Script) -> () => s.seen.push("quit") }) }
+
+    fn seen() -> Vec<str> { std.sync.Shared.with_mutex<Script, Vec<str>>(state, { (mut s: Script) -> Vec<str> => s.seen.clone() }) }
+    fn displays() -> Vec<Display> { std.sync.Shared.with_mutex<Script, Vec<Display>>(state, { (mut s: Script) -> Vec<Display> => s.displays.clone() }) }
+}
+
+priv const PREFS: str = "/state/tray.json"
+
+priv fn setup() -> TraySetup { TraySetup { folder: .Some("/rec"), prefs_path: PREFS } }
+
+/// Runs the front end to the end with this history; says how often it wanted the history read.
+priv fn follow(setup: TraySetup, history: Vec<Entry>) -> u64 needs { Shell, pocket.AgentWatch, std.sys.Fs, std.sys.Clock, std.Log } {
+    let wanted = std.sync.Channel.unbounded<bool>()
+    let found = std.sync.Channel.unbounded<Vec<Entry>>()
+    let _ = found.send(history.clone())
+    follow_agent(setup, wanted, found)
+    let reads = wanted.len()
+    std.sync.Channel.release(move wanted)
+    std.sync.Channel.release(move found)
+    reads
+}
+
+priv fn titled(display: Display, id: str) -> str {
+    for item in display.menu { if item.id == id { return "${if item.checked { "x " } else { "" }}${item.title}" } }
+    "no $id"
+}
+
+test "clicks ask the agent for what the menu offers" {
+    let connected = connected_snapshot()?.status
+    let recording = pocket.AgentStatus { recording: .Some(test_recording(false)?), ..connected.clone() }
+    let paused = pocket.AgentStatus { recording: .Some(test_recording(true)?), ..connected.clone() }
+    let steps: Vec<Step> = [
+        .Click { click: .Primary }, .Click { click: .SyncNow }, .Click { click: .DownloadOverWifi }, .Click { click: .Usb }, .Click { click: .DeleteAfter },
+        .Status { status: recording }, .Click { click: .Primary }, .Click { click: .StopRecording },
+        .Status { status: paused }, .Click { click: .Primary }, .Click { click: .Connection }, .Click { click: .Connection },
+    ]
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.Log.Null, FakeAgent.Scripted(connected), ScriptedShell(steps) } {
+        let _ = follow(setup(), [])
+        assert FakeAgent.asked() == [
+            pocket.Control.Record { action: .Start }, .SyncNow, .DownloadOverWifi, .SetUsb { on: true }, .DeleteAfter { on: true },
+            .Record { action: .Pause }, .Record { action: .Stop }, .Record { action: .Resume }, .Release, .Reconnect, .Quit,
+        ]
+        assert Seen.seen() == ["quit"]
+        assert load_prefs(PREFS).delete_after
+    }
+}
+
+test "the menu is redrawn for news and on a tick" {
+    let connected = connected_snapshot()?.status
+    let recording = pocket.AgentStatus { recording: .Some(test_recording(false)?), ..connected.clone() }
+    let steps: Vec<Step> = [.Wait { times: 119 }, .Wait { times: 2 }, .Status { status: recording }, .Wait { times: 8 }]
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.Log.Null, FakeAgent.Scripted(connected), ScriptedShell(steps) } {
+        let _ = follow(setup(), [])
+        let faces = [d.face.look for d in Seen.displays()]
+        assert faces == [Look.Idle, .Idle, .Recording, .Recording, .Recording]
+    }
+}
+
+test "what the agent did is told once, and a saved recording is looked up in the folder" {
+    let steps: Vec<Step> = [
+        .Tell { event: .Saved { name: "PH261207171015", path: "/rec/PH261207171015.mp3", duration_s: 58, verified: true } }, .Wait { times: 2 },
+        .Tell { event: .Device { event: .Battery { percent: 9 } } }, .Tell { event: .LowBattery { percent: 9 } }, .Wait { times: 2 },
+        .Tell { event: .Problem { text: "Bluetooth is off" } }, .Tell { event: .Failed { what: "Could not stop recording", why: "no reply" } }, .Wait { times: 1 },
+    ]
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.Log.Null, FakeAgent.Scripted(connected_snapshot()?.status), ScriptedShell(steps) } {
+        assert follow(setup(), []) == 2
+        assert Seen.seen() == [
+            "notify Recording saved: PH261207171015, 0:58. Click to show it in Finder. [reveal:/rec/PH261207171015.mp3]",
+            "notify Pocket battery low: 9% left. Charge it soon. []",
+            "notify Pocket: Bluetooth is off []",
+            "notify Could not stop recording: no reply []",
+            "quit",
+        ]
+    }
+}
+
+test "wifi is offered once for each long recording" {
+    let first = waiting_snapshot([18_000])?.status
+    let second = waiting_snapshot([18_000, 60])?.status
+    let steps: Vec<Step> = [.Wait { times: 1 }, .Status { status: first.clone() }, .Wait { times: 1 }, .Status { status: second }, .Wait { times: 1 }]
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.Log.Null, FakeAgent.Scripted(first), ScriptedShell(steps) } {
+        let _ = follow(setup(), [])
+        let offers = Seen.seen()
+        assert offers.len() == 3
+        assert offers[0].starts_with("notify A long recording is on the Pocket (5:00:00): ") && offers[0].ends_with("[over-wifi]")
+        assert offers[1].starts_with("notify 2 recordings are on the Pocket (5:01:00): ")
+    }
+}
+
+test "the device is remembered for the next start, and seen until the end when connected" {
+    let connected = connected_snapshot()?.status
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.Log.Null, FakeAgent.Scripted(connected), ScriptedShell([.Wait { times: 8 }]) } {
+        let _ = follow(setup(), [])
+        let device = load_prefs(PREFS).device.get()?
+        assert device.battery == .Some(82)
+        assert device.seen_at != test_device()?.seen_at && pocket.moment_now().seconds_since(device.seen_at) == 0
+    }
+    let steps: Vec<Step> = [.Wait { times: 1 }]
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.Log.Null, FakeAgent.Scripted(pocket.AgentStatus {}), ScriptedShell(steps) } {
+        Prefs { delete_after: true, device: .Some(test_device()?) }.save(PREFS)?
+        let _ = follow(TraySetup { folder: .None, prefs_path: PREFS, problem: .Some("no device configured") }, [])
+        let shown = Seen.displays()[0].clone()
+        assert shown.face == Face { level: .Some(82), look: .Offline }
+        assert titled(shown, "headline") == "Pocket: no device configured"
+        assert titled(shown, "delete-after") == "x Delete from the Pocket after download"
+        assert (load_prefs(PREFS).device.get()?) == test_device()?
+    }
+}
+
+test "without an agent a click asks nothing of it" {
+    let steps: Vec<Step> = [.Click { click: .SyncNow }, .Click { click: .Primary }, .Click { click: .Connection }]
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.Log.Null, FakeAgent.Scripted(connected_snapshot()?.status), ScriptedShell(steps) } {
+        let _ = follow(TraySetup { folder: .None, prefs_path: PREFS, problem: .Some("no device configured") }, [])
+        assert FakeAgent.asked() == [pocket.Control.Quit]
+    }
+}
+
+test "the history opens its files, or the folder for what was taken away" {
+    let steps: Vec<Step> = [
+        .Click { click: .ShowSaved { path: "/rec/here.mp3" } }, .Click { click: .ShowSaved { path: "/rec/gone.mp3" } }, .Click { click: .Reveal { path: "/rec/gone.mp3" } }, .Click { click: .OpenFolder },
+    ]
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.Log.Null, FakeAgent.Scripted(pocket.AgentStatus {}), ScriptedShell(steps) } {
+        std.sys.Fs.make_dir_all("/rec")?
+        std.sys.Fs.write("/rec/here.mp3", std.bytes.of_str("audio"))?
+        let entry = Entry { name: "here", path: "/rec/here.mp3", recorded_at: .None, duration_s: 58, downloaded_at: pocket.moment_now() }
+        let _ = follow(setup(), [entry])
+        assert Seen.seen() == ["reveal /rec/here.mp3", "open /rec", "reveal /rec/gone.mp3", "open /rec", "quit"]
+        assert Seen.displays()[0].menu[9].items[0].id == "saved:/rec/here.mp3"
+    }
+}
+
+test "one recording is downloaded, or deleted once that is confirmed" {
+    let status = waiting_snapshot([60])?.status
+    let id = pocket.RecordingId.parse("2026-12-07", "20261207090000")?
+    let gone = pocket.RecordingId.parse("2026-12-07", "20261207100000")?
+    let steps: Vec<Step> = [
+        .Click { click: .Download { id: id.clone() } }, .Click { click: .Delete { id: id.clone() } }, .Click { click: .Delete { id: gone.clone() } },
+        .Click { click: .DeleteConfirmed { id: id.clone() } }, .Click { click: .DeleteConfirmed { id: gone.clone() } }, .Click { click: .SetClock },
+    ]
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.Log.Null, FakeAgent.Scripted(status), ScriptedShell(steps) } {
+        let _ = follow(setup(), [])
+        let seen = Seen.seen()
+        assert seen.len() == 2 && seen[1] == "quit"
+        assert seen[0].starts_with("ask Delete the recording from the Pocket? (") && seen[0].ends_with("[delete-confirmed:2026-12-07/20261207090000]")
+        let listed = pocket.Recording { id: id.clone(), duration_s: 60 }
+        assert FakeAgent.asked() == [
+            pocket.Control.Download { recording: listed.clone() }, .Delete { recording: listed.clone() }, .Delete { recording: pocket.Recording { id: gone.clone() } }, .SetClock, .Quit,
+        ]
+    }
+}
+
+test "a manual wifi backend is refused before the agent is asked" {
+    let status = waiting_snapshot([60])?.status
+    let manual = TraySetup { is_wifi_manual: true, ..setup() }
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.Log.Null, FakeAgent.Scripted(status), ScriptedShell([.Click { click: .DownloadOverWifi }]) } {
+        let _ = follow(manual, [])
+        assert FakeAgent.asked() == [pocket.Control.Quit]
+        assert Seen.seen() == ["notify Could not download over WiFi: wifi.backend is `manual` in the configuration; run `pocket wifi-transfer` in a terminal, which says when to switch []", "quit"]
+    }
+}
+
+test "the login item is switched to what it is not" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.Log.Null, FakeAgent.Scripted(pocket.AgentStatus {}), ScriptedShell([.Click { click: .OpenAtLogin }, .Click { click: .OpenAtLogin }]) } {
+        let _ = follow(setup(), [])
+        assert Seen.seen() == ["login true", "login false", "quit"]
+        assert [titled(d, "open-at-login") for d in Seen.displays()] == ["Open at login", "x Open at login", "Open at login"]
+    }
+}
+
+test "quitting during a wifi download stops it and waits for this Mac's own network" {
+    let joining = pocket.AgentStatus { link: .Released, work: .JoiningWifi }
+    let steps: Vec<Step> = [.Click { click: .Quit }, .Wait { times: 40 }, .Click { click: .Quit }, .Status { status: pocket.AgentStatus { link: .Released } }, .Wait { times: 100 }]
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.Log.Null, FakeAgent.Scripted(joining), ScriptedShell(steps) } {
+        let begun = std.sys.Clock.now()
+        let _ = follow(setup(), [])
+        assert FakeAgent.asked() == [pocket.Control.StopWifi, .Quit]
+        assert (std.sys.Clock.now() - begun) / pocket.SECOND == 10
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.Log.Null, FakeAgent.Scripted(joining), ScriptedShell([.Click { click: .Quit }, .Wait { times: 1000 }]) } {
+        let begun = std.sys.Clock.now()
+        let _ = follow(setup(), [])
+        assert (std.sys.Clock.now() - begun) / pocket.SECOND == 60
+    }
+}
+
+test "the history is read on a task of its own" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.Log.Null, std.tasks.PoolTasks } {
+        let store = pocket.Store { root: "/rec", layout: .Flat }
+        let _ = store.save(pocket.Recording { id: pocket.RecordingId.parse("2026-12-07", "PH261207171015")?, duration_s: 58 }, std.bytes.of_str("audio"), true, .Ble)?
+        let wanted = std.sync.Channel.unbounded<bool>()
+        let found = std.sync.Channel.unbounded<Vec<Entry>>()
+        let entries = scope {
+            let reader = fork { read_histories(.Some("/rec"), wanted, found) }
+            let _ = wanted.send(true)
+            let entries = found.recv() catch { std.sync.ChannelClosed { .. } => [] }
+            wanted.close()
+            std.tasks.Task.join_ok(move reader)
+            entries
+        }
+        assert [e.name.clone() for e in entries] == ["PH261207171015"]
+        std.sync.Channel.release(move wanted)
+        std.sync.Channel.release(move found)
+    }
+}

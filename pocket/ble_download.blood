@@ -1,0 +1,194 @@
+/// Downloading a recording over Bluetooth.
+///
+/// `APP&U&<date>&<name>` starts the transfer; the device announces the size (`MCU&U&<size>`),
+/// streams the file as audio notifications, and ends with `MCU&OFF`. The transfer only runs while
+/// the audio characteristic is subscribed.
+namespace pocket
+
+/// Where audio notifications go: nowhere (so it is live audio), thrown away because it is only
+/// subscribed so a transfer runs that the WiFi path switches away, or to a download.
+@derive(Copy, Eq, Show)
+pub enum AudioSink { Off, Discard, Collect }
+
+/// Drops the duplicate notification firmware 1.8.9 sends.
+///
+/// The device sends a file in 4096-byte blocks, each split into MTU-sized notifications with a
+/// short one at the end (16 × 244 + 192 with a 247-byte MTU). Firmware 1.8.9 sends that closing
+/// notification twice, and the announced size counts both copies (upstream #42). A notification
+/// is dropped only when it comes right after a short one that closed a block exactly and is
+/// byte-identical to it, so a quiet passage, whose packets can repeat, is never touched.
+pub struct BlockDeduper {
+    priv block_fill: u64 = 0
+    priv max_packet: u64 = 0
+    /// The packet that just closed a block, if `tail_set`.
+    priv tail: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv tail_set: bool = false
+}
+
+/// True to keep `packet`, false if it is the duplicate of a block's closing packet.
+pub fn BlockDeduper.accept(mut d: BlockDeduper, packet: [u8]) -> bool {
+    if d.tail_set {
+        d.tail_set = false
+        if std.bytes.eq(d.tail.view_of(), packet) { return false }
+    }
+    d.max_packet = std.num.max<u64>(d.max_packet, packet.len())
+    d.block_fill += packet.len()
+    if d.block_fill == BLE_BLOCK_SIZE && packet.len() < d.max_packet {
+        d.tail.clear()
+        d.tail.push_bytes(packet)
+        d.tail_set = true
+    }
+    d.block_fill %= BLE_BLOCK_SIZE
+    true
+}
+
+/// The audio of one Bluetooth download.
+pub struct Collector {
+    pub data: Vec<u8> = Vec.new()
+    /// Everything that arrived, duplicates included: the announced size counts them.
+    pub received: u64 = 0
+    pub duplicate_bytes: u64 = 0
+    priv deduper: BlockDeduper = BlockDeduper {}
+    /// What had arrived when the size was announced, if anything had.
+    priv early: Early = Early {}
+}
+
+/// Audio from before the size was announced. A transfer another client gave up on goes on until
+/// the next one starts, so it is most likely that one's.
+@derive(Copy)
+priv struct Early { received: u64 = 0, kept: u64 = 0, duplicate_bytes: u64 = 0 }
+
+pub fn Collector.size_announced(mut c: Collector) { c.early = Early { received: c.received, kept: c.data.len(), duplicate_bytes: c.duplicate_bytes } }
+
+/// Bytes that arrived since the size was announced.
+pub fn Collector.since_announced(c: Collector) -> u64 { c.received - c.early.received }
+
+/// Drops what came before the announcement if a whole file of `size` bytes came after it.
+pub fn Collector.trim_to(mut c: Collector, size: u64) {
+    if c.early.received == 0 || c.since_announced() < size { return }
+    c.data = c.data[c.early.kept..].to_vec()
+    c.received -= c.early.received
+    c.duplicate_bytes -= c.early.duplicate_bytes
+    c.early = Early {}
+}
+
+pub fn Collector.feed(mut c: Collector, packet: [u8]) {
+    c.received += packet.len()
+    if c.deduper.accept(packet) { c.data.push_bytes(packet) } else { c.duplicate_bytes += packet.len() }
+}
+
+/// How far a transfer has got: bytes received so far, and the size the device announced, once it
+/// has.
+@derive(Copy, Eq, Show)
+pub struct TransferProgress { pub received: u64, pub total: Option<u64> }
+
+/// What one Bluetooth transfer delivered. Whether to trust it is the caller's call; see
+/// [[BleTransfer.is_complete]] and [[BleTransfer.is_verified]].
+@derive(Eq)
+pub struct BleTransfer {
+    /// The audio, without firmware 1.8.9's duplicate notifications.
+    pub data: Vec<u8> = Vec.new()
+    /// The size the device announced (`MCU&U&<size>`), if it did.
+    pub announced: Option<u64>
+    /// Bytes that arrived, duplicates included.
+    pub received: u64
+    /// Bytes of duplicate notifications dropped.
+    pub duplicate_bytes: u64 = 0
+    /// The connection dropped during the transfer.
+    pub link_lost: bool
+}
+
+/// Neither cut short by a dropped link nor short of the announced size.
+pub fn BleTransfer.is_complete(t: BleTransfer) -> bool {
+    !t.link_lost && (match t.announced { .Some(size) => t.received >= size, .None => true })
+}
+
+/// The device announced a size and exactly that many bytes arrived. Only a verified download may
+/// later justify deleting the recording from the device.
+pub fn BleTransfer.is_verified(t: BleTransfer) -> bool {
+    !t.link_lost && (match t.announced { .Some(size) => size > 0 && size == t.received, .None => false })
+}
+
+/// Downloads a recording over Bluetooth, calling `progress` as data arrives.
+///
+/// Returns whatever arrived, even if the transfer stalled or the link dropped, so the caller
+/// decides what to keep; [[download]] retries and checks it.
+pub fn Pocket.download_ble(mut p: Pocket, id: RecordingId, progress: TransferProgress -> ()) -> BleTransfer needs { Radio, std.sys.Clock, std.Log } fails { Error } {
+    Radio.take_turn(p.core.link)?
+    p.ensure_not_recording("download")?
+    let timing = p.core.timing
+    // Audio that is already here belongs to an earlier transfer.
+    p.core.catch_up()
+    p.core.mail.collector = Collector {}
+    p.core.mail.audio = .Collect
+    let mark = try {
+        Radio.set_audio_subscription(p.core.link, true)?
+        p.core.send(.Transfer { id: id.clone() })?
+    } catch {
+        e => {
+            p.stop_audio()
+            fail e
+        }
+    }
+
+    let announced: Option<u64> = .None
+    let ended_at: Option<u64> = .None
+    let position = mark
+    let reported: Option<TransferProgress> = .None
+    let received: u64 = 0
+    let last_audio = std.sys.Clock.now()
+    while true {
+        position = p.core.mail.log.oldest_from(position)
+        while position < p.core.mail.log.end() {
+            if p.core.mail.log.at(position) is .Some(message) {
+                if message.message is .TransferSize { size } { if announced is .None { announced = .Some(size) } }
+                if message.message is .TransferEnd { if ended_at is .None { ended_at = .Some(message.at) } }
+            }
+            position += 1
+        }
+        let now = std.sys.Clock.now()
+        if p.core.mail.collector.received != received {
+            received = p.core.mail.collector.received
+            last_audio = now
+        }
+        let current = TransferProgress { received, total: announced }
+        if reported != .Some(current) {
+            progress(current)
+            reported = .Some(current)
+        }
+        if p.core.mail.disconnected { break }
+        if announced is .Some(size) { if size > 0 && p.core.mail.collector.since_announced() >= size { break } }
+        let wake = last_audio + timing.transfer_stall
+        if ended_at is .Some(at) { wake = std.num.min<u64>(wake, at + timing.transfer_end_grace) }
+        if now >= wake {
+            std.Log.debug("transfer ended or stalled after $received bytes")
+            break
+        }
+        let _ = p.core.pump(wake)
+    }
+
+    let link_lost = p.core.mail.disconnected
+    p.stop_audio()
+    if announced is .Some(size) { p.core.mail.collector.trim_to(size) }
+    let Collector { data, received: total_received, duplicate_bytes, .. } = std.mem.replace<Collector>(mut p.core.mail.collector, Collector {})
+    if duplicate_bytes > 0 { std.Log.debug("dropped $duplicate_bytes bytes of duplicated notifications") }
+    BleTransfer { data: move data, announced, received: total_received, duplicate_bytes, link_lost }
+}
+
+/// Subscribes to the audio characteristic and throws the data away.
+///
+/// A transfer runs only while something is subscribed (without a subscriber the device ends it at
+/// once with `MCU&OFF`), and switching a transfer to WiFi needs a running one, so the WiFi path
+/// subscribes and discards.
+pub fn Pocket.start_audio_sink(mut p: Pocket) needs { Radio } fails { Error } {
+    p.core.mail.audio = .Discard
+    Radio.set_audio_subscription(p.core.link, true)?
+}
+
+/// Ends the subscription a transfer needed, unless the live stream still wants it.
+pub fn Pocket.stop_audio(mut p: Pocket) needs { Radio, std.Log } {
+    p.core.mail.audio = .Off
+    if p.core.is_connected() && !p.core.mail.listening {
+        Radio.set_audio_subscription(p.core.link, false) catch { e => std.Log.debug("unsubscribing from audio failed: $e") }
+    }
+}

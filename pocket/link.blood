@@ -1,0 +1,58 @@
+/// The seam between the protocol and the radio.
+///
+/// A [[Radio]] finds devices, opens links to them, writes commands and switches the audio
+/// subscription; everything the device sends is taken in with [[Radio.next_event]]. The
+/// Bluetooth layer and the simulator both implement it, so everything above is tested without
+/// hardware. Times are nanoseconds on [[std.sys.Clock.now]]'s clock.
+namespace pocket
+
+pub const MILLISECOND: u64 = 1_000_000
+pub const SECOND: u64 = 1_000_000_000
+
+/// Names one connection of a [[Radio]].
+@derive(Copy, Eq, Show, Hash)
+pub struct LinkId { pub raw: u64 }
+
+/// Something the device sent, or the end of the connection.
+@derive(Eq, Show)
+pub enum LinkEvent {
+    /// A notification on the command characteristic: one or more `MCU&` replies.
+    Reply { text: str }
+    /// A notification on the audio characteristic.
+    Audio { bytes: Vec<u8> }
+    /// The connection is gone. Nothing follows it.
+    Disconnected
+}
+
+/// An event and when it arrived.
+@derive(Eq, Show)
+pub struct Arrival { pub at: u64, pub event: LinkEvent }
+
+pub shareable service Radio {
+    /// Every device that advertised within `duration`.
+    fn scan(duration: u64) -> Vec<Advertisement> fails { Error };
+    /// The device with `address`, if it advertises within `timeout`.
+    fn find(address: str, timeout: u64) -> Option<Advertisement> fails { Error };
+    /// Connects to the device with `address`, subscribed to its replies.
+    fn connect(address: str, timeout: u64) -> LinkId fails { Error };
+    /// Waits until this connection may write, where it shares the device with others; a
+    /// connection of its own always may. What arrives afterwards answers this one.
+    fn take_turn(link: LinkId) fails { Error };
+    /// Writes an encoded command (`APP&…`) to the command characteristic.
+    fn write_command(link: LinkId, payload: str) fails { Error };
+    /// Subscribes to or unsubscribes from the audio characteristic. A Bluetooth transfer runs
+    /// only while something is subscribed.
+    fn set_audio_subscription(link: LinkId, subscribed: bool) fails { Error };
+    /// The next event, in the order they arrived, waiting for one until `deadline`.
+    fn next_event(link: LinkId, deadline: u64) -> Option<Arrival>;
+    /// Wakes a wait in [[Radio.next_event]] on another task, or the next one if none is waiting: it
+    /// answers `None` before its deadline. With `give_up`, a [[Radio.find]] or [[Radio.connect]] under
+    /// way, or the next one, ends at once too, as if the device were not there. Only an agent, which
+    /// shares its device, uses it.
+    fn interrupt(give_up: bool);
+    /// Closes the connection.
+    fn disconnect(link: LinkId) fails { Error };
+}
+
+/// Sleeps `ns` nanoseconds.
+pub fn pause(ns: u64) needs { std.sys.Clock } { std.time.sleep(std.time.nanos(ns)) }

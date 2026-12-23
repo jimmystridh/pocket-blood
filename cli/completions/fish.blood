@@ -1,0 +1,83 @@
+namespace pocket_cli
+
+priv const FISH_HELPERS: str = r#"# Print an optspec for argparse to handle cmd's options that are independent of any subcommand.
+function __fish_@name@_global_optspecs
+    string join \n@specs@
+end
+
+function __fish_@name@_needs_command
+    # Figure out if the current invocation already has a command.
+    set -l cmd (commandline -opc)
+    set -e cmd[1]
+    argparse -s (__fish_@name@_global_optspecs) -- $cmd 2>/dev/null
+    or return
+    if set -q argv[1]
+        # Also print the command, so this can be used to figure out what it is.
+        echo $argv[1]
+        return 1
+    end
+    return 0
+end
+
+function __fish_@name@_using_subcommand
+    set -l cmd (__fish_@name@_needs_command)
+    test -z "$cmd"
+    and return 1
+    contains -- $cmd[1] $argv
+end
+
+"#
+
+pub fn fish_script(cmd: CommandSpec) -> str {
+    let specs = ""
+    for a in cmd.args {
+        specs.push(" ")
+        if a.short.len() > 0 { specs.push("${a.short}/") }
+        specs.push(a.long)
+        if a.takes_value() { specs.push("=") }
+    }
+    let out = filled(FISH_HELPERS, [("name", cmd.name.clone()), ("specs", specs)])
+    push_fish_lines(cmd.name, [], cmd, mut out)
+    out
+}
+
+priv fn in_single_quotes(text: str) -> str { text.replace("\\", "\\\\").replace("'", "\\'") }
+
+priv fn push_fish_lines(root: str, above: Vec<str>, cmd: CommandSpec, mut out: str) {
+    if above.len() > 2 { return }
+    let condition: str = match above.len() {
+        0 => "__fish_${root}_needs_command"
+        1 => {
+            let using = "__fish_${root}_using_subcommand ${above[0]}"
+            if cmd.commands.len() > 0 { using.push("; and not __fish_seen_subcommand_from") }
+            for sub in cmd.commands { for name in sub.names() { using.push(" $name") } }
+            using
+        }
+        _ => "__fish_${root}_using_subcommand ${above[0]}; and __fish_seen_subcommand_from ${above[1]}"
+    }
+    let start = "complete -c $root -n \"$condition\""
+    let options = cmd.valued()
+    options.append_cloned(cmd.switches())
+    for a in options {
+        out.push(start)
+        if a.short.len() > 0 { out.push(" -s ${a.short}") }
+        out.push(" -l ${a.long} -d '${in_single_quotes(a.help)}'")
+        if a.takes_value() {
+            let choices = a.possible_values()
+            if choices.len() > 0 {
+                let listed: Vec<str> = ["$c\\t''" for c in choices]
+                out.push(" -r -f -a \"${std.text.join(listed, "\n")}\"")
+            } else { out.push(if a.takes is .Path { " -r -F" } else { " -r" }) }
+        }
+        out.push("\n")
+    }
+    let no_files = if cmd.positionals().len() == 0 { " -f" } else { "" }
+    for sub in cmd.commands { for name in sub.names() { out.push("$start$no_files -a \"$name\" -d '${in_single_quotes(sub.about)}'\n") } }
+    for sub in cmd.commands {
+        for name in sub.names() {
+            let path = above.clone()
+            path.push(name.clone())
+            push_fish_lines(root, path, sub, mut out)
+        }
+    }
+}

@@ -1,0 +1,419 @@
+/// The device's access point: raised, joined, and used for transfers.
+///
+/// A caller connects a [[Pocket]], asks [[Pocket.wifi_preflight]], and then:
+///
+///     let session = WifiSession.new(WifiOptions.for_firmware(firmware))
+///     … session.begin(mut p, on_event, should_stop)
+///     … download_each_over_wifi(mut session, mut p, jobs, on_event, should_stop)
+///     session.close(mut p)
+///
+/// [[WifiSession.close]] puts this machine's WiFi back, whatever happened before it; the session is
+/// linear, so a path without it does not compile.
+///
+/// Everything runs in the caller's task. While a session waits, for a reply, the network or the file, it
+/// waits in short turns; between them it sends the pings and status queries that are due, takes in what
+/// arrived over Bluetooth, and asks `should_stop`. Once that says so, what is under way fails with
+/// [[WifiStopped]].
+namespace pocket
+
+/// The battery level below which the device does not run its access point reliably.
+pub const MIN_BATTERY_PERCENT: u8 = 10
+
+/// The longest a session waits before it asks `should_stop` again.
+priv const TURN: u64 = 200_000_000
+
+/// Timings, in nanoseconds, and limits of a [[WifiSession]].
+pub struct WifiOptions {
+    /// Transfer connections the device serves per access point session; see
+    /// [[Firmware.files_per_ap_session]].
+    pub files_per_session: u64 = DEFAULT_FILES_PER_AP_SESSION
+    /// How long joining may take, from raising the access point.
+    pub join_timeout: u64 = 90_000_000_000
+    /// How long until the device reports the client (`WIFIS=1`), from raising it.
+    pub ready_timeout: u64 = 90_000_000_000
+    /// How often to send `APP&WPING` while the access point is up; zero for never.
+    pub heartbeat: u64 = 5_000_000_000
+    /// How often to ask for `WIFIS` while joining.
+    pub status_interval: u64 = 1_000_000_000
+    /// The pause between the file request and the switch to WiFi.
+    pub switch_delay: u64 = 300_000_000
+    /// How long to keep trying to connect to the transfer socket.
+    pub connect_wait: u64 = 15_000_000_000
+    /// The pause between connection attempts.
+    pub connect_retry: u64 = 500_000_000
+    /// How long to wait for acknowledgements of `WIFIO` and `WIFIC`.
+    pub ack_timeout: u64 = 5_000_000_000
+    /// How long to wait for the credentials.
+    pub credentials_timeout: u64 = 5_000_000_000
+    /// How long to wait for the size of a requested file.
+    pub size_timeout: u64 = 10_000_000_000
+    /// How long to wait for `MCU&OFF` after a file.
+    pub off_timeout: u64 = 10_000_000_000
+    /// Pauses between lowering and raising the access point, one per try (the first raise of a session
+    /// skips the first). Right after a reset transfer, firmware 1.8 was seen to ignore the first
+    /// `WIFIO`; the next restart worked.
+    pub restart_waits: Vec<u64> = [2_000_000_000, 5_000_000_000, 10_000_000_000]
+    /// Socket timeouts.
+    pub receive: ReceiveOptions = ReceiveOptions {}
+}
+
+/// The defaults, with the connection limit of `firmware`.
+pub fn WifiOptions.for_firmware(firmware: Firmware) -> WifiOptions { WifiOptions { files_per_session: firmware.files_per_ap_session() } }
+
+/// What a [[WifiSession]] reports while it works.
+@derive(Eq, Show)
+pub enum WifiEvent {
+    /// The access point is coming up; this machine is joining it.
+    Joining { ssid: str }
+    /// This machine is on the access point and the device reports it.
+    Joined { ssid: str }
+    /// The access point did not come up; it is being restarted.
+    AccessPointRetry
+    /// The access point is restarting for the next files.
+    Restarting
+    /// The device dropped the transfer connection, or the file came up short; it is tried again on a
+    /// fresh access point.
+    Retrying { reason: str }
+    /// Data arrived.
+    Progress { progress: TransferProgress }
+    /// The device did not report the end of a transfer (`MCU&OFF`).
+    MissingEnd
+}
+
+/// A file transferred over WiFi.
+pub struct WifiTransfer {
+    /// Exactly the size the device announced.
+    pub data: Vec<u8>
+    /// Whether the end marker followed.
+    pub marker_ok: bool
+    /// How long it took, from the request to the last byte, in nanoseconds.
+    pub elapsed: u64
+}
+
+/// Bytes per second.
+pub fn WifiTransfer.rate(t: WifiTransfer) -> f64 { if t.elapsed == 0 { 0.0 } else { t.data.len().to_f64() * 1_000_000_000.0 / t.elapsed.to_f64() } }
+
+/// Checks that the device can serve WiFi transfers: firmware 1.7 or 1.8 (unless `force`), and a battery
+/// of at least [[MIN_BATTERY_PERCENT]]. Returns the firmware.
+pub fn Pocket.wifi_preflight(mut p: Pocket, force: bool) -> Firmware needs { Radio, std.sys.Clock, std.Log } fails { Error } {
+    let firmware = p.firmware()?
+    if !firmware.wifi_transfer_known() && !force { fail .Wifi { error: .UnsupportedFirmware { version: firmware.version.clone() } } }
+    let percent = p.battery()?
+    if percent < MIN_BATTERY_PERCENT { fail .Wifi { error: .LowBattery { percent } } }
+    firmware
+}
+
+pub bundle WifiServices = { Radio, TransferSocket, HostWifi, std.sys.Clock, std.Log }
+
+/// The device's access point, raised and joined, for transfers.
+///
+/// [[WifiSession.begin]] raises it and moves this machine onto it, [[WifiSession.download]] transfers
+/// one file, and [[WifiSession.close]] lowers it and puts this machine's WiFi back.
+pub linear struct WifiSession {
+    priv options: WifiOptions
+    priv ssid: Option<str> = .None
+    priv connections: u64 = 0
+    priv ap_starts: u32 = 0
+    priv raised: bool = false
+    priv prepared: bool = false
+    priv audio: bool = false
+    /// When the next `APP&WPING` is due, once the session has begun.
+    priv ping_at: Option<u64> = .None
+    /// When the next `APP&WIFIS` is due, while joining.
+    priv status_at: Option<u64> = .None
+}
+
+/// A session that has not started: nothing has happened yet.
+pub fn WifiSession.new(move options: WifiOptions) -> WifiSession { WifiSession { options: move options } }
+
+/// The access point's SSID, once known.
+pub fn WifiSession.ssid(w: WifiSession) -> Option<str> { w.ssid.clone() }
+
+/// How many times the access point came up.
+pub fn WifiSession.ap_starts(w: WifiSession) -> u32 { w.ap_starts }
+
+/// Raises the access point and moves this machine onto it. Whether it succeeds, fails or is stopped,
+/// [[WifiSession.close]] afterwards undoes whatever part of it ran.
+pub fn WifiSession.begin(mut w: WifiSession, mut p: Pocket, on_event: WifiEvent -> (), should_stop: () -> bool) needs { WifiServices } fails { Error, WifiStopped } {
+    p.ensure_not_recording("transfer over WiFi")?
+    HostWifi.setup()?
+    w.audio = true
+    p.start_audio_sink()?
+    if w.options.heartbeat > 0 { w.ping_at = .Some(std.sys.Clock.now() + w.options.heartbeat) }
+    w.bring_up(mut p, false, on_event, should_stop)?
+}
+
+priv fn send_quietly(mut p: Pocket, command: Command) needs { Radio, std.Log } { try { let _ = p.core.send(command)? } catch { e => std.Log.debug("$command not sent: $e") } }
+
+/// Whether what is due at `at` is due now; if so, it is due again after `interval`.
+priv fn is_due(mut at: Option<u64>, now: u64, interval: u64) -> bool {
+    let due = if at is .Some(time) { now >= time } else { false }
+    if due { at = .Some(now + interval) }
+    due
+}
+
+/// What there is to do between two waits. Gives until when the next one may last.
+priv fn WifiSession.turn(mut w: WifiSession, mut p: Pocket, should_stop: () -> bool) -> u64 needs { Radio, std.sys.Clock, std.Log } fails { WifiStopped } {
+    if should_stop() { fail WifiStopped {} }
+    let now = std.sys.Clock.now()
+    if is_due(mut w.ping_at, now, w.options.heartbeat) { send_quietly(mut p, .WifiPing) }
+    if is_due(mut w.status_at, now, w.options.status_interval) { send_quietly(mut p, .WifiStatus) }
+    p.core.catch_up()
+    let wake = now + TURN
+    std.num.min<u64>(wake, std.num.min<u64>(w.ping_at ?? wake, w.status_at ?? wake))
+}
+
+priv fn WifiSession.rest(mut w: WifiSession, mut p: Pocket, ns: u64, should_stop: () -> bool) needs { Radio, std.sys.Clock, std.Log } fails { WifiStopped } {
+    let until = std.sys.Clock.now() + ns
+    while std.sys.Clock.now() < until {
+        let wake = std.num.min<u64>(until, w.turn(mut p, should_stop)?)
+        pause(wake.saturating_sub(std.sys.Clock.now()))
+    }
+}
+
+/// [[Core.wait_for]] in turns.
+priv fn WifiSession.wait_for_reply<T>(mut w: WifiSession, mut p: Pocket, mark: u64, timeout: u64, select: Message -> Option<T>, should_stop: () -> bool) -> Option<T> needs { Radio, std.sys.Clock, std.Log } fails { WifiStopped } {
+    let deadline = std.sys.Clock.now() + timeout
+    loop {
+        let wake = std.num.min<u64>(deadline, w.turn(mut p, should_stop)?)
+        let picked = p.core.wait_for<T>(mark, wake.saturating_sub(std.sys.Clock.now()), select)
+        if picked is .Some(_) || !p.core.is_connected() || std.sys.Clock.now() >= deadline { return move picked }
+    }
+}
+
+/// [[Core.request]] in turns.
+priv fn WifiSession.ask<T>(mut w: WifiSession, mut p: Pocket, command: Command, timeout: u64, select: Message -> Option<T>, should_stop: () -> bool) -> Option<T> needs { Radio, std.sys.Clock, std.Log } fails { Error, WifiStopped } {
+    let mark = p.core.send(command)?
+    w.wait_for_reply<T>(mut p, mark, timeout, select, should_stop)?
+}
+
+/// Raises the access point, lowering it first when `restart`. If the device ignores `WIFIO`, it is
+/// lowered and raised again with longer pauses, once per [[WifiOptions.restart_waits]]. This machine
+/// leaves the network only once.
+priv fn WifiSession.bring_up(mut w: WifiSession, mut p: Pocket, restart: bool, on_event: WifiEvent -> (), should_stop: () -> bool) needs { WifiServices } fails { Error, WifiStopped } {
+    let tries = std.num.max<u64>(w.options.restart_waits.len(), 1)
+    for attempt in 0..tries {
+        if restart || attempt > 0 {
+            w.lower(mut p, should_stop)?
+            if restart && attempt == 0 { HostWifi.leave()? }
+            w.rest(mut p, w.options.restart_waits.get_cloned(attempt) ?? 0, should_stop)?
+        }
+        try {
+            w.raise(mut p, on_event, should_stop)?
+            return
+        } catch {
+            WifiStopped {} => fail WifiStopped {}
+            Error.Wifi { error } => if !(error is .AccessPoint { .. }) || attempt + 1 == tries || !p.is_connected() { fail Error.Wifi { error } }
+            e => fail e
+        }
+        on_event(.AccessPointRetry)
+    }
+}
+
+priv fn WifiSession.lower(mut w: WifiSession, mut p: Pocket, should_stop: () -> bool) needs { Radio, std.sys.Clock, std.Log } fails { Error, WifiStopped } {
+    let _ = w.ask<bool>(mut p, .WifiDown, w.options.ack_timeout, { m => if m is .WifiDown { .Some(true) } else { .None } }, should_stop)?
+    w.raised = false
+}
+
+/// `WIFIO`, then `WIFI` for the credentials, then join while `WIFIS` is polled until it reports a client:
+/// the vendor app's order on firmware 1.8.
+priv fn WifiSession.raise(mut w: WifiSession, mut p: Pocket, on_event: WifiEvent -> (), should_stop: () -> bool) needs { WifiServices } fails { Error, WifiStopped } {
+    let since = p.mark()
+    let raised_at = std.sys.Clock.now()
+    w.raised = true
+    let acknowledged = w.ask<bool>(mut p, .WifiUp, w.options.ack_timeout, { m => if m is .WifiUp { .Some(true) } else { .None } }, should_stop)?
+    if acknowledged is .None { fail Error.Wifi { error: .AccessPoint { reason: "the device did not acknowledge APP&WIFIO" } } }
+    let ssid = match w.ssid() { .Some(known) => known, .None => w.fetch_credentials(mut p, should_stop)? }
+    on_event(.Joining { ssid: ssid.clone() })
+    w.status_at = .Some(std.sys.Clock.now())
+    defer { w.status_at = .None }
+    w.join(mut p, ssid, raised_at + w.options.join_timeout, should_stop)?
+    w.wait_until_ready(mut p, since, raised_at + w.options.ready_timeout, should_stop)?
+    w.connections = 0
+    w.ap_starts += 1
+    on_event(.Joined { ssid })
+}
+
+/// Asks for the access point's credentials and prepares this machine to join it.
+priv fn WifiSession.fetch_credentials(mut w: WifiSession, mut p: Pocket, should_stop: () -> bool) -> str needs { WifiServices } fails { Error, WifiStopped } {
+    let credentials = w.ask<(str, str)>(mut p, .WifiCredentials, w.options.credentials_timeout, { m => if m is .WifiCredentials { ssid, password } { .Some((ssid.clone(), password.clone())) } else { .None } }, should_stop)?
+    let .Some((ssid, password)) = credentials else { fail Error.Wifi { error: .Transfer { reason: "the device did not report its WiFi credentials" } } }
+    // Set first: a profile half made by a failed prepare still needs removing.
+    w.prepared = true
+    HostWifi.prepare(ssid, password)?
+    w.ssid = .Some(ssid.clone())
+    ssid
+}
+
+priv fn WifiSession.join(mut w: WifiSession, mut p: Pocket, ssid: str, deadline: u64, should_stop: () -> bool) needs { WifiServices } fails { Error, WifiStopped } {
+    loop {
+        let wake = w.turn(mut p, should_stop)?
+        if HostWifi.join(ssid, std.num.min<u64>(deadline, wake))? { return }
+        if std.sys.Clock.now() >= deadline { fail Error.Wifi { error: .Join { reason: "could not join $ssid within ${w.options.join_timeout / SECOND}s" } } }
+    }
+}
+
+/// Waits until the device has reported a client since the mark `since`.
+priv fn WifiSession.wait_until_ready(mut w: WifiSession, mut p: Pocket, since: u64, deadline: u64, should_stop: () -> bool) needs { Radio, std.sys.Clock, std.Log } fails { Error, WifiStopped } {
+    let remaining = std.num.max<u64>(deadline.saturating_sub(std.sys.Clock.now()), 100 * MILLISECOND)
+    let ready = w.wait_for_reply<bool>(mut p, since, remaining, { m => if m is .WifiStatus { status } { if status == .ClientJoined { .Some(true) } else { .None } } else { .None } }, should_stop)?
+    if ready is .Some(_) { return }
+    if !p.is_connected() { fail Error.Disconnected }
+    fail Error.Wifi { error: .Join { reason: "the device never reported a client (WIFIS=1)" } }
+}
+
+/// Transfers one recording.
+///
+/// If the device drops the transfer connection or the file stops part way (both seen on firmware 1.8), it
+/// is tried once more on a fresh access point: that takes a fraction of the time Bluetooth would. Every
+/// other failure fails the file.
+pub fn WifiSession.download(mut w: WifiSession, mut p: Pocket, recording: Recording, on_event: WifiEvent -> (), should_stop: () -> bool) -> WifiTransfer needs { WifiServices } fails { Error, WifiStopped } {
+    try { return w.download_once(mut p, recording, on_event, should_stop)? } catch {
+        WifiStopped {} => fail WifiStopped {}
+        Error.Wifi { error } => {
+            let .Some(reason) = retry_reason(error) else { fail Error.Wifi { error } }
+            if !p.is_connected() { fail Error.Wifi { error } }
+            std.Log.info("WiFi transfer of ${recording.id} tried again: $reason")
+            on_event(.Retrying { reason })
+        }
+        e => fail e
+    }
+    w.download_once(mut p, recording, on_event, should_stop)?
+}
+
+/// Why the file may be tried again, if it may.
+priv fn retry_reason(error: WifiError) -> Option<str> { match error { .Dropped { reason } | .Incomplete { reason } => .Some(reason.clone()), _ => .None } }
+
+priv fn WifiSession.download_once(mut w: WifiSession, mut p: Pocket, recording: Recording, on_event: WifiEvent -> (), should_stop: () -> bool) -> WifiTransfer needs { WifiServices } fails { Error, WifiStopped } {
+    if w.connections >= w.options.files_per_session {
+        on_event(.Restarting)
+        w.bring_up(mut p, true, on_event, should_stop)?
+    }
+    let connections = w.connections + 1
+    // Unless the file arrives, the access point may not be listening any more, or the device's state is
+    // unknown: the next file gets a fresh one.
+    w.connections = w.options.files_per_session
+    // The connection must be open BEFORE the switch: APP&U&WIFI with no client connected hangs the device
+    // until it reports MCU&SHUT.
+    let socket = w.connect(mut p, should_stop)?
+    defer TransferSocket.close(socket)
+    let transfer = w.transfer(mut p, recording, socket, on_event, should_stop)?
+    w.connections = connections
+    transfer
+}
+
+priv fn WifiSession.connect(mut w: WifiSession, mut p: Pocket, should_stop: () -> bool) -> SocketId needs { WifiServices } fails { Error, WifiStopped } {
+    let deadline = std.sys.Clock.now() + w.options.connect_wait
+    loop {
+        let refusal = try { return TransferSocket.dial()? } catch { e => io_message(e) }
+        if std.sys.Clock.now() >= deadline { fail Error.Wifi { error: .Connect { reason: "the transfer socket did not accept a connection within ${w.options.connect_wait / SECOND}s ($refusal)" } } }
+        w.rest(mut p, w.options.connect_retry, should_stop)?
+    }
+}
+
+priv fn WifiSession.transfer(mut w: WifiSession, mut p: Pocket, recording: Recording, socket: SocketId, on_event: WifiEvent -> (), should_stop: () -> bool) -> WifiTransfer needs { WifiServices } fails { Error, WifiStopped } {
+    let started = std.sys.Clock.now()
+    let announced = w.ask<u64>(mut p, .Transfer { id: recording.id.clone() }, w.options.size_timeout, { m => if m is .TransferSize { size } { .Some(size) } else { .None } }, should_stop)?
+    let .Some(size) = announced else { fail Error.Wifi { error: .Transfer { reason: "the device did not answer the file request (MCU&U)" } } }
+    if size == 0 || is_short(size, recording) { fail Error.Wifi { error: .Transfer { reason: "the device announced only $size bytes, about ${recording.estimated_bytes()} were expected" } } }
+    w.rest(mut p, w.options.switch_delay, should_stop)?
+    let switched = p.core.send(.SwitchToWifi)?
+    let timeouts = w.options.receive
+    let received = receive_file(socket, size, timeouts, { progress => on_event(.Progress { progress }) }, { => try { .Some(w.turn(mut p, should_stop)?) } catch { WifiStopped {} => .None } }) catch {
+        WifiStopped {} => fail WifiStopped {}
+        e => fail Error.Wifi { error: e }
+    }
+    let elapsed = std.sys.Clock.now() - started
+    let ended = w.wait_for_reply<bool>(mut p, switched, w.options.off_timeout, { m => if m is .TransferEnd { .Some(true) } else { .None } }, should_stop)?
+    if ended is .None { on_event(.MissingEnd) }
+    let ReceivedFile { data, marker_ok } = move received
+    WifiTransfer { data: move data, marker_ok, elapsed }
+}
+
+/// Lowers the access point and puts this machine's WiFi back.
+///
+/// Fails only if this machine's WiFi could not be restored; the caller should tell the user to switch
+/// back by hand.
+pub fn WifiSession.close(move w: WifiSession, mut p: Pocket) needs { WifiServices } fails { Error } {
+    let WifiSession { options, raised, prepared, audio, .. } = move w
+    if raised && p.is_connected() {
+        let _ = p.core.request<bool>(.WifiDown, options.ack_timeout, { m => if m is .WifiDown { .Some(true) } else { .None } }) catch { e => {
+            std.Log.debug("lowering the access point failed: $e")
+            .None
+        } }
+    }
+    if audio { p.stop_audio() }
+    if prepared { HostWifi.restore()? }
+}
+
+/// What [[download_each_over_wifi]] should do with one recording.
+@derive(Eq, Show)
+pub struct WifiJob {
+    pub recording: Recording
+    /// Where to save it.
+    pub path: str
+}
+
+/// What [[download_each_over_wifi]] reports while it works.
+pub enum WifiBatchEvent {
+    /// A recording is next: its position, from 1, and recordings in all.
+    Started { index: u64, total: u64, recording: Recording }
+    /// What the session reports about it.
+    Session { event: WifiEvent }
+    /// A recording was saved, transferred at `rate` bytes per second.
+    Saved { saved: Saved, rate: f64, marker_ok: bool }
+    /// A recording failed; nothing of it was saved.
+    Failed { recording: Recording, error: Error }
+}
+
+/// What [[download_each_over_wifi]] did.
+pub struct WifiReport {
+    /// Recordings saved.
+    pub saved: Vec<Saved> = []
+    /// Recordings that failed, with why.
+    pub failed: Vec<FailedDownload> = []
+    /// Recordings left when the run ended early, with the one it was stopped in.
+    pub not_attempted: Vec<Recording> = []
+    /// The run ended because the Bluetooth link was lost; the device may need a power-cycle before it
+    /// connects again.
+    pub link_lost: bool = false
+    /// The run ended because it was asked to stop.
+    pub stopped: bool = false
+}
+
+/// Downloads each job over the session, saving each with a verified sidecar (a WiFi transfer always
+/// delivers exactly the announced size).
+///
+/// A failed file is reported and the run goes on, except when the Bluetooth link is lost, the access point
+/// would not come back, or `should_stop` says so: then the rest are left
+/// ([[WifiReport.not_attempted]]).
+pub fn download_each_over_wifi(mut w: WifiSession, mut p: Pocket, jobs: Vec<WifiJob>, on_event: WifiBatchEvent -> (), should_stop: () -> bool) -> WifiReport needs { WifiServices, std.sys.Fs } {
+    let report = WifiReport {}
+    for i in 0..jobs.len() {
+        let recording = jobs[i].recording.clone()
+        on_event(.Started { index: i + 1, total: jobs.len(), recording: recording.clone() })
+        try {
+            let transfer = w.download(mut p, recording, { event => on_event(.Session { event: event.clone() }) }, should_stop)?
+            let saved = save_recording(jobs[i].path, recording, transfer.data, true, .Wifi)?
+            on_event(.Saved { saved: saved.clone(), rate: transfer.rate(), marker_ok: transfer.marker_ok })
+            report.saved.push(move saved)
+        } catch {
+            WifiStopped {} => {
+                report.stopped = true
+                report.not_attempted = [job.recording.clone() for job in jobs[i..]]
+                return report
+            }
+            e => {
+                on_event(.Failed { recording: recording.clone(), error: e.clone() })
+                report.link_lost = e.is_link_lost() || !p.is_connected()
+                let access_point_gone = if e is .Wifi { error } { error is .AccessPoint { .. } } else { false }
+                report.failed.push(FailedDownload { recording: move recording, error: e })
+                if report.link_lost || access_point_gone {
+                    report.not_attempted = [job.recording.clone() for job in jobs[i + 1..]]
+                    return report
+                }
+            }
+        }
+    }
+    report
+}

@@ -1,0 +1,72 @@
+/// The program's log, on stderr: warnings, and more with `-v` or `POCKET_LOG`.
+namespace pocket_cli
+
+/// The lowest level that is shown, or none.
+pub fn log_level(verbose: u64, wanted: Option<str>) -> Option<std.log.Level> {
+    if wanted is .Some(text) {
+        let level: Option<std.log.Level> = .None
+        let known = false
+        for directive in text.split(",") {
+            let parts = directive.split("=")
+            let target: str = if parts.len() == 1 { "" } else { parts[0].trim().clone() }
+            let name = parts[parts.len() - 1].trim().clone()
+            if target != "" && !target.starts_with("pocket_voice_recorder") { continue }
+            if level_named(name) is .Some(named) {
+                level = named
+                known = true
+            }
+        }
+        if known { return level }
+    }
+    if verbose == 0 { .Some(.Warn) } else if verbose == 1 { .Some(.Info) } else if verbose == 2 { .Some(.Debug) } else { .Some(.Trace) }
+}
+
+/// The level called `name`, where `off` is none at all.
+priv fn level_named(name: str) -> Option<Option<std.log.Level>> {
+    let lower = pocket.ascii_lower(name)
+    if lower == "off" { return .Some(.None) }
+    let levels: Vec<std.log.Level> = [.Trace, .Debug, .Info, .Warn, .Error]
+    for l in levels { if l.as_str() == lower { return .Some(.Some(l)) } }
+    .None
+}
+
+pub layer StderrLog(lowest: Option<std.log.Level>, ui: Ui): std.Log needs { std.sys.Stdio, std.sys.Clock } {
+    fn enabled(level: std.log.Level, _target: str) -> bool { if lowest is .Some(l) { level.severity() >= l.severity() } else { false } }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let shown = "$msg"
+        for f in fields { shown.push(" ${field_text(f)}") }
+        write_err("${ui.paint(std.time.format_rfc3339(std.sys.Clock.wall()), .Dim)} ${ui.paint(level_label(level), level_style(level))} $shown\n")
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+}
+
+priv fn field_text(f: std.log.Field) -> str {
+    match f {
+        .Str(name, value) => "$name=$value"
+        .Int(name, value) => "$name=$value"
+        .Uint(name, value) => "$name=$value"
+        .Float(name, value) => "$name=$value"
+        .Bool(name, value) => "$name=$value"
+    }
+}
+
+priv fn level_label(level: std.log.Level) -> str {
+    match level {
+        .Trace => "TRACE"
+        .Debug => "DEBUG"
+        .Info => " INFO"
+        .Warn => " WARN"
+        .Error => "ERROR"
+    }
+}
+
+priv fn level_style(level: std.log.Level) -> Style {
+    match level {
+        .Trace => .Cyan
+        .Debug => .Blue
+        .Info => .Green
+        .Warn => .Yellow
+        .Error => .Red
+    }
+}

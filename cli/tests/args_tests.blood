@@ -1,0 +1,44 @@
+/// The command line. That help, error texts and completion scripts are those of the Rust version was
+/// checked against its binary; these keep the rules.
+namespace pocket_cli
+
+priv fn parsed(args: Vec<str>) -> Parsed fails { Stop } { parse_args(pocket_command(), args, 100)? }
+
+/// The exit code and text of `args` that do not get to a command.
+priv fn stopped(args: Vec<str>) -> (u8, str) { try { let _ = parsed(args)?; (0, "ran") } catch { Stop { text, code } => (code, text.clone()) } }
+
+test "global options go before or after the command, joined or apart" {
+    let lines: Vec<Vec<str>> = [["--json", "list", "--date", "2026-12-01"], ["list", "--json", "--date=2026-12-01"]]
+    for args in lines {
+        let got = parsed(args)?
+        assert got.flag("json") && got.text("date") == .Some("2026-12-01") && command_name(got) == "list"
+    }
+    assert parsed(["status", "-vv"])?.count("verbose") == 2 && parsed(["-vv", "status"])?.count("verbose") == 2
+    // As in clap, what comes after the command counts then.
+    assert parsed(["-vv", "status", "-v"])?.count("verbose") == 1
+    assert parsed(["wifi-transfer", "--date", "a", "--timestamp", "b", "-oout.mp3"])?.text("output") == .Some("out.mp3")
+}
+
+test "aliases, defaults and values after --" {
+    assert command_name(parsed(["sync"])?) == "download-all"
+    assert parsed(["scan"])?.seconds("timeout") == 10.0 && parsed(["sniff"])?.seconds("duration") == 30.0
+    assert parsed(["repair", "--", "--odd.mp3", "b"])?.texts("paths") == ["--odd.mp3", "b"]
+}
+
+test "mistakes exit 2 and say what was meant" {
+    let (code, text) = stopped(["downlod"])
+    assert code == 2 && text.contains("unrecognized subcommand 'downlod'") && text.contains("a similar subcommand exists: 'download'") || text.contains("some similar subcommands exist")
+    let unknown = stopped(["list", "--dat", "x"]).1
+    assert unknown.contains("unexpected argument '--dat' found") && unknown.contains("a similar argument exists: '--date'") && unknown.contains("Usage: pocket list")
+    let wrong: Vec<Vec<str>> = [["download"], ["delete", "--yes"], ["scan", "--timeout"], ["scan", "--timeout", "soon"], ["usb", "maybe"], ["status", "--sync-time", "--sync-time"], ["config", "set", "device.address"]]
+    for args in wrong { assert stopped(args).0 == 2 }
+}
+
+test "help is short with -h, whole with --help, and wrapped to the terminal" {
+    let (code, short) = stopped(["pair", "-h"])
+    let whole = stopped(["pair", "--help"]).1
+    assert code == 0 && whole.contains("triple-click the side button") && !short.contains("triple-click") && stopped(["help", "pair"]).1 == whole
+    let narrow = try { let _ = parse_args(pocket_command(), ["pair", "--help"], 50)?; "" } catch { Stop { text, .. } => text.clone() }
+    let wide: Vec<str> = [line.clone() for line in narrow.split("\n") if char_count(line) > 50 && line.trim().contains(" ")]
+    assert wide == []
+}

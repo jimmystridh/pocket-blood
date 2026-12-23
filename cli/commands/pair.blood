@@ -1,0 +1,160 @@
+/// `pair`.
+namespace pocket_cli
+
+priv const LOOK_FOR: u64 = 5_000_000_000
+
+/// Writes `text` to a new `<path>.<stamp>.bak`, owner-only from the start; never overwrites one.
+pub fn write_backup(path: str, text: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { Failure } {
+    let stamp = local_time_text("%Y%m%d-%H%M%S")
+    for n in 1..100u64 {
+        let suffix = if n == 1 { "" } else { "-$n" }
+        let backup = std.path.join(pocket.parent_folder(path), "${pocket.file_name(path)}.$stamp$suffix.bak")
+        let taken = false
+        create_private(backup, text) catch { e => {
+            if !(e.kind is .Exists) { fail io_failure("could not write $backup", e) }
+            taken = true
+        } }
+        if !taken { return backup }
+    }
+    fail failure("too many backups of $path named $stamp")
+}
+
+/// The config as it was, to put back if the device never saw the new key.
+priv struct Previous { priv path: str, priv text: Option<str>, priv backup: Option<str> }
+
+priv fn keep_previous(path: str) -> Previous needs { std.sys.Fs, std.sys.Clock } fails { Failure } {
+    let text: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.Malformed { .. } => fail failure("could not read $path: stream did not contain valid UTF-8")
+        e => {
+            if !(e.kind is .NotFound) { fail io_failure("could not read $path", e) }
+            .None
+        }
+    }
+    let backup: Option<str> = if text is .Some(old) { .Some(write_backup(path, old)?) } else { .None }
+    Previous { path: path.clone(), text, backup }
+}
+
+priv fn Previous.note(p: Previous) -> str { if p.backup is .Some(backup) { " The previous config is in $backup." } else { "" } }
+
+priv fn Previous.restore(p: Previous) needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    if p.text is .Some(old) { write_private(p.path, old)? } else {
+        std.sys.Fs.remove(p.path) catch { e => if !(e.kind is .NotFound) { fail failure(pocket.io_message(e)) } }
+    }
+    // The config itself is the old one again.
+    if p.backup is .Some(backup) { pocket.remove_quietly(backup) }
+}
+
+/// The address from `--address` or the environment (not the config: pairing is for a device that is
+/// not set up yet), else the one Pocket in range.
+priv fn address_to_pair(ctx: Ctx) -> str needs { pocket.Radio, std.sys.Stdio } fails { Failure, pocket.Error } {
+    let given = ctx.args.text("address") ?? ""
+    if given.len() > 0 { return given }
+    if ctx.vars.get("POCKET_ADDRESS") is .Some(address) { return address }
+    ctx.ui.note("Looking for a Pocket in range...")
+    let found = pocket.Radio.scan(LOOK_FOR)?
+    let pockets: Vec<pocket.Advertisement> = [a.clone() for a in found if a.is_likely_pocket()]
+    if pockets.len() == 0 {
+        ctx.ui.error("no Pocket found. Make sure it is reset (the LED pulses blue), nearby, and not connected to a phone.")
+        fail Failure.Reported
+    }
+    if pockets.len() > 1 {
+        let listing: Vec<str> = ["  ${a.name.clone() ?? "?"}  ${a.address}" for a in pockets]
+        fail failure("several Pockets in range; pick one with --address:\n${std.text.join(listing, "\n")}")
+    }
+    ctx.ui.line("Found ${pockets[0].name.clone() ?? "?"} (${pockets[0].address})")
+    pockets[0].address.clone()
+}
+
+priv fn key_to_pair(ctx: Ctx) -> pocket.SessionKey needs { std.sys.Random } fails { Failure, pocket.Error } {
+    let .Some(text) = ctx.args.text("new_key") else { return pocket.SessionKey.generate()? }
+    let key = pocket.SessionKey.parse(text) catch { e => fail failure_of(e).within("--new-key") }
+    if !key.is_canonical() { fail failure("--new-key must be 16 letters and digits") }
+    key
+}
+
+pub fn run_pair(mut ctx: Ctx) needs { CommandServices } fails { Failure, pocket.Error } {
+    let key = key_to_pair(ctx)?
+    let turn = ctx.take_turn("pair")?
+    defer turn.end()
+    let address = address_to_pair(ctx)?
+
+    let configured_address = ctx.file.get(.Address)
+    let configured_key = ctx.file.get(.SessionKey) is .Some
+    if (configured_address is .Some || configured_key) && !ctx.args.flag("yes") {
+        let replaced = "${configured_address ?? "no address"})${if configured_key { " and its session key" } else { "" }}"
+        if !Prompter.confirm("This replaces the configured device ($replaced in the config. Continue?", false)? { fail failure("aborted; nothing changed") }
+    }
+
+    // The previous config goes to a backup first: its key may be the only copy of one the device
+    // still expects. Then the new key is saved before it is sent: once the device takes it, it
+    // refuses every other, so it must not be lost if this run dies.
+    let previous = keep_previous(ctx.file.path())?
+    ctx.file.set(.Address, address)?
+    ctx.file.set(.SessionKey, key.expose())?
+    ctx.file.save()?
+
+    let ui = ctx.ui
+    let sent = false
+    let options = pocket.PairOptions {}
+    let outcome = pocket.pair(address, key, options) { event => match event {
+        .KeySent => {
+            sent = true
+            ui.note("Sending the new session key...")
+        }
+        .Checking { attempt } => if !Interrupts.pending() { ui.note("Checking the pairing over a new connection ($attempt)...") }
+    } } catch { e => {
+        previous.restore()?
+        check_not_interrupted()?
+        ui.error("could not connect to $address: $e. The config is unchanged.")
+        fail Failure.Reported
+    } }
+    // Once the key has gone out the device may have taken it, so it stays.
+    if sent && (outcome is .PairedUnchecked | .Interrupted { .. }) { check_not_interrupted()? }
+    report_pairing(ui, address, ctx.file.path(), previous, outcome)?
+}
+
+/// Says how the pairing went, and puts the config back if the device refused the key.
+priv fn report_pairing(ui: Ui, address: str, config: str, previous: Previous, outcome: pocket.PairOutcome) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure } {
+    let kept = previous.note()
+    let fields: Vec<(str, Json)> = [("address", Json.text(address)), ("config", Json.text(config))]
+    let backup = Json.text_or_null(previous.backup)
+    let failed = true
+    let word = match outcome {
+        .Paired { battery, firmware } => {
+            ui.line(ui.paint("Paired $address", .Green))
+            ui.line("Battery: $battery%   Firmware: $firmware")
+            ui.line("The session key is saved in $config.$kept")
+            fields.push(("battery", Json.number(battery.to_u64())))
+            fields.push(("firmware", Json.text("$firmware")))
+            failed = false
+            "paired"
+        }
+        .PairedUnchecked => {
+            ui.success("Paired $address; the session key is saved in $config. The device did not take a second connection yet (it drops the first one after pairing); check with `pocket status`.$kept")
+            failed = false
+            "paired_unchecked"
+        }
+        .Refused => {
+            previous.restore()?
+            ui.error("this Pocket already has a session key and refused the new one; the config is unchanged. To pair it anyway, do a hardware reset first (see `pocket pair --help`).")
+            backup = JSON_NULL.clone()
+            "refused"
+        }
+        .RefusedOnReconnect => {
+            ui.error("the Pocket refused the new key when reconnecting, so the pairing did not hold; the device was probably not freshly reset. The new key stays in the config in case it did: check with `pocket status`.$kept To pair, do a hardware reset and run pair again (see `pocket pair --help`).")
+            "refused_on_reconnect"
+        }
+        .NoAnswer => {
+            ui.warn("the Pocket did not answer the pairing request. It may have taken the key anyway, so the new key stays in the config: check with `pocket status`.$kept If that fails, reset the device and run pair again.")
+            "no_answer"
+        }
+        .Interrupted { error } => {
+            ui.error("the connection failed during pairing: $error. The device may have taken the key, so it stays in the config: check with `pocket status`.$kept")
+            "interrupted"
+        }
+    }
+    fields.push(("outcome", Json.text(word)))
+    fields.push(("backup", backup))
+    ui.emit(Json.object(fields))
+    if failed { fail .Reported }
+}

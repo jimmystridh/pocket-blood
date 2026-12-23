@@ -1,0 +1,181 @@
+/// Moving this Mac's WiFi with `networksetup`.
+///
+/// macOS 14.4 and later hide the current network's name from programs without location access:
+/// `networksetup -getairportnetwork` says `You are not associated with an AirPort network` even when it
+/// is. So the original network is usually unknown, and [[HostWifi.restore]] turns WiFi off and on
+/// instead, which makes macOS rejoin its preferred network by itself. The device's network is removed
+/// from the preferred list first, so macOS does not pick it again.
+namespace pocket
+
+/// A network interface as `networksetup -listallhardwareports` names it: `Wi-Fi` and `en0`, say.
+@derive(Eq, Show)
+pub struct HardwarePort { pub name: str, pub device: str }
+
+/// The ports in `networksetup -listallhardwareports` output.
+pub fn parse_hardware_ports(text: str) -> Vec<HardwarePort> {
+    let ports: Vec<HardwarePort> = []
+    let name: Option<str> = .None
+    for line in text.lines() {
+        if after_prefix(line, "Hardware Port: ") is .Some(port) { name = .Some(port.trim()) }
+        else if after_prefix(line, "Device: ") is .Some(device) {
+            if std.Option.take(mut name) is .Some(port) { ports.push(HardwarePort { name: move port, device: device.trim() }) }
+        }
+    }
+    ports
+}
+
+/// The WiFi interface among `ports`.
+pub fn wifi_interface(ports: Vec<HardwarePort>) -> Option<str> {
+    for port in ports { if port.name == "Wi-Fi" || port.name == "AirPort" { return .Some(port.device.clone()) } }
+    .None
+}
+
+/// The network in `networksetup -getairportnetwork` output, if macOS tells.
+pub fn current_network(text: str) -> Option<str> { after_prefix(text.trim(), "Current Wi-Fi Network: ") }
+
+/// `networksetup` reports some failures with exit code 0.
+pub fn reports_failure(output: CommandOutput) -> bool {
+    let text = output.text()
+    !output.success() || text.contains("Could not") || text.contains("Error") || text.contains("Failed") || text.contains("failed")
+}
+
+priv fn after_prefix(text: str, prefix: str) -> Option<str> { if text.starts_with(prefix) { .Some(text[prefix.len()..].clone()) } else { .None } }
+
+/// Something to ask of `networksetup`.
+@derive(Eq)
+pub enum NetworksetupCommand {
+    ListPorts
+    CurrentNetwork { iface: str }
+    /// Without a password it joins a network this Mac knows.
+    Join { iface: str, ssid: str, password: Option<str> }
+    Forget { iface: str, ssid: str }
+    Power { iface: str, on: bool }
+}
+
+pub fn NetworksetupCommand.arguments(c: NetworksetupCommand) -> Vec<str> {
+    match c {
+        .ListPorts => ["-listallhardwareports"]
+        .CurrentNetwork { iface } => ["-getairportnetwork", iface.clone()]
+        .Join { iface, ssid, password } => {
+            let arguments: Vec<str> = ["-setairportnetwork", iface.clone(), ssid.clone()]
+            if password is .Some(secret) { arguments.push(secret.clone()) }
+            arguments
+        }
+        .Forget { iface, ssid } => ["-removepreferredwirelessnetwork", iface.clone(), ssid.clone()]
+        .Power { iface, on } => ["-setairportpower", iface.clone(), if on { "on" } else { "off" }]
+    }
+}
+
+/// How long it may take. A join lasts until it has associated or given up.
+pub fn NetworksetupCommand.timeout(c: NetworksetupCommand) -> u64 {
+    match c {
+        .Join { .. } => 45 * SECOND
+        .CurrentNetwork { .. } => 10 * SECOND
+        .ListPorts | .Forget { .. } | .Power { .. } => 15 * SECOND
+    }
+}
+
+pub fn NetworksetupCommand.run(c: NetworksetupCommand) -> CommandOutput needs { HostSystem } { run_program("networksetup", c.arguments(), c.timeout()) }
+
+/// The device's network.
+priv struct AccessPointLogin { ssid: str, password: str }
+
+/// How far joining has got, so that it goes on where it was when it is asked again. A join is never
+/// issued while one is still in progress: that disconnects and reconnects, and the device drops its
+/// transfer socket when its client leaves.
+@derive(Copy)
+priv enum JoinStep { Ask, Joining, AwaitAddress { until: u64 }, Rest { until: u64 } }
+
+priv struct MacWifi { iface: Option<str>, original: Option<str> = .None, credentials: Option<AccessPointLogin> = .None, step: JoinStep = .Ask, attempt: u32 = 0 }
+
+priv fn MacWifi.interface(m: MacWifi) -> str { if m.iface is .Some(iface) { iface.clone() } else { "" } }
+
+priv fn MacWifi.setup(mut m: MacWifi) needs { HostSystem, std.Log } fails { Error } {
+    if m.iface is .None {
+        let output = NetworksetupCommand.run(.ListPorts)
+        if !output.success() { fail .HostWifi { message: "networksetup is not usable: ${output.text()}" } }
+        m.iface = wifi_interface(parse_hardware_ports(output.stdout))
+        if m.iface is .None { fail .HostWifi { message: "no Wi-Fi hardware port found" } }
+    }
+    m.original = current_network(NetworksetupCommand.run(.CurrentNetwork { iface: m.interface() }).stdout)
+    std.Log.info("using ${m.interface()}, now on ${if m.original is .Some(name) { name.clone() } else { "a network macOS does not name" }}")
+}
+
+priv fn MacWifi.join(mut m: MacWifi, ssid: str, deadline: u64) -> bool needs { HostSystem, std.sys.Clock, std.Log } fails { Error } {
+    let password = if m.credentials is .Some(credentials) { credentials.password.clone() } else { fail .HostWifi { message: "join before prepare" } }
+    loop {
+        match m.step {
+            .Ask => {
+                if wait_for_address(TRANSFER_ADDRESS, 0).is_some() { return true }
+                if std.sys.Clock.now() >= deadline { return false }
+                m.attempt += 1
+                let command = NetworksetupCommand.Join { iface: m.interface(), ssid: ssid.clone(), password: .Some(password.clone()) }
+                HostSystem.start("networksetup", command.arguments(), command.timeout())
+                m.step = .Joining
+            }
+            .Joining => {
+                let .Some(output) = HostSystem.finished(deadline) else { return false }
+                if reports_failure(output) { std.Log.info("join attempt ${m.attempt} failed: ${output.summary()}") }
+                m.step = .AwaitAddress { until: std.sys.Clock.now() + 5 * SECOND }
+            }
+            .AwaitAddress { until } => {
+                if wait_for_address(TRANSFER_ADDRESS, std.num.min<u64>(until, deadline)).is_some() {
+                    std.Log.info("joined $ssid, attempt ${m.attempt}")
+                    m.step = .Ask
+                    return true
+                }
+                if std.sys.Clock.now() < until { return false }
+                m.step = .Rest { until: std.sys.Clock.now() + SECOND }
+            }
+            .Rest { until } => {
+                pause(std.num.min<u64>(until, deadline).saturating_sub(std.sys.Clock.now()))
+                if std.sys.Clock.now() < until { return false }
+                m.step = .Ask
+            }
+        }
+    }
+}
+
+priv fn MacWifi.stop_joining(mut m: MacWifi) needs { HostSystem } {
+    if m.step is .Joining { HostSystem.abandon() }
+    m.step = .Ask
+}
+
+/// Turns WiFi off and on, which leaves any network and lets macOS auto-join.
+priv fn MacWifi.power_cycle(m: MacWifi) needs { HostSystem, std.sys.Clock } fails { Error } {
+    let off = NetworksetupCommand.run(.Power { iface: m.interface(), on: false })
+    pause(SECOND)
+    let on = NetworksetupCommand.run(.Power { iface: m.interface(), on: true })
+    if !(off.success() && on.success()) { fail .HostWifi { message: "could not turn WiFi off and on: ${"${off.text()} ${on.text()}".trim()}" } }
+}
+
+priv fn MacWifi.restore(mut m: MacWifi) needs { HostSystem, std.sys.Clock } fails { Error } {
+    m.stop_joining()
+    let problems: Vec<str> = []
+    if std.Option.take(mut m.credentials) is .Some(device) {
+        let output = NetworksetupCommand.run(.Forget { iface: m.interface(), ssid: device.ssid.clone() })
+        if reports_failure(output) { problems.push("could not remove ${device.ssid} from the preferred networks (${output.summary()}); remove it in System Settings > Wi-Fi") }
+    }
+    let rejoined = if m.original is .Some(original) { !reports_failure(NetworksetupCommand.run(.Join { iface: m.interface(), ssid: original.clone(), password: .None })) } else { false }
+    if !rejoined { m.power_cycle() catch { e => problems.push("$e") } }
+    if problems.len() > 0 { fail .HostWifi { message: std.text.join(problems, "; ") } }
+}
+
+priv fn mac_wifi(iface: Option<str>) -> std.sync.Shared<std.sync.Mutex<MacWifi>> { std.sync.Shared.new_mutex<MacWifi>(MacWifi { iface: iface.clone() }) }
+
+/// Switches `iface` (`None`: the Wi-Fi hardware port) to the device's access point and back.
+pub layer HostWifi.Networksetup(iface: Option<str>): HostWifi needs { HostSystem, std.sys.Clock, std.Log } {
+    let state: std.sync.Shared<std.sync.Mutex<MacWifi>> = mac_wifi(iface)
+
+    fn name() -> str { "networksetup" }
+    fn setup() fails { Error } { std.sync.Shared.with_mutex<MacWifi, ()>(state, { (mut m: MacWifi) -> () => m.setup()? }) }
+    fn prepare(ssid: str, password: str) fails { Error } { std.sync.Shared.with_mutex<MacWifi, ()>(state, { (mut m: MacWifi) -> () => m.credentials = .Some(AccessPointLogin { ssid: ssid.clone(), password: password.clone() }) }) }
+    fn join(ssid: str, deadline: u64) -> bool fails { Error } { std.sync.Shared.with_mutex<MacWifi, bool>(state, { (mut m: MacWifi) -> bool => m.join(ssid, deadline)? }) }
+    fn leave() fails { Error } {
+        std.sync.Shared.with_mutex<MacWifi, ()>(state, { (mut m: MacWifi) -> () =>
+            m.stop_joining()
+            m.power_cycle()?
+        })
+    }
+    fn restore() fails { Error } { std.sync.Shared.with_mutex<MacWifi, ()>(state, { (mut m: MacWifi) -> () => m.restore()? }) }
+}

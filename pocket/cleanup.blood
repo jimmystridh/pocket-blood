@@ -1,0 +1,116 @@
+/// Deleting recordings from the device, carefully.
+///
+/// Deleting cannot be undone, so it happens in two steps with a chance to confirm in between:
+/// [[find_downloaded]] lists the device and picks the recordings the [[Store]] holds a complete copy
+/// of, and [[delete_recordings]] deletes a given set, checking each against a fresh listing first.
+namespace pocket
+
+/// How [[find_downloaded]] lists the device.
+pub struct CleanupOptions {
+    /// Only recordings from this date folder on.
+    pub since: Option<str> = .None
+    /// Times to try listing: right after a transfer the device can take a moment to answer again.
+    pub list_attempts: u32 = 2
+    /// The pause between those tries.
+    pub list_retry_pause: u64 = 5_000_000_000
+    /// Timings for each connection.
+    pub timing: Timing = Timing {}
+}
+
+/// The device's recordings, split by whether they may be deleted.
+pub struct Candidates {
+    /// Recordings with a complete copy in the store.
+    pub deletable: Vec<Recording> = []
+    /// Recordings without one, which are kept.
+    pub kept: Vec<Recording> = []
+}
+
+/// Lists the device and picks the recordings `store` holds a complete copy of (see
+/// [[Store.has_complete_copy]]).
+pub fn find_downloaded(address: str, key: SessionKey, store: Store, options: CleanupOptions) -> Candidates needs { Radio, std.sys.Fs, std.sys.Clock, std.Log } fails { Error } {
+    let candidates = Candidates {}
+    for recording in list_patiently(address, key, options)? {
+        if !since_covers(options.since, recording) { continue }
+        if store.has_complete_copy(recording) { candidates.deletable.push(recording.clone()) } else { candidates.kept.push(recording.clone()) }
+    }
+    candidates
+}
+
+priv fn list_patiently(address: str, key: SessionKey, options: CleanupOptions) -> Vec<Recording> needs { Radio, std.sys.Clock, std.Log } fails { Error } {
+    for attempt in 1..std.num.max<u32>(options.list_attempts, 1) {
+        try { return list_recordings(address, key, options.timing)? } catch {
+            Error.KeyRejected => fail .KeyRejected
+            e => std.Log.debug("listing failed on attempt $attempt; trying again: $e")
+        }
+        pause(options.list_retry_pause)
+    }
+    list_recordings(address, key, options.timing)?
+}
+
+/// What became of one recording [[delete_recordings]] was asked to delete.
+@derive(Copy, Eq, Show)
+pub enum Deletion {
+    /// Deleted, confirmed by a complete listing of its date.
+    Deleted
+    /// A complete listing of its date still has it.
+    StillListed
+    /// It was deleted, but no complete listing came back to confirm it.
+    Unconfirmed
+    /// Its date could not be listed completely, so it was kept.
+    NotListed
+    /// The device does not list it.
+    NotOnDevice
+    /// The device now lists another duration than the copy was checked against: the recording grew
+    /// or its name was reused, so it was kept.
+    Changed { listed_s: u32 }
+}
+
+pub struct DeletedRecording { pub recording: Recording, pub deletion: Deletion }
+
+/// What [[delete_recordings]] did, recording by recording.
+pub struct DeleteReport { pub outcomes: Vec<DeletedRecording> = [] }
+
+/// How many were deleted and confirmed.
+pub fn DeleteReport.deleted(r: DeleteReport) -> u64 { [1u64 for o in r.outcomes if o.deletion == .Deleted].len() }
+
+/// Whether every recording asked for was deleted and confirmed.
+pub fn DeleteReport.all_deleted(r: DeleteReport) -> bool { r.deleted() == r.outcomes.len() }
+
+/// Deletes `recordings` from the device over one connection.
+///
+/// Each is first looked up in a complete listing of its date, since the deletion is confirmed by its
+/// absence from the listing afterwards, which cannot tell a deletion from a recording that was never
+/// there. A recording listed with a duration (not 0) is kept if the device now lists a different
+/// one. The listing that confirmed one deletion serves as the next one's "before" on the same date.
+pub fn delete_recordings(address: str, key: SessionKey, recordings: Vec<Recording>, timing: Timing, on_outcome: (Recording, Deletion) -> ()) -> DeleteReport needs { Radio, std.sys.Clock, std.Log } fails { Error } {
+    let pocket = Pocket.connect(address, key, timing)?
+    defer Pocket.close(move pocket)
+    let report = DeleteReport {}
+    let listings: Map<str, Vec<Recording>> = Map.new()
+    for recording in recordings {
+        let deletion = delete_one(mut pocket, recording, mut listings)?
+        on_outcome(recording, deletion)
+        report.outcomes.push(DeletedRecording { recording: recording.clone(), deletion })
+    }
+    report
+}
+
+/// Deletes one recording, taking its date's listing from `listings` if it is there and leaving the
+/// one that confirmed the deletion.
+pub fn delete_one(mut pocket: Pocket, recording: Recording, mut listings: Map<str, Vec<Recording>>) -> Deletion needs { Radio, std.sys.Clock, std.Log } fails { Error } {
+    let date = recording.id.date.clone()
+    let listed: Vec<Recording> = match listings.remove(date) {
+        .Some(known) => move known
+        .None => match pocket.list_complete(date, 2)? {
+            .Some(fresh) => move fresh
+            .None => return .NotListed
+        }
+    }
+    let now: Option<u32> = .None
+    for r in listed { if r.id == recording.id { now = .Some(r.duration_s) } }
+    let .Some(listed_s) = now else { return .NotOnDevice }
+    if recording.duration_s > 0 && listed_s != recording.duration_s { return .Changed { listed_s } }
+    let (outcome, remaining) = pocket.delete(recording.id)?
+    if remaining is .Some(left) { listings.insert(date, move left) }
+    match outcome { .Deleted => .Deleted, .StillListed => .StillListed, .Unconfirmed => .Unconfirmed }
+}

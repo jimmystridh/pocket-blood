@@ -1,0 +1,35 @@
+diff --git a/std/slice.blood b/std/slice.blood
+index 834c996f..17ba60c5 100644
+--- a/std/slice.blood
++++ b/std/slice.blood
+@@ -219,6 +219,8 @@ priv fn order_cmp<T, O: SortOrder<T>>(ord: O, a: T, b: T, cmp: |T, T| -> Orderin
+ /// already-sorted / strictly-descending slices).
+ pub fn std.slice.sort<T: std.Ord>(mut xs: [T]) {
+     if xs.len < 2 { return };
++    // Equal integers cannot be told apart, so any order of them is the stable one. Floats can: -0.0 and 0.0.
++    if sl_is_type<T, u64>() || sl_is_type<T, i64>() || sl_is_type<T, u32>() || sl_is_type<T, i32>() { return std.slice.sort_unstable<T>(mut xs) };
+     sort_core<T, UseOrd<T>>(mut xs, UseOrd<T> {}, |_a: T, _b: T| -> Ordering { Ordering.Equal })
+ }
+ 
+diff --git a/std/slice_tests.blood b/std/slice_tests.blood
+index e5e8fbdc..150834a8 100644
+--- a/std/slice_tests.blood
++++ b/std/slice_tests.blood
+@@ -1441,8 +1441,16 @@ test "slice.sort orders stably across insertion, stack, and indexed tiers with z
+             let h0: u64 = std.perf.heap_allocs();
+             xs.sort();
+             let h1: u64 = std.perf.heap_allocs();
+-            if n <= 256 { assert h1 == h0 } else { assert h1 == h0 + 1 };
++            assert h1 == h0;
+             for i in 1..n { assert xs[i - 1] <= xs[i] };
++
++            let small: [u8] = std.slice.new<u8>(n, 0u8);
++            for i in 0..n { small[i] = ((i * 73 + 17) % 251).to_u8() };
++            let s0: u64 = std.perf.heap_allocs();
++            small.sort();
++            let s1: u64 = std.perf.heap_allocs();
++            if n <= 256 { assert s1 == s0 } else { assert s1 == s0 + 1 };
++            for i in 1..n { assert small[i - 1] <= small[i] };
+         };
+         let desc: [u64] = std.slice.new<u64>(300u64, 0u64);
+         for i in 0..300u64 { desc[i] = 300u64 - i };

@@ -1,0 +1,17 @@
+namespace pocket_tray
+
+test "a saved recording is told of with its length, and a click shows it" {
+    let saved = notice_of(.Saved { name: "PH261207171015", path: "/r/PH261207171015.mp3", duration_s: 58, verified: true }).get()?
+    assert saved == Notice { title: "Recording saved", body: "PH261207171015, 0:58. Click to show it in Finder.", click: .Reveal { path: "/r/PH261207171015.mp3" } }
+    assert saved.identifier(7, 1) == "reveal:/r/PH261207171015.mp3"
+    let doubtful = notice_of(.Saved { name: "x", path: "/r/x.mp3", duration_s: 3725, verified: false }).get()?
+    assert doubtful.body == "x, 1:02:05, not verified against the size the Pocket gave. Click to show it in Finder."
+}
+
+test "problems and a low battery are told, what the device reports is not" {
+    let problem = notice_of(.Problem { text: "Could not stop recording" }).get()?
+    assert problem == Notice { title: "Pocket", body: "Could not stop recording", click: .Nothing }
+    assert problem.identifier(7, 1) == "note:7:1" && problem.identifier(7, 2) == "note:7:2"
+    assert notice_of(.Failed { what: "Could not switch USB storage on", why: "no reply" }) == .Some(Notice { title: "Could not switch USB storage on", body: "no reply", click: .Nothing })
+    assert notice_of(.LowBattery { percent: 9 }) == .Some(Notice { title: "Pocket battery low", body: "9% left. Charge it soon.", click: .Nothing })
+}

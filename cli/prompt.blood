@@ -1,0 +1,84 @@
+/// Asking the user.
+namespace pocket_cli
+
+pub service Prompter {
+    /// A yes/no question.
+    fn confirm(question: str, default: bool) -> bool fails { Failure };
+    /// A line of text; empty input takes `default`.
+    fn input(prompt: str, default: Option<str>) -> str fails { Failure };
+    /// A secret, not echoed.
+    fn secret(prompt: str) -> str fails { Failure };
+}
+
+priv const CTRL_C: u8 = 3
+priv const LONGEST_SECRET: u64 = 4096
+priv const UP_ONE_LINE: str = "\x1b[1A"
+
+/// The terminal. Without one (stdin is not a terminal) nothing can be asked, and questions fail
+/// with how to answer them up front.
+pub layer Prompter.Terminal(interactive: bool): Prompter needs { std.sys.Stdio, std.sys.Tty, Interrupts } {
+    fn confirm(question: str, default: bool) -> bool fails { Failure } {
+        if !interactive { fail failure("$question: cannot ask without a terminal; pass --yes to go ahead") }
+        write_err("$question ${if default { "[Y/n]" } else { "[y/N]" }} ")
+        let answer = read_yes_or_no(default) catch { e => {
+            write_err("\n")
+            fail e
+        } }
+        write_err("$ERASE_LINE$question ${if answer { "yes" } else { "no" }}\n")
+        answer
+    }
+    fn input(prompt: str, default: Option<str>) -> str fails { Failure } {
+        require_terminal(interactive, prompt)?
+        write_err(if default is .Some(value) { "$prompt [$value]: " } else { "$prompt: " })
+        Interrupts.set_stopping(.AtOnce)
+        let typed = read_line()?
+        Interrupts.set_stopping(.Soon)
+        let answer = if typed.len() == 0 { default.clone() ?? "" } else { typed }
+        write_err("$UP_ONE_LINE$ERASE_LINE$prompt: $answer\n")
+        answer.trim().clone()
+    }
+    fn secret(prompt: str) -> str fails { Failure } {
+        require_terminal(interactive, prompt)?
+        let typed = std.sys.Tty.prompt_no_echo("$prompt: ", LONGEST_SECRET) catch { e => {
+            if e.kind is .Other { code } { if code == std.os.EINTR { fail .Interrupted } }
+            fail io_failure("could not read the answer", e)
+        } }
+        defer typed.zeroize()
+        write_err("$UP_ONE_LINE$ERASE_LINE$prompt: [hidden]\n")
+        (std.bytes.to_str(typed) catch { _ => fail failure("the answer is not valid UTF-8") }).trim().clone()
+    }
+}
+
+priv fn require_terminal(interactive: bool, what: str) fails { Failure } { if !interactive { fail failure("$what needs a terminal to ask on") } }
+
+priv fn read_line() -> str needs { std.sys.Stdio } fails { Failure } {
+    let typed = std.bytes.Bytes.new()
+    while !ends_line(typed.view_of()) {
+        let read = std.sys.Stdio.read_in(mut typed) catch { e => fail io_failure("could not read the answer", e) }
+        if read == 0 { break }
+    }
+    let line = std.bytes.to_str(typed) catch { _ => fail failure("the answer is not valid UTF-8") }
+    line.trim_end().clone()
+}
+
+priv fn ends_line(typed: [u8]) -> bool { typed.len > 0 && typed[typed.len - 1] == '\n' }
+
+/// One key: y, n, or Enter for `default`.
+priv fn read_yes_or_no(default: bool) -> bool needs { std.sys.Stdio, std.sys.Tty } fails { Failure } {
+    let stdin = std.os.from_raw(0i32)
+    defer { let _ = std.os.into_raw(move stdin) }
+    let mode = std.sys.Tty.raw_mode(stdin) catch { e => fail io_failure("could not read the answer", e) }
+    defer { std.sys.Tty.restore(stdin, mode) catch { _ => {} } }
+    while true {
+        let keys = std.bytes.Bytes.new()
+        let read = std.sys.Stdio.read_in(mut keys) catch { e => fail io_failure("could not read the answer", e) }
+        if read == 0 { fail failure("could not read the answer: the terminal was closed") }
+        for key in keys.view_of() {
+            if key == 'y' || key == 'Y' { return true }
+            if key == 'n' || key == 'N' { return false }
+            if key == '\r' || key == '\n' { return default }
+            if key == CTRL_C { fail .Interrupted }
+        }
+    }
+    default
+}

@@ -1,0 +1,30 @@
+/// Opening the app at login, as a login item the user sees and can switch off in System Settings ›
+/// General › Login Items. Only an app bundle can be one, and only on macOS 13 or later.
+namespace pocket_tray
+
+/// Whether the app opens at login.
+@derive(Copy, Eq, Show)
+pub enum LoginItem {
+    /// Not an app bundle, or a macOS before 13.
+    Unavailable
+    Off
+    On
+    /// Asked for, but waiting for the user to allow it in System Settings.
+    NeedsApproval
+}
+
+/// What `SMAppServiceStatus` says: enabled is 1 and requires-approval 2.
+pub fn login_item_of(status: i64) -> LoginItem { if status == 1 { .On } else if status == 2 { .NeedsApproval } else { .Off } }
+
+/// Whether a click asks for the app to open at login, rather than to stop it.
+pub fn LoginItem.is_off(l: LoginItem) -> bool { !(l is .On | .NeedsApproval) }
+
+/// The "Open at login" item: its text, whether it can be clicked, and its check.
+pub fn login_line(state: LoginItem) -> (str, bool, bool) {
+    match state {
+        .Unavailable => ("Open at login (needs the app bundle)", false, false)
+        .Off => ("Open at login", true, false)
+        .On => ("Open at login", true, true)
+        .NeedsApproval => ("Open at login (allow it in System Settings)", true, true)
+    }
+}

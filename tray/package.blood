@@ -1,0 +1,32 @@
+/// Pocket Tray: a macOS menu bar app that keeps the Pocket connected, as its phone app does.
+Package {
+    name: "pocket_tray"
+    entry: "pocket_tray.main"
+    deps: [Dep { name: "pocket", allow_ffi: true }, Dep { name: "pocket_ble", allow_ffi: true }, Dep { name: "pocket_cli", allow_ffi: true }, Dep { name: "objc", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: [
+            "NSApplication", "NSStatusBar", "NSMenu", "NSMenuItem", "NSString", "NSObject", "NSImage", "NSFont", "NSArray",
+            "NSEvent", "NSAlert", "NSURL", "NSWorkspace", "NSIndexSet", "NSBundle", "UNUserNotificationCenter", "UNMutableNotificationContent",
+            "UNNotificationRequest", "alloc", "init", "sel_registerName", "objc_getClass", "objc_autoreleasePoolPush", "objc_autoreleasePoolPop", "objc_retain", "objc_release", "objc_autorelease", "CFStringCreateWithBytes",
+            "UTF8String", "arrayWithObject:", "arrayByAddingObject:", "performSelectorOnMainThread:withObject:waitUntilDone:",
+            "performSelector:withObject:afterDelay:", "sharedApplication", "setActivationPolicy:", "activateIgnoringOtherApps:", "run",
+            "stop:", "postEvent:atStart:", "otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:",
+            "systemStatusBar", "statusItemWithLength:", "removeStatusItem:", "button", "setMenu:", "menu", "isVisible", "setFont:",
+            "systemFontSize", "monospacedDigitSystemFontOfSize:weight:", "setImage:", "image", "setImagePosition:", "setTitle:", "title",
+            "setToolTip:", "toolTip", "window", "frame", "effectiveAppearance", "bestMatchFromAppearancesWithNames:",
+            "CFDataCreate", "CGColorSpaceCreateWithName", "CGDataProviderCreateWithCFData", "CGImageCreate", "CFRelease",
+            "initWithCGImage:size:", "setTemplate:", "isTemplate", "size", "setAutoenablesItems:", "numberOfItems", "itemAtIndex:",
+            "insertItem:atIndex:", "removeItemAtIndex:", "performActionForItemAtIndex:", "separatorItem", "isSeparatorItem",
+            "initWithTitle:action:keyEquivalent:", "setTarget:", "setRepresentedObject:", "representedObject", "setEnabled:", "isEnabled",
+            "setState:", "state", "setSubmenu:", "submenu", "setAlertStyle:", "setMessageText:", "setInformativeText:",
+            "addButtonWithTitle:", "setHasDestructiveAction:", "runModal", "fileURLWithPath:", "sharedWorkspace", "openURL:",
+            "activateFileViewerSelectingURLs:", "mainBundle", "bundleIdentifier", "currentNotificationCenter", "setDelegate:",
+            "requestAuthorizationWithOptions:completionHandler:", "setBody:", "requestWithIdentifier:content:trigger:",
+            "addNotificationRequest:withCompletionHandler:", "notification", "request", "identifier", "localizedDescription", "indexSetWithIndex:", "enumerateIndexesUsingBlock:",
+            "mainAppService", "status", "registerAndReturnError:", "unregisterAndReturnError:", "openSystemSettingsLoginItems", "getpid",
+            "write", "poll", "modalWindow", "pocket_tray_perform", "pocket_tray_clicked", "pocket_tray_ask", "pocket_tray_notice_clicked",
+            "pocket_tray_notice_presented", "_Block_copy",
+        ]
+        macos: Link { frameworks: ["AppKit", "UserNotifications", "ServiceManagement"] }
+    }
+}

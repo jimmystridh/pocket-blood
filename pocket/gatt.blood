@@ -1,0 +1,362 @@
+/// Raw GATT access, for finding out what a device does: list its services ([[explore]]), watch
+/// everything it notifies ([[sniff]]), and write to a characteristic to see what comes back
+/// ([[probe]]).
+///
+/// These bypass the protocol layer entirely. [[Gatt]] is implemented by the Bluetooth layer and
+/// the simulator. UUIDs are lowercase text with hyphens, as [[parse_uuid]] gives them.
+namespace pocket
+
+/// What a characteristic supports: the GATT property flags.
+@derive(Copy, Eq, Show)
+pub struct GattProperties {
+    pub read: bool = false
+    /// It can be written, with a response.
+    pub write: bool = false
+    pub write_without_response: bool = false
+    pub notify: bool = false
+    pub indicate: bool = false
+    pub broadcast: bool = false
+}
+
+priv fn GattProperties.named(p: GattProperties, names: [str; 6]) -> Vec<str> {
+    let flags: [bool; 6] = [p.read, p.write, p.write_without_response, p.notify, p.indicate, p.broadcast]
+    [names[i].clone() for i in 0..6 if flags[i]]
+}
+
+/// The properties' names, as Bluetooth tools print them.
+pub fn GattProperties.names(p: GattProperties) -> Vec<str> { p.named(["read", "write", "write-without-response", "notify", "indicate", "broadcast"]) }
+
+/// Short forms: `R W Wn N I B`.
+pub fn GattProperties.short(p: GattProperties) -> str { std.text.join(p.named(["R", "W", "Wn", "N", "I", "B"]), " ") }
+
+/// Whether it can be written either way.
+pub fn GattProperties.writable(p: GattProperties) -> bool { p.write || p.write_without_response }
+
+/// Whether it notifies or indicates.
+pub fn GattProperties.notifies(p: GattProperties) -> bool { p.notify || p.indicate }
+
+/// A guess at what it is for, from its properties alone.
+pub fn GattProperties.hint(p: GattProperties) -> Option<str> {
+    if p.notifies() { .Some(if p.writable() { "bidirectional (control?)" } else { "possible audio stream" }) }
+    else if p.write { .Some("write-only (command?)") }
+    else { .None }
+}
+
+/// A characteristic of a [[GattService]].
+@derive(Eq, Show)
+pub struct Characteristic { pub uuid: str, pub properties: GattProperties, pub descriptors: Vec<str> = [] }
+
+@derive(Eq, Show)
+pub struct GattService { pub uuid: str, pub characteristics: Vec<Characteristic> }
+
+/// A notification (or indication) the device sent.
+@derive(Eq, Show)
+pub struct GattNotification { pub characteristic: str, pub data: Vec<u8> }
+
+/// What a wait for a notification ended with.
+@derive(Eq, Show)
+pub enum GattWait {
+    Arrived { at: u64, notification: GattNotification }
+    /// The deadline passed, or the wait was interrupted.
+    Nothing
+    /// The connection is gone, and everything it sent has been taken.
+    Disconnected
+}
+
+/// Connections with raw GATT access.
+pub shareable service Gatt {
+    /// Connects to `address` and discovers its services, without subscribing to anything.
+    fn open_gatt(address: str, timeout: u64) -> LinkId fails { Error };
+    /// The services found when the connection was opened.
+    fn services(link: LinkId) -> Vec<GattService>;
+    fn read_value(link: LinkId, characteristic: str) -> Vec<u8> fails { Error };
+    fn write_value(link: LinkId, characteristic: str, data: Vec<u8>, with_response: bool) fails { Error };
+    /// Subscribes to a characteristic's notifications.
+    fn subscribe(link: LinkId, characteristic: str) fails { Error };
+    /// The next notification, in the order they arrived, waiting for one until `deadline`.
+    fn next_notification(link: LinkId, deadline: u64) -> GattWait;
+    /// Closes the connection.
+    fn close_gatt(link: LinkId) fails { Error };
+}
+
+/// A UUID in the form this module compares: lowercase, with hyphens. Takes the full form with or
+/// without hyphens, and the short forms of the Bluetooth base range (`2A19`).
+pub fn parse_uuid(text: str) -> Option<str> {
+    let lower = ascii_lower(text)
+    let full: str = match lower.len() {
+        4 => "0000$lower-0000-1000-8000-00805f9b34fb"
+        8 => "$lower-0000-1000-8000-00805f9b34fb"
+        32 => {
+            if !lower.is_char_boundary(8) || !lower.is_char_boundary(12) || !lower.is_char_boundary(16) || !lower.is_char_boundary(20) { return .None }
+            "${lower[0..8]}-${lower[8..12]}-${lower[12..16]}-${lower[16..20]}-${lower[20..]}"
+        }
+        _ => lower
+    }
+    try {
+        let _ = std.Uuid.parse(full)?
+        .Some(full)
+    } catch { std.Malformed { .. } => .None }
+}
+
+priv const BLUETOOTH_BASE: str = "-0000-1000-8000-00805f9b34fb"
+
+/// The 16-bit number of a UUID in the Bluetooth base range, as four lowercase digits.
+priv fn standard_number(uuid: str) -> Option<str> {
+    if uuid.len() == 36 && uuid.starts_with("0000") && uuid.ends_with(BLUETOOTH_BASE) { .Some(uuid[4..8].clone()) } else { .None }
+}
+
+/// The name of a well-known or Pocket service.
+pub fn service_name(uuid: str) -> Option<str> {
+    if uuid == UUID_POCKET_SERVICE { return .Some("Pocket") }
+    if uuid == UUID_BATTERY_SERVICE { return .Some("Battery Service") }
+    if uuid == UUID_UART_SERVICE { return .Some("UART (unused by the vendor app)") }
+    if uuid == UUID_CUSTOM1_SERVICE || uuid == UUID_CUSTOM2_SERVICE { return .Some("custom (unused by the vendor app)") }
+    let .Some(number) = standard_number(uuid) else { return .None }
+    match number {
+        "1800" => .Some("Generic Access")
+        "1801" => .Some("Generic Attribute")
+        "180a" => .Some("Device Information")
+        "181c" => .Some("User Data")
+        _ => .None
+    }
+}
+
+/// The name of a well-known or Pocket characteristic.
+pub fn characteristic_name(uuid: str) -> Option<str> {
+    if uuid == UUID_COMMAND { return .Some("Pocket commands and replies") }
+    if uuid == UUID_APP_COMMAND { return .Some("Pocket commands (the vendor app's)") }
+    if uuid == UUID_AUDIO { return .Some("Pocket audio") }
+    if uuid == UUID_UART_RX { return .Some("UART RX (subscribing drops the connection on 1.8)") }
+    let .Some(number) = standard_number(uuid) else { return .None }
+    match number {
+        "2a00" => .Some("Device Name")
+        "2a01" => .Some("Appearance")
+        "2a19" => .Some("Battery Level")
+        "2a24" => .Some("Model Number")
+        "2a25" => .Some("Serial Number")
+        "2a26" => .Some("Firmware Revision")
+        "2a27" => .Some("Hardware Revision")
+        "2a28" => .Some("Software Revision")
+        "2a29" => .Some("Manufacturer Name")
+        _ => .None
+    }
+}
+
+/// `2A19` for a standard UUID, the first group otherwise (`001120A3`).
+pub fn short_uuid(uuid: str) -> str {
+    let digits: str = match standard_number(uuid) { .Some(number) => number, .None => uuid[0..std.num.min<u64>(uuid.len(), 8)].clone() }
+    ascii_upper(digits)
+}
+
+priv fn ascii_upper(text: str) -> str {
+    let out = Vec.with_capacity_u8(text.len())
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        out.push_byte(if b >= 'a' && b <= 'z' { b - 32 } else { b })
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Hex and printable ASCII of at most `max` bytes: `4d 43 55  [MCU]`.
+pub fn describe_bytes(data: [u8], max: u64) -> str {
+    let shown = std.num.min<u64>(data.len(), max)
+    let more = if data.len() > max { "..." } else { "" }
+    let hex = ""
+    let ascii = ""
+    for i in 0..shown {
+        let b = data[i]
+        if i > 0 { hex.push(" ") }
+        let high: u64 = (b >> 4).to_u64()
+        let low: u64 = (b & 15).to_u64()
+        hex.push(HEX_DIGITS[high..high + 1])
+        hex.push(HEX_DIGITS[low..low + 1])
+        ascii.push_byte(if b >= 32 && b < 127 { b } else { '.' })
+    }
+    "$hex$more  [$ascii$more]"
+}
+
+/// A value as text, if it is printable UTF-8 (trailing NULs dropped).
+pub fn as_text(value: [u8]) -> Option<str> {
+    let end = value.len()
+    while end > 0 && value[end - 1] == 0 { end -= 1 }
+    if end == 0 { return .None }
+    let text = std.text.from_utf8_slice(value[0..end]) catch { std.Malformed { .. } => return .None }
+    for c in text.chars() { if c < 32 || (c >= 127 && c < 160) { return .None } }
+    .Some(text)
+}
+
+/// A characteristic with what reading it gave.
+@derive(Eq, Show)
+pub struct Explored {
+    pub characteristic: Characteristic
+    /// Its value, or why it could not be read, if it is readable.
+    pub value: Option<Result<Vec<u8>, str>>
+}
+
+/// A service with its characteristics read.
+@derive(Eq, Show)
+pub struct ExploredService { pub uuid: str, pub characteristics: Vec<Explored> }
+
+/// Lists the services of `link` and reads every readable characteristic.
+pub fn explore(link: LinkId) -> Vec<ExploredService> needs { Gatt } {
+    let explored: Vec<ExploredService> = []
+    for service in Gatt.services(link) {
+        let characteristics: Vec<Explored> = []
+        for characteristic in service.characteristics {
+            let value: Option<Result<Vec<u8>, str>> = if characteristic.properties.read { .Some(read_or_reason(link, characteristic.uuid)) } else { .None }
+            characteristics.push(Explored { characteristic: characteristic.clone(), value: move value })
+        }
+        explored.push(ExploredService { uuid: service.uuid.clone(), characteristics: move characteristics })
+    }
+    explored
+}
+
+priv fn read_or_reason(link: LinkId, uuid: str) -> Result<Vec<u8>, str> needs { Gatt } {
+    try { .Ok(Gatt.read_value(link, uuid)?) } catch { e => .Err("$e") }
+}
+
+/// What arrived on one characteristic during a [[sniff]].
+@derive(Eq, Show)
+pub struct SniffedStream {
+    pub characteristic: str
+    /// Notifications.
+    pub packets: u64 = 0
+    /// Everything they carried, in order.
+    pub data: Vec<u8> = []
+    /// The last one.
+    pub last: Vec<u8> = []
+}
+
+/// What a [[sniff]] saw.
+@derive(Eq, Show)
+pub struct Sniffed {
+    /// The characteristics subscribed to.
+    pub subscribed: Vec<str> = []
+    /// Those that could not be, with why.
+    pub refused: Vec<(str, str)> = []
+    /// What arrived, per characteristic, in the order of their UUIDs.
+    pub streams: Vec<SniffedStream> = []
+    /// How long it listened.
+    pub elapsed: u64 = 0
+    /// The connection ended before the time was up.
+    pub disconnected: bool = false
+}
+
+/// The characteristic that sent the most, with what it sent, if anything arrived.
+pub fn Sniffed.busiest(s: Sniffed) -> Option<SniffedStream> {
+    let best: Option<u64> = .None
+    for i in 0..s.streams.len() {
+        let beaten = if best is .Some(b) { s.streams[i].data.len() >= s.streams[b].data.len() } else { true }
+        if beaten { best = .Some(i) }
+    }
+    if best is .Some(b) { .Some(s.streams[b].clone()) } else { .None }
+}
+
+pub fn Sniffed.add(mut s: Sniffed, move notification: GattNotification) {
+    let at: u64 = 0
+    while at < s.streams.len() && std.text.cmp(s.streams[at].characteristic, notification.characteristic) is .Less { at += 1 }
+    if at == s.streams.len() || s.streams[at].characteristic != notification.characteristic {
+        s.streams.insert(at, SniffedStream { characteristic: notification.characteristic.clone() }) catch { NotFound { .. } => return }
+    }
+    let GattNotification { data, .. } = move notification
+    s.streams[at].packets += 1
+    s.streams[at].data.push_bytes(data)
+    s.streams[at].last = move data
+}
+
+/// The audio in `data`, from the first MP3 sync word, if one is near the start.
+pub fn mp3_from(data: [u8]) -> Option<Vec<u8>> {
+    let head = std.num.min<u64>(data.len(), 256)
+    for at in 1..head { if data[at - 1] == MP3_SYNC_WORD[0] && data[at] == MP3_SYNC_WORD[1] { return .Some(data[at - 1..].to_vec()) } }
+    .None
+}
+
+priv fn notifying(link: LinkId, skip: Vec<str>) -> Vec<str> needs { Gatt } {
+    let found: Vec<str> = []
+    for service in Gatt.services(link) {
+        for c in service.characteristics { if c.properties.notifies() && !skip.contains(c.uuid) { found.push(c.uuid.clone()) } }
+    }
+    found
+}
+
+/// How often a [[sniff]] asks whether to stop.
+priv const STOP_POLL: u64 = 100_000_000
+
+/// Subscribes to every characteristic that notifies and collects what arrives for `duration`, or
+/// until `stop` answers true, calling `on_packet` for each notification.
+///
+/// `skip` names characteristics not to subscribe to; on firmware 1.8, subscribing to
+/// [[UUID_UART_RX]] drops the connection.
+pub fn sniff(link: LinkId, duration: u64, skip: Vec<str>, stop: () -> bool, on_packet: GattNotification -> ()) -> Sniffed needs { Gatt, std.sys.Clock } {
+    let sniffed = Sniffed {}
+    for uuid in notifying(link, skip) {
+        try {
+            Gatt.subscribe(link, uuid)?
+            sniffed.subscribed.push(uuid.clone())
+        } catch { e => sniffed.refused.push((uuid.clone(), "$e")) }
+    }
+    let started = std.sys.Clock.now()
+    let deadline = started + duration
+    while !stop() {
+        match Gatt.next_notification(link, std.num.min<u64>(deadline, std.sys.Clock.now() + STOP_POLL)) {
+            .Arrived { notification, .. } => {
+                on_packet(notification)
+                sniffed.add(move notification)
+            }
+            .Nothing => if std.sys.Clock.now() >= deadline { break }
+            .Disconnected => {
+                sniffed.disconnected = true
+                break
+            }
+        }
+    }
+    sniffed.elapsed = std.sys.Clock.now() - started
+    sniffed
+}
+
+/// A notification during a [[probe]], with how long after the write it came.
+@derive(Eq, Show)
+pub struct ProbeResponse { pub after: u64, pub notification: GattNotification }
+
+/// Payloads upstream's prober tries when none is given.
+pub fn default_probes() -> Vec<Vec<u8>> {
+    [
+        [0], [1], [2], [3], [4], [5], [255], [1, 0], [1, 1], [2, 0], [0, 1],
+        std.bytes.of_str("AT\r\n"), std.bytes.of_str("MCU\r\n"), std.bytes.of_str("STA\r\n"), std.bytes.of_str("LIST\r\n"), std.bytes.of_str("WIFI\r\n"),
+    ]
+}
+
+/// Subscribes to every characteristic that notifies (but `skip`), returning those it subscribed
+/// to.
+pub fn subscribe_all(link: LinkId, skip: Vec<str>) -> Vec<str> needs { Gatt } {
+    let subscribed: Vec<str> = []
+    for uuid in notifying(link, skip) {
+        if try { Gatt.subscribe(link, uuid)?; true } catch { _ => false } { subscribed.push(uuid.clone()) }
+    }
+    subscribed
+}
+
+/// Writes `payload` to `characteristic` and collects the notifications that arrive within `wait`.
+/// Notifications already queued are dropped first. Subscribe first ([[subscribe_all]]).
+pub fn probe(link: LinkId, characteristic: Characteristic, payload: Vec<u8>, wait: u64) -> Vec<ProbeResponse> needs { Gatt, std.sys.Clock } fails { Error } {
+    while Gatt.next_notification(link, 0) is .Arrived { .. } {}
+    let sent = std.sys.Clock.now()
+    Gatt.write_value(link, characteristic.uuid, payload, !characteristic.properties.write_without_response)?
+    let deadline = sent + wait
+    let responses: Vec<ProbeResponse> = []
+    while true {
+        match Gatt.next_notification(link, deadline) {
+            .Arrived { at, notification } => responses.push(ProbeResponse { after: at.saturating_sub(sent), notification: move notification })
+            .Nothing => if std.sys.Clock.now() >= deadline { break }
+            .Disconnected => break
+        }
+    }
+    responses
+}
+
+/// Every characteristic of `link` that can be written.
+pub fn writable_characteristics(link: LinkId) -> Vec<Characteristic> needs { Gatt } {
+    let found: Vec<Characteristic> = []
+    for service in Gatt.services(link) { for c in service.characteristics { if c.properties.writable() { found.push(c.clone()) } } }
+    found
+}

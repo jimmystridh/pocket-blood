@@ -1,0 +1,174 @@
+/// The config: where it is, how it is read, edited and kept private; `config`.
+namespace pocket_cli
+
+test "the config lives under XDG_CONFIG_HOME, the lock under XDG_STATE_HOME" {
+    let vars = Vars {}
+    vars.set("HOME", "/home/me")
+    assert vars.config_path()? == "/home/me/.config/pocket-voice-recorder/config.toml"
+    assert vars.lock_path()? == "/home/me/.local/state/pocket-voice-recorder/device.lock"
+    assert vars.agent_socket()? == "/home/me/.local/state/pocket-voice-recorder/agent.sock"
+    assert vars.live_dir()? == "/home/me/.local/state/pocket-voice-recorder/live"
+    vars.set("XDG_CONFIG_HOME", "/cfg")
+    assert vars.config_path()? == "/cfg/pocket-voice-recorder/config.toml"
+    vars.set("XDG_CONFIG_HOME", "relative/ignored")
+    assert vars.config_path()? == "/home/me/.config/pocket-voice-recorder/config.toml"
+    vars.set("POCKET_CONFIG", "~/elsewhere.toml")
+    assert vars.config_path()? == "/home/me/elsewhere.toml"
+}
+
+priv fn entry(name: str, move value: Vec<u8>) -> std.sys.EnvEntryBytes {
+    std.sys.EnvEntryBytes { key: std.bytes.Bytes.from_vec(std.bytes.of_str(name)), value: std.bytes.Bytes.from_vec(move value) }
+}
+
+test "a variable that is not Unicode is left out" {
+    let entries: Vec<std.sys.EnvEntryBytes> = [entry("POCKET_ADDRESS", [0xff]), entry("HOME", std.bytes.of_str("/home/me"))]
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from_entries_in(.Exact, move entries)?) } {
+        let vars = vars_from_env()
+        assert vars.get("POCKET_ADDRESS") is .None && vars.get("HOME") == .Some("/home/me")
+    }
+}
+
+test "flags beat the environment, which beats the file, and empty values count as unset" {
+    provide { TestMachine } {
+        write_private("/c/config.toml", "[device]\naddress = \"FILE\"\nsession_key = \"FILEKEY000000000\"\n")?
+        let file = load_config("/c/config.toml")?
+        let vars = Vars {}
+        vars.set("HOME", "/home/me")
+        let from_file = resolve_settings(file, vars, .None, .None)?
+        assert from_file.require_address()? == "FILE" && from_file.require_key()?.expose() == "FILEKEY000000000"
+        vars.set("POCKET_ADDRESS", "")
+        vars.set("POCKET_SESSION_KEY", "")
+        let still_from_file = resolve_settings(file, vars, .Some(""), .Some(""))?
+        assert still_from_file.require_address()? == "FILE" && still_from_file.require_key()?.expose() == "FILEKEY000000000"
+        vars.set("POCKET_ADDRESS", "ENV")
+        vars.set("POCKET_SESSION_KEY", "ENVKEY0000000000")
+        let from_environment = resolve_settings(file, vars, .None, .None)?
+        assert from_environment.require_address()? == "ENV" && from_environment.require_key()?.expose() == "ENVKEY0000000000"
+        let from_flags = resolve_settings(file, vars, .Some("FLAG"), .Some("FLAGKEY000000000"))?
+        assert from_flags.require_address()? == "FLAG" && from_flags.require_key()?.expose() == "FLAGKEY000000000"
+    }
+}
+
+test "what is not set has a default or says how to set it" {
+    provide { TestMachine } {
+        let file = load_config("/c/none.toml")?
+        assert !file.exists()
+        let vars = Vars {}
+        vars.set("HOME", "/home/me")
+        let settings = resolve_settings(file, vars, .None, .None)?
+        assert settings.output_dir == "/home/me/Pocket Recordings"
+        assert (try { let _ = settings.require_address()?; "" } catch { e => "$e" }).contains("pocket setup")
+        assert (try { let _ = settings.require_key()?; "" } catch { e => "$e" }).contains("pocket pair")
+        vars.set("POCKET_OUTPUT_DIR", "~/rec")
+        assert resolve_settings(file, vars, .None, .None)?.output_dir == "/home/me/rec"
+    }
+}
+
+priv fn read_back(value: str) -> (str, str) needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let file = load_config("/round/trip.toml")?
+    file.set(.OutputDir, value)?
+    file.save()?
+    let text = std.sys.Fs.read_text("/round/trip.toml") catch { _ => "" }
+    (load_config("/round/trip.toml")?.get(.OutputDir) ?? "", text)
+}
+
+test "any value survives a round trip and none can add sections" {
+    provide { TestMachine } {
+        for value in [r#"C:\Users\me\Pocket"#, "has \"quotes\"", "line\nbreak", "carriage\rreturn", "tab\there", "mixed \"\\\" \n chaos", "null\0byte"] { assert read_back(value)?.0 == value }
+        let sneaky = "x\"\n[api]\nanthropic_key = \"stolen"
+        let (read, text) = read_back(sneaky)?
+        assert read == sneaky
+        assert [line.clone() for line in text.split("\n") if line.starts_with("[")] == ["[output]"]
+    }
+}
+
+test "settings are validated" {
+    assert parse_setting("device.address")? == .Address
+    assert (try { let _ = parse_setting("device.adress")?; "" } catch { e => "$e" }) != ""
+    assert (try { Setting.SessionKey.validate("bad&key")?; "" } catch { e => "$e" }) != "" && (try { Setting.SessionKey.validate("ABCDEFGH12345678")?; "" } catch { e => "$e" }) == ""
+    assert (try { Setting.WifiBackend.validate("airport")?; "" } catch { e => "$e" }) != "" && (try { Setting.WifiBackend.validate("networksetup")?; "" } catch { e => "$e" }) == ""
+    assert (try { Setting.OutputDir.validate(" ")?; "" } catch { e => "$e" }) != ""
+}
+
+test "edits keep comments and the file is private" {
+    provide { RealFilesMachine } {
+        let dir = std.r#test.TempDir.with_prefix("pocket")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/sub/config.toml"
+        std.sys.Fs.make_dir_all("${dir.path()}/sub")?
+        std.sys.Fs.write(path, std.bytes.of_str("# mine\n[device]\naddress = \"A\" # the desk one\n"))?
+        let file = load_config(path)?
+        file.set(.SessionKey, "ABCDEFGH12345678")?
+        file.set(.OutputDir, "~/x")?
+        file.unset(.Address)?
+        file.save()?
+        let text = std.sys.Fs.read_text(path)?
+        assert text.starts_with("# mine\n[device]\n") && text.contains("session_key = \"ABCDEFGH12345678\"") && text.contains("[output]\ndirectory = \"~/x\"")
+        assert !text.contains("address")
+        assert std.sys.Fs.stat(path)?.mode & 511 == 384
+        assert std.sys.Fs.list("${dir.path()}/sub")?.len() == 1
+    }
+}
+
+test "config show hides the session key" {
+    provide { TestMachine, pocket.Radio.Sim(empty_device()), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        let run = home.run(["config"])
+        assert run.code == 0 && run.out.contains("device.session_key = ...6789") && !run.out.contains(pocket.SIM_KEY)
+        let json = home.run(["config", "show", "--json"])
+        assert json.code == 0 && value_at(json.out, "values/device.session_key") == "true" && value_at(json.out, "values/device.address") == pocket.SIM_ADDRESS
+        assert redact("ABCDEFGH12345678") == "...5678" && redact("short") == "****"
+    }
+}
+
+/// The exit code and output of `args`.
+priv fn ran(home: Home, args: Vec<str>) -> str needs { TestServices } {
+    let run = home.run(args)
+    "${run.code} ${run.out}"
+}
+
+test "config set, get, unset and path" {
+    provide { TestMachine, pocket.Radio.Sim(empty_device()), pocket.Gatt.Sim } {
+        let home = home_at("/home/me")
+        assert home.run(["config", "set", "device.session_key", "bad&key"]).code == 1
+        assert home.run(["config", "set", "wifi.backend", "carrier-pigeon"]).code == 1
+        assert home.run(["config", "set", "output.layout", "by-month"]).code == 1
+        assert home.run(["config", "set", "no.such", "x"]).code == 1
+        assert !pocket.file_exists(home.config_path())
+
+        assert home.run(["config", "set", "device.address", "AA:BB"]).code == 0
+        assert ran(home, ["config", "get", "device.address"]) == "0 AA:BB\n"
+        assert home.run(["config", "unset", "device.address"]).code == 0
+        assert home.run(["config", "get", "device.address"]).code == 1
+
+        home.write_config("# mine\n[device]\naddress = \"AA\" # the recorder\n\n[other]\nkeep = 1\n")?
+        assert home.run(["config", "set", "device.address", "BB"]).code == 0
+        assert home.config().contains("# mine") && home.config().contains("keep = 1") && home.config().contains("address = \"BB\"")
+
+        assert ran(home, ["config", "path"]) == "0 ${home.config_path()}\n"
+        home.vars.set("POCKET_CONFIG", "/home/me/elsewhere.toml")
+        assert ran(home, ["config", "path"]) == "0 /home/me/elsewhere.toml\n"
+        assert ran(home, ["--config", "/x/y.toml", "config", "path"]) == "0 /x/y.toml\n"
+    }
+}
+
+test "a broken config is reported with how to recover" {
+    provide { TestMachine, pocket.Radio.Sim(empty_device()), pocket.Gatt.Sim } {
+        let home = home_at("/home/me")
+        home.write_config("[device\n")?
+        let run = home.run(["status"])
+        assert run.code == 1 && run.err.contains(home.config_path()) && run.err.contains("pocket setup")
+        let doctor = home.run(["doctor"])
+        assert doctor.code == 1 && doctor.out.contains("does not parse")
+    }
+}
+
+test "other front ends read the same configuration" {
+    provide { TestMachine } {
+        let home = paired_home("/home/me")?
+        let read = configured(home.vars)?
+        assert read.address == pocket.SIM_ADDRESS && read.key.expose() == pocket.SIM_KEY && read.store.root == "/home/me/rec"
+        assert read.config_path == home.config_path() && read.lock_path == home.lock_path() && read.wifi_backend == .Auto
+        assert (try { let _ = configured(home_at("/home/nobody").vars)?; "" } catch { e => "$e" }).contains("pocket setup")
+    }
+}

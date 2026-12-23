@@ -1,0 +1,202 @@
+namespace pocket
+
+/// What tests do to the simulated device, and what they ask about it.
+pub shareable service SimDevice {
+    /// Replaces the scripted faults.
+    fn set_faults(move faults: Faults);
+    fn add_recording(move file: SimFile);
+    /// The contents of a recording on the device.
+    fn recording(date: str, name: str) -> Option<Vec<u8>>;
+    /// `date/name` of every recording on the device.
+    fn recording_ids() -> Vec<str>;
+    /// The key the device accepts, if it has one.
+    fn key() -> Option<str>;
+    /// Pairs the device with `key` from now on, as another app would.
+    fn set_key(key: str);
+    fn set_battery(percent: u8);
+    fn battery() -> u8;
+    /// The name it advertises, which its Generic Access service also gives.
+    fn device_name() -> str;
+    /// What the clock was last set to (`YYYYMMDDHHmmss`).
+    fn clock() -> Option<str>;
+    /// Sets the device clock, as `APP&T&` would, without a command.
+    fn set_clock(at: std.time.Timestamp);
+    fn usb() -> bool;
+    /// Whether the device advertises (it stops while connected, or out of range).
+    fn set_advertising(on: bool);
+    /// Sets the signal strength scans report, in dBm.
+    fn set_rssi(dbm: i16);
+    /// Every command received, in order, as written (`APP&…`).
+    fn commands() -> Vec<str>;
+    fn is_connected() -> bool;
+    /// Drops the current connection, as walking out of range would.
+    fn drop_link();
+    fn press_record();
+    fn press_pause();
+    fn set_mode(mode: Mode);
+    fn doing() -> DeviceState;
+    /// The name of the recording under way and the bytes recorded so far.
+    fn current_recording() -> Option<(str, u64)>;
+    fn wifi_status() -> WifiStatus;
+    /// How many times the access point was raised.
+    fn ap_starts() -> u32;
+    /// How many transfer connections were attempted.
+    fn dials() -> u32;
+    /// Every host WiFi call made, in order.
+    fn host_calls() -> Vec<str>;
+}
+
+priv fn sim_start(move setup: SimSetup) -> std.sync.Shared<std.sync.Mutex<SimState>> needs { std.sys.Clock } {
+    std.sync.Shared.new_mutex<SimState>(sim_state(move setup, std.sys.Clock.now()))
+}
+
+/// How long to wait before looking again: until the device does something, at most to `deadline`.
+priv fn sim_wait(until: Option<u64>, now: u64, deadline: u64) needs { std.sys.Clock } {
+    let wake = std.num.min<u64>(until ?? deadline, deadline)
+    if wake > now { pause(wake - now) }
+}
+
+pub layer Radio.Sim(move setup: SimSetup): Radio, SimDevice, TransferSocket, HostWifi needs { std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<SimState>> = sim_start(move setup)
+
+    fn scan(duration: u64) -> Vec<Advertisement> fails { Error } {
+        pause(duration)
+        std.sync.Shared.with_mutex<SimState, Vec<Advertisement>>(state, { (mut s: SimState) -> Vec<Advertisement> => s.run_until(std.sys.Clock.now()); s.scan() })
+    }
+    fn find(address: str, _timeout: u64) -> Option<Advertisement> fails { Error } {
+        let off = std.sync.Shared.with_mutex<SimState, bool>(state, { (mut s: SimState) -> bool => s.run_until(std.sys.Clock.now()); s.setup.faults.adapter_off })
+        if off { fail .NoAdapter { reason: "Bluetooth is off" } }
+        if std.sync.Shared.with_mutex<SimState, bool>(state, { (mut s: SimState) -> bool => s.take_given_up() }) { return .None }
+        std.sync.Shared.with_mutex<SimState, Option<Advertisement>>(state, { (mut s: SimState) -> Option<Advertisement> => s.run_until(std.sys.Clock.now()); if s.visible() && same_address(s.setup.address, address) { .Some(s.advertisement()) } else { .None } })
+    }
+    fn connect(address: str, _timeout: u64) -> LinkId fails { Error } {
+        let (delay, step) = std.sync.Shared.with_mutex<SimState, (u64, u64)>(state, { (mut s: SimState) -> (u64, u64) => s.run_until(std.sys.Clock.now()); (s.setup.faults.connect_delay, s.setup.poll) })
+        let until = std.sys.Clock.now() + delay
+        while std.sys.Clock.now() < until {
+            sim_wait(.None, std.sys.Clock.now(), std.num.min<u64>(until, std.sys.Clock.now().saturating_add(step)))
+            if std.sync.Shared.with_mutex<SimState, bool>(state, { (mut s: SimState) -> bool => s.take_given_up() }) { fail .DeviceNotFound { address: address.clone() } }
+        }
+        match std.sync.Shared.with_mutex<SimState, SimConnect>(state, { (mut s: SimState) -> SimConnect => s.run_until(std.sys.Clock.now()); s.connect(address) }) {
+            .Open { link } => link
+            .Failed { error } => fail error
+        }
+    }
+    fn take_turn(_link: LinkId) fails { Error } {}
+    fn write_command(link: LinkId, payload: str) fails { Error } {
+        if std.sync.Shared.with_mutex<SimState, bool>(state, { (mut s: SimState) -> bool => s.run_until(std.sys.Clock.now()); s.take_stuck(payload) }) {
+            pause(10 * SECOND)
+            fail link_error("a command did not go out within 10s")
+        }
+        match std.sync.Shared.with_mutex<SimState, SimAnswer>(state, { (mut s: SimState) -> SimAnswer => s.run_until(std.sys.Clock.now()); s.handle(link, payload) }) { .Done => {}, .Failed { error } => fail error }
+    }
+    fn set_audio_subscription(link: LinkId, subscribed: bool) fails { Error } {
+        match std.sync.Shared.with_mutex<SimState, SimAnswer>(state, { (mut s: SimState) -> SimAnswer => s.run_until(std.sys.Clock.now()); s.subscribe(link, subscribed) }) { .Done => {}, .Failed { error } => fail error }
+    }
+    fn next_event(link: LinkId, deadline: u64) -> Option<Arrival> {
+        while true {
+            let now = std.sys.Clock.now()
+            match std.sync.Shared.with_mutex<SimState, SimLook>(state, { (mut s: SimState) -> SimLook => s.run_until(now); s.look(link) }) {
+                .Ready { arrival } => return .Some(arrival)
+                .Interrupted => return .None
+                .Wait { until } => {
+                    if now >= deadline { return .None }
+                    sim_wait(until, now, deadline)
+                }
+            }
+        }
+        .None
+    }
+    fn interrupt(give_up: bool) { std.sync.Shared.with_mutex<SimState, ()>(state, { (mut s: SimState) -> () => s.interrupt(give_up) }) }
+    fn disconnect(link: LinkId) fails { Error } { std.sync.Shared.with_mutex<SimState, ()>(state, { (mut s: SimState) -> () => s.run_until(std.sys.Clock.now()); s.disconnect(link) }) }
+
+    fn set_faults(move faults: Faults) { let slot: Option<Faults> = .Some(move faults); std.sync.Shared.with_mutex<SimState, ()>(state, { (mut s: SimState) -> () => s.run_until(std.sys.Clock.now()); if std.Option.take(mut slot) is .Some(next) { s.setup.faults = move next } }) }
+    fn add_recording(move file: SimFile) {
+        let slot: Option<SimFile> = .Some(move file)
+        std.sync.Shared.with_mutex<SimState, ()>(state, { (mut s: SimState) -> () => s.run_until(std.sys.Clock.now());
+            if std.Option.take(mut slot) is .Some(next) { s.setup.recordings.push(move next) }
+            sort_files(mut s.setup.recordings)
+        })
+    }
+    fn recording(date: str, name: str) -> Option<Vec<u8>> {
+        std.sync.Shared.with_mutex<SimState, Option<Vec<u8>>>(state, { (mut s: SimState) -> Option<Vec<u8>> => s.run_until(std.sys.Clock.now());
+            let found: Option<Vec<u8>> = .None
+            for file in s.setup.recordings { if file.date == date && file.name == name { found = .Some(file.data.clone()) } }
+            found
+        })
+    }
+    fn recording_ids() -> Vec<str> { std.sync.Shared.with_mutex<SimState, Vec<str>>(state, { (mut s: SimState) -> Vec<str> => s.run_until(std.sys.Clock.now()); ["${file.date}/${file.name}" for file in s.setup.recordings] }) }
+    fn key() -> Option<str> { std.sync.Shared.with_mutex<SimState, Option<str>>(state, { (mut s: SimState) -> Option<str> => s.run_until(std.sys.Clock.now()); s.setup.key.clone() }) }
+    fn set_key(key: str) { std.sync.Shared.with_mutex<SimState, ()>(state, { (mut s: SimState) -> () => s.run_until(std.sys.Clock.now()); s.setup.key = .Some(key.clone()) }) }
+    fn set_battery(percent: u8) { std.sync.Shared.with_mutex<SimState, ()>(state, { (mut s: SimState) -> () => s.run_until(std.sys.Clock.now()); s.setup.battery = percent }) }
+    fn battery() -> u8 { std.sync.Shared.with_mutex<SimState, u8>(state, { (mut s: SimState) -> u8 => s.setup.battery }) }
+    fn device_name() -> str { std.sync.Shared.with_mutex<SimState, str>(state, { (mut s: SimState) -> str => s.name.clone() }) }
+    fn clock() -> Option<str> { std.sync.Shared.with_mutex<SimState, Option<str>>(state, { (mut s: SimState) -> Option<str> => s.run_until(std.sys.Clock.now()); s.clock.clone() }) }
+    fn set_clock(at: std.time.Timestamp) { std.sync.Shared.with_mutex<SimState, ()>(state, { (mut s: SimState) -> () => s.run_until(std.sys.Clock.now()); s.set_clock(at) }) }
+    fn usb() -> bool { std.sync.Shared.with_mutex<SimState, bool>(state, { (mut s: SimState) -> bool => s.run_until(std.sys.Clock.now()); s.usb }) }
+    fn set_advertising(on: bool) { std.sync.Shared.with_mutex<SimState, ()>(state, { (mut s: SimState) -> () => s.run_until(std.sys.Clock.now()); s.advertising = on }) }
+    fn set_rssi(dbm: i16) { std.sync.Shared.with_mutex<SimState, ()>(state, { (mut s: SimState) -> () => s.run_until(std.sys.Clock.now()); s.rssi = dbm }) }
+    fn commands() -> Vec<str> { std.sync.Shared.with_mutex<SimState, Vec<str>>(state, { (mut s: SimState) -> Vec<str> => s.run_until(std.sys.Clock.now()); s.commands.clone() }) }
+    fn is_connected() -> bool { std.sync.Shared.with_mutex<SimState, bool>(state, { (mut s: SimState) -> bool => s.run_until(std.sys.Clock.now()); s.conn is .Some(_) }) }
+    fn drop_link() { std.sync.Shared.with_mutex<SimState, ()>(state, { (mut s: SimState) -> () => s.run_until(std.sys.Clock.now()); s.drop_link() }) }
+    fn press_record() { std.sync.Shared.with_mutex<SimState, ()>(state, { (mut s: SimState) -> () => s.run_until(std.sys.Clock.now()); s.press_record() }) }
+    fn press_pause() { std.sync.Shared.with_mutex<SimState, ()>(state, { (mut s: SimState) -> () => s.run_until(std.sys.Clock.now()); s.press_pause() }) }
+    fn set_mode(mode: Mode) { std.sync.Shared.with_mutex<SimState, ()>(state, { (mut s: SimState) -> () => s.run_until(std.sys.Clock.now()); s.set_mode(mode) }) }
+    fn doing() -> DeviceState { std.sync.Shared.with_mutex<SimState, DeviceState>(state, { (mut s: SimState) -> DeviceState => s.run_until(std.sys.Clock.now()); s.doing() }) }
+    fn current_recording() -> Option<(str, u64)> { std.sync.Shared.with_mutex<SimState, Option<(str, u64)>>(state, { (mut s: SimState) -> Option<(str, u64)> => s.run_until(std.sys.Clock.now()); if s.recorder is .Some(r) { .Some((r.name.clone(), r.data.len())) } else { .None } }) }
+    fn wifi_status() -> WifiStatus { std.sync.Shared.with_mutex<SimState, WifiStatus>(state, { (mut s: SimState) -> WifiStatus => s.run_until(std.sys.Clock.now()); s.ap.status }) }
+    fn ap_starts() -> u32 { std.sync.Shared.with_mutex<SimState, u32>(state, { (mut s: SimState) -> u32 => s.run_until(std.sys.Clock.now()); s.ap.starts }) }
+    fn dials() -> u32 { std.sync.Shared.with_mutex<SimState, u32>(state, { (mut s: SimState) -> u32 => s.run_until(std.sys.Clock.now()); s.ap.dials }) }
+    fn host_calls() -> Vec<str> { std.sync.Shared.with_mutex<SimState, Vec<str>>(state, { (mut s: SimState) -> Vec<str> => s.run_until(std.sys.Clock.now()); s.ap.host_calls.clone() }) }
+
+    fn dial() -> SocketId fails { std.sys.IoError } {
+        match std.sync.Shared.with_mutex<SimState, Option<u64>>(state, { (mut s: SimState) -> Option<u64> => s.run_until(std.sys.Clock.now()); s.dial() }) {
+            .Some(raw) => SocketId { raw }
+            .None => fail std.sys.io_of(ECONNREFUSED, "")
+        }
+    }
+    fn read(socket: SocketId, max: u64, deadline: u64) -> SocketRead fails { std.sys.IoError } {
+        while true {
+            let now = std.sys.Clock.now()
+            match std.sync.Shared.with_mutex<SimState, SimRead>(state, { (mut s: SimState) -> SimRead => s.run_until(now); s.read_socket(socket.raw, max) }) {
+                .Data { bytes } => return .Data { bytes }
+                .Closed => return .Closed
+                .Reset => fail std.sys.io_of(ECONNRESET, "")
+                .Wait { until } => {
+                    if now >= deadline { return .TimedOut }
+                    sim_wait(until, now, deadline)
+                }
+            }
+        }
+        .TimedOut
+    }
+    fn close(socket: SocketId) { std.sync.Shared.with_mutex<SimState, ()>(state, { (mut s: SimState) -> () => s.run_until(std.sys.Clock.now()); s.close_socket(socket.raw) }) }
+
+    fn name() -> str { "simulated" }
+    fn setup() fails { Error } { std.sync.Shared.with_mutex<SimState, ()>(state, { (mut s: SimState) -> () => s.run_until(std.sys.Clock.now()); s.ap.host_calls.push("setup") }) }
+    fn prepare(ssid: str, password: str) fails { Error } { std.sync.Shared.with_mutex<SimState, ()>(state, { (mut s: SimState) -> () => s.run_until(std.sys.Clock.now()); s.ap.host_calls.push("prepare $ssid $password") }) }
+    fn join(_ssid: str, deadline: u64) -> bool fails { Error } {
+        std.sync.Shared.with_mutex<SimState, ()>(state, { (mut s: SimState) -> () => s.run_until(std.sys.Clock.now()); s.note_join() })
+        while true {
+            if std.sync.Shared.with_mutex<SimState, bool>(state, { (mut s: SimState) -> bool => s.run_until(std.sys.Clock.now()); s.join() }) { return true }
+            if std.sys.Clock.now() >= deadline { return false }
+            pause(100 * MILLISECOND)
+        }
+        false
+    }
+    fn leave() fails { Error } {
+        std.sync.Shared.with_mutex<SimState, ()>(state, { (mut s: SimState) -> () => s.run_until(std.sys.Clock.now());
+            s.ap.host_calls.push("leave")
+            s.leave()
+        })
+    }
+    fn restore() fails { Error } {
+        std.sync.Shared.with_mutex<SimState, ()>(state, { (mut s: SimState) -> () => s.run_until(std.sys.Clock.now());
+            s.ap.host_calls.push("restore")
+            s.ap.client_joined = false
+        })
+    }
+}
+
+/// macOS's numbers for a refused and a reset connection.
+pub const ECONNREFUSED: i32 = 61
+pub const ECONNRESET: i32 = 54

@@ -1,0 +1,163 @@
+/// A scripted operating system with one device in reach, for the tests of the Bluetooth layer.
+namespace pocket_ble
+
+pub const FAKE_ADDRESS: str = "11111111-2222-3333-4444-555555555555"
+priv const FAKE_DEVICE: u64 = 1000
+/// The services and characteristics of the device, by the object that stands for them.
+priv const FAKE_POCKET_SERVICE: u64 = 2000
+priv const FAKE_BATTERY_SERVICE: u64 = 2001
+priv const FAKE_AUDIO: u64 = 3001
+priv const FAKE_COMMAND: u64 = 3003
+priv const FAKE_BATTERY: u64 = 3010
+
+/// How the fake behaves and what it was asked for.
+pub struct Script {
+    pub power: i64 = 5
+    pub is_permitted: bool = true
+    /// How often the permission was asked for.
+    pub permission_checks: u64 = 0
+    pub is_advertising: bool = true
+    /// The system has a connection to the device, which then does not advertise. The adapter going off
+    /// does not end it, as when a Mac sleeps.
+    pub is_held: bool = false
+    /// Calls that never get an answer.
+    pub silent: Vec<str> = []
+    /// Calls that fail, all with this message.
+    pub failing: Vec<str> = []
+    pub message: str = "it broke"
+    /// Whether the device is a Pocket, or has only a battery.
+    pub is_pocket: bool = true
+    pub takes_writes: bool = true
+    pub calls: Vec<str> = []
+    pub written: Vec<str> = []
+    pub released: Vec<u64> = []
+    pub given: Vec<u64> = []
+    priv due: Vec<Posted> = []
+    priv count: u64 = 0
+}
+
+priv const FAKE_LATENCY: u64 = 5 * pocket.MILLISECOND
+
+/// Has the system report `event` after `delay`.
+pub fn Script.report(mut s: Script, move event: CentralEvent, now: u64, delay: u64 = 0) { s.due.push(Posted { at: now + delay, event: move event }) }
+
+/// Notes a call and answers it, unless told to be silent.
+priv fn Script.called(mut s: Script, name: str, move answer: CentralEvent, now: u64) {
+    s.calls.push(name.clone())
+    if !s.silent.contains(name) { s.report(move answer, now, FAKE_LATENCY) }
+}
+
+priv fn Script.error_of(s: Script, name: str) -> Option<str> { if s.failing.contains(name) { .Some(s.message.clone()) } else { .None } }
+
+priv fn Script.give(mut s: Script, object: u64) -> u64 {
+    s.given.push(object)
+    object
+}
+
+priv fn Script.take_due(mut s: Script, now: u64) -> Taken {
+    let events: Vec<Posted> = []
+    let i: u64 = 0
+    while i < s.due.len() {
+        if s.due[i].at > now { i += 1 } else if s.due.try_remove(i) is .Some(posted) { events.push(move posted) }
+    }
+    Taken { events, seen: s.count }
+}
+
+priv fn Script.has_news(s: Script, seen: u64, now: u64) -> bool {
+    if s.count != seen { return true }
+    for posted in s.due { if posted.at <= now { return true } }
+    false
+}
+
+priv fn fake_place(object: u64) -> Place {
+    if object == FAKE_AUDIO { Place { service: pocket.UUID_POCKET_SERVICE, characteristic: pocket.UUID_AUDIO } }
+    else if object == FAKE_COMMAND { Place { service: pocket.UUID_POCKET_SERVICE, characteristic: pocket.UUID_COMMAND } }
+    else { Place { service: pocket.UUID_BATTERY_SERVICE, characteristic: pocket.UUID_BATTERY_LEVEL } }
+}
+
+priv fn fake_service(object: u64) -> str { if object == FAKE_POCKET_SERVICE { pocket.UUID_POCKET_SERVICE } else { pocket.UUID_BATTERY_SERVICE } }
+
+pub fn new_script(move script: Script) -> std.sync.Shared<std.sync.Mutex<Script>> { std.sync.Shared.new_mutex<Script>(move script) }
+
+pub fn scripted(script: std.sync.Shared<std.sync.Mutex<Script>>, edit: (mut Script) -> ()) { std.sync.Shared.with_mutex<Script, ()>(script, edit) }
+
+/// Has the device send `data` on a characteristic now.
+pub fn notify(script: std.sync.Shared<std.sync.Mutex<Script>>, characteristic: str, data: str, delay: u64 = 0) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let place = Place { service: pocket.UUID_POCKET_SERVICE, characteristic: characteristic.clone() }
+    scripted(script, { (mut s: Script) -> () => s.report(.Value { address: FAKE_ADDRESS, place: place.clone(), data: std.bytes.of_str(data), error: .None }, now, delay) })
+}
+
+pub layer System.Fake(script: std.sync.Shared<std.sync.Mutex<Script>>): System needs { std.sys.Clock } {
+    fn is_permitted() -> bool { std.sync.Shared.with_mutex<Script, bool>(script, { (mut s: Script) -> bool => s.permission_checks += 1; s.is_permitted }) }
+    fn start() {
+        let now = std.sys.Clock.now()
+        scripted(script, { (mut s: Script) -> () => if !s.calls.contains("start") { let power = s.power; s.called("start", .PowerChanged { state: power }, now) } })
+    }
+    fn renew() {
+        let now = std.sys.Clock.now()
+        scripted(script, { (mut s: Script) -> () => s.is_held = false; let power = s.power; s.called("renew", .PowerChanged { state: power }, now) })
+    }
+    fn start_scan() {
+        let now = std.sys.Clock.now()
+        scripted(script, { (mut s: Script) -> () =>
+            s.calls.push("scan")
+            if s.is_advertising && !s.is_held {
+                let device = s.give(FAKE_DEVICE)
+                s.report(.Discovered { device, address: FAKE_ADDRESS, name: .Some("PKT01"), rssi: -50 }, now, FAKE_LATENCY)
+            }
+        })
+    }
+    fn stop_scan() { scripted(script, { (mut s: Script) -> () => s.calls.push("stop scan") }) }
+    fn connect_device(_device: u64) {
+        let now = std.sys.Clock.now()
+        scripted(script, { (mut s: Script) -> () =>
+            if s.failing.contains("connect") { let error = s.error_of("connect"); s.called("connect", .ConnectFailed { address: FAKE_ADDRESS, error: move error }, now) }
+            else { s.is_held = true; s.called("connect", .Connected { address: FAKE_ADDRESS }, now) }
+        })
+    }
+    fn cancel_device(_device: u64) { let now = std.sys.Clock.now(); scripted(script, { (mut s: Script) -> () => s.is_held = false; s.called("cancel", .Disconnected { address: FAKE_ADDRESS }, now) }) }
+    fn discover_services(_device: u64) { let now = std.sys.Clock.now(); scripted(script, { (mut s: Script) -> () => let error = s.error_of("services"); s.called("services", .ServicesFound { address: FAKE_ADDRESS, error: move error }, now) }) }
+    fn services_of(_device: u64) -> Vec<Discovered> {
+        std.sync.Shared.with_mutex<Script, Vec<Discovered>>(script, { (mut s: Script) -> Vec<Discovered> =>
+            let objects: Vec<u64> = if s.is_pocket { [FAKE_POCKET_SERVICE, FAKE_BATTERY_SERVICE] } else { [FAKE_BATTERY_SERVICE] }
+            [Discovered { object: s.give(object), uuid: fake_service(object) } for object in objects]
+        })
+    }
+    fn discover_characteristics(_device: u64, service: u64) { let now = std.sys.Clock.now(); scripted(script, { (mut s: Script) -> () => s.called("characteristics", .CharacteristicsFound { address: FAKE_ADDRESS, service: fake_service(service) }, now) }) }
+    fn characteristics_of(service: u64) -> Vec<Discovered> {
+        std.sync.Shared.with_mutex<Script, Vec<Discovered>>(script, { (mut s: Script) -> Vec<Discovered> =>
+            if service == FAKE_POCKET_SERVICE { [Discovered { object: s.give(FAKE_AUDIO), uuid: pocket.UUID_AUDIO, flags: 0x10 }, Discovered { object: s.give(FAKE_COMMAND), uuid: pocket.UUID_COMMAND, flags: 0x14 }] }
+            else { [Discovered { object: s.give(FAKE_BATTERY), uuid: pocket.UUID_BATTERY_LEVEL, flags: 0x1A }] }
+        })
+    }
+    fn discover_descriptors(_device: u64, characteristic: u64) { let now = std.sys.Clock.now(); scripted(script, { (mut s: Script) -> () => s.called("descriptors", .DescriptorsFound { address: FAKE_ADDRESS, place: fake_place(characteristic) }, now) }) }
+    fn descriptors_of(characteristic: u64) -> Vec<str> { if characteristic == FAKE_BATTERY { ["00002902-0000-1000-8000-00805f9b34fb"] } else { [] } }
+    fn set_notify(_device: u64, characteristic: u64, on: bool) {
+        let now = std.sys.Clock.now()
+        scripted(script, { (mut s: Script) -> () => let error = s.error_of("notify"); s.called("notify", .NotifyChanged { address: FAKE_ADDRESS, place: fake_place(characteristic), error: move error }, now); s.calls.push(if on { "on $characteristic" } else { "off $characteristic" }) })
+    }
+    fn read_from(_device: u64, characteristic: u64) {
+        let now = std.sys.Clock.now()
+        scripted(script, { (mut s: Script) -> () => let error = s.error_of("read"); s.called("read", .Value { address: FAKE_ADDRESS, place: fake_place(characteristic), data: [80], error: move error }, now) })
+    }
+    fn can_write(_device: u64) -> bool { std.sync.Shared.with_mutex<Script, bool>(script, { (mut s: Script) -> bool => s.takes_writes }) }
+    fn write_to(_device: u64, characteristic: u64, data: Vec<u8>, with_response: bool) {
+        let now = std.sys.Clock.now()
+        scripted(script, { (mut s: Script) -> () =>
+            s.written.push(std.text.from_utf8_lossy(data))
+            if with_response { let error = s.error_of("write"); s.called("write", .Written { address: FAKE_ADDRESS, place: fake_place(characteristic), error: move error }, now) }
+        })
+    }
+    fn release(object: u64) { scripted(script, { (mut s: Script) -> () => s.released.push(object) }) }
+    fn take_events() -> Taken { let now = std.sys.Clock.now(); std.sync.Shared.with_mutex<Script, Taken>(script, { (mut s: Script) -> Taken => s.take_due(now) }) }
+    fn wait(seen: u64, limit: u64) {
+        let until = std.sys.Clock.now() + limit
+        while true {
+            let now = std.sys.Clock.now()
+            if now >= until || std.sync.Shared.with_mutex<Script, bool>(script, { (mut s: Script) -> bool => s.has_news(seen, now) }) { return }
+            pocket.pause(std.num.min(until - now, pocket.MILLISECOND))
+        }
+    }
+    fn wake() { scripted(script, { (mut s: Script) -> () => s.count += 1 }) }
+}

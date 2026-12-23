@@ -1,0 +1,125 @@
+namespace pocket_cli
+
+priv const ZSH_SEPARATOR: str = "__subcmd__"
+
+priv const ZSH_SCRIPT: str = r#"#compdef @name@
+
+autoload -U is-at-least
+
+_@name@() {
+    typeset -A opt_args
+    typeset -a _arguments_options
+    local ret=1
+
+    if is-at-least 5.2; then
+        _arguments_options=(-s -S -C)
+    else
+        _arguments_options=(-s -C)
+    fi
+
+    local context curcontext="$curcontext" state line
+    @arguments@@commands@
+}
+
+@details@
+
+if [ "$funcstack[1]" = "_@name@" ]; then
+    _@name@ "$@"
+else
+    compdef _@name@ @name@
+fi
+"#
+
+priv const ZSH_DETAILS: str = r#"(( $+functions[_@fn@_commands] )) ||
+_@fn@_commands() {
+    local commands; commands=(@rows@)
+    _describe -t commands '@path@ commands' commands "$@"
+}"#
+
+priv const ZSH_COMMANDS: str = r#"
+    case $state in
+    (@name@)
+        words=($line[@at@] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:@dashed@-command-$line[@at@]:"
+        case $line[@at@] in
+            @commands@
+        esac
+    ;;
+esac"#
+
+pub fn zsh_script(cmd: CommandSpec) -> str {
+    let below = all_below(cmd)
+    below.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    let details: Vec<str> = [zsh_details(cmd)]
+    for sub in below { details.push(zsh_details(sub)) }
+    filled(ZSH_SCRIPT, [("name", cmd.name.clone()), ("arguments", zsh_arguments(cmd)), ("commands", zsh_commands(cmd)), ("details", std.text.join(details, "\n"))])
+}
+
+priv fn zsh_name(path: str) -> str { path.replace(" ", ZSH_SEPARATOR) }
+
+priv fn zsh_help(text: str) -> str { text.replace("\\", "\\\\").replace("'", "'\\''").replace("[", "\\[").replace("]", "\\]").replace(":", "\\:").replace("$$", "\\$$").replace("`", "\\`") }
+
+priv fn zsh_details(cmd: CommandSpec) -> str {
+    let rows: Vec<str> = []
+    for sub in cmd.commands { for name in sub.names() { rows.push("'$name:${zsh_help(sub.about)}' \\") } }
+    let listed = if rows.len() > 0 { "\n${std.text.join(rows, "\n")}\n    " } else { "" }
+    filled(ZSH_DETAILS, [("fn", zsh_name(cmd.path)), ("path", cmd.path.clone()), ("rows", listed)])
+}
+
+priv fn zsh_commands(cmd: CommandSpec) -> str {
+    if cmd.commands.len() == 0 { return "" }
+    let sections: Vec<str> = []
+    for sub in cmd.commands {
+        for name in sub.names() {
+            let lines: Vec<str> = ["($name)", zsh_arguments(sub)]
+            let below = zsh_commands(sub)
+            if below.len() > 0 { lines.push(below) }
+            lines.push(";;")
+            sections.push(std.text.join(lines, "\n"))
+        }
+    }
+    filled(ZSH_COMMANDS, [("name", cmd.name.clone()), ("at", "${cmd.positionals().len() + 1}"), ("dashed", cmd.path.replace(" ", "-")), ("commands", std.text.join(sections, "\n"))])
+}
+
+priv fn zsh_arguments(cmd: CommandSpec) -> str {
+    let lines: Vec<str> = [r#"_arguments "${_arguments_options[@]}" : \"#.clone()]
+    for a in cmd.valued() {
+        let start = "'${zsh_conflicts(cmd, a)}"
+        let end = "[${zsh_help(a.help)}]:${a.value_name}:${zsh_values(a)}' \\"
+        if a.short.len() > 0 { lines.push("$start-${a.short}+$end") }
+        lines.push("$start--${a.long}=$end")
+    }
+    for a in cmd.switches() {
+        let start = "'${zsh_conflicts(cmd, a)}${if a.takes is .Count { "*" } else { "" }}"
+        let end = "[${zsh_help(a.help)}]' \\"
+        if a.short.len() > 0 { lines.push("$start-${a.short}$end") }
+        lines.push("$start--${a.long}$end")
+    }
+    for a in cmd.positionals() {
+        let how_many = if a.repeated { "*:" } else if a.required { "" } else { ":" }
+        let help = a.help.replace("[", "\\[").replace("]", "\\]").replace("'", "'\\''").replace(":", "\\:")
+        lines.push("'$how_many:${a.id} -- $help:${zsh_values(a)}' \\")
+    }
+    if cmd.commands.len() > 0 {
+        lines.push("\":: :_${zsh_name(cmd.path)}_commands\" \\")
+        lines.push("\"*::: :->${cmd.name}\" \\")
+    }
+    lines.push("&& ret=0")
+    std.text.join(lines, "\n")
+}
+
+priv fn zsh_conflicts(cmd: CommandSpec, a: ArgSpec) -> str {
+    let names: Vec<str> = []
+    for id in a.conflicts {
+        let other = cmd.args[cmd.find_arg(id) ?? 0].clone()
+        if other.short.len() > 0 { names.push("-${other.short}") }
+        names.push("--${other.long}")
+    }
+    if names.len() > 0 { "(${std.text.join(names, " ")})" } else { "" }
+}
+
+priv fn zsh_values(a: ArgSpec) -> str {
+    let choices = a.possible_values()
+    if choices.len() > 0 { "(${std.text.join(choices, " ")})" } else if a.takes is .Path { "_files" } else { "_default" }
+}

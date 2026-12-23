@@ -1,0 +1,72 @@
+/// What a click asks for. A menu item and a notification carry it as text, which is all a click comes
+/// back with.
+namespace pocket_tray
+
+@derive(Eq, Show)
+pub enum Click {
+    Nothing
+    /// Starts a recording, or pauses or resumes the one under way.
+    Primary
+    StopRecording
+    SyncNow
+    /// Downloads what waits on the Pocket over WiFi. There is one offer at a time: a new one
+    /// replaces it.
+    DownloadOverWifi
+    SetClock
+    Usb
+    DeleteAfter
+    OpenAtLogin
+    Connection
+    OpenFolder
+    Quit
+    /// Shows a file in Finder.
+    Reveal { path: str }
+    /// Shows a recording of the history in Finder, or the folder if it was taken away.
+    ShowSaved { path: str }
+    Download { id: pocket.RecordingId }
+    /// Asks whether to delete the recording from the Pocket.
+    Delete { id: pocket.RecordingId }
+    /// The answer to that was yes.
+    DeleteConfirmed { id: pocket.RecordingId }
+}
+
+/// The clicks that carry nothing, and their names.
+priv fn plain_clicks() -> Vec<(str, Click)> {
+    [
+        ("primary", .Primary), ("stop", .StopRecording), ("sync-now", .SyncNow), ("over-wifi", .DownloadOverWifi), ("set-clock", .SetClock),
+        ("usb", .Usb), ("delete-after", .DeleteAfter), ("open-at-login", .OpenAtLogin), ("connection", .Connection),
+        ("open-folder", .OpenFolder), ("quit", .Quit),
+    ]
+}
+
+pub fn Click.identifier(click: Click) -> str {
+    match click {
+        .Nothing => ""
+        .Reveal { path } => "reveal:$path"
+        .ShowSaved { path } => "saved:$path"
+        .Download { id } => "download:$id"
+        .Delete { id } => "delete:$id"
+        .DeleteConfirmed { id } => "delete-confirmed:$id"
+        _ => {
+            for (name, plain) in plain_clicks() { if plain == click { return name.clone() } }
+            ""
+        }
+    }
+}
+
+pub fn click_of(identifier: str) -> Click {
+    for (name, plain) in plain_clicks() { if name == identifier { return plain.clone() } }
+    let colon = identifier.find(":") catch { NotFound { .. } => return .Nothing }
+    let (what, about) = (identifier[0..colon].clone(), identifier[colon + 1..].clone())
+    if what == "reveal" { return .Reveal { path: about } }
+    if what == "saved" { return .ShowSaved { path: about } }
+    let .Some(id) = recording_id_of(about) else { return .Nothing }
+    if what == "download" { .Download { id } } else if what == "delete" { .Delete { id } } else if what == "delete-confirmed" { .DeleteConfirmed { id } } else { .Nothing }
+}
+
+/// `date/name`, as a [[pocket.RecordingId]] shows.
+priv fn recording_id_of(text: str) -> Option<pocket.RecordingId> {
+    let slash = text.find("/") catch { NotFound { .. } => return .None }
+    let (date, name) = (text[0..slash].clone(), text[slash + 1..].clone())
+    try { .Some(pocket.RecordingId.parse(date, name)?) } catch { _ => .None }
+}

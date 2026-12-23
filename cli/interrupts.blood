@@ -1,0 +1,156 @@
+/// Ctrl-C.
+///
+/// A command waits only through [[pocket.Radio]] and [[std.sys.Clock]]. With [[StoppableRadio]] and
+/// [[StoppableClock]] over the real ones those waits end soon after the user presses Ctrl-C, and what
+/// comes next on the radio fails with [[pocket.Error.Interrupted]], so the command unwinds through
+/// its own error handling: it closes the connection, puts back what it changed and tells what it did.
+namespace pocket_cli
+
+/// What Ctrl-C may do to the command as it is now.
+@derive(Copy, Eq, Show)
+pub enum Stopping {
+    /// End the process: nothing is under way.
+    AtOnce
+    /// Let the command unwind, but not wait long for it.
+    Soon
+    /// Wait for the command, however long it takes: it has something to finish or to put back.
+    WhenDone
+    /// Nothing: the command waits for a program it started, which the terminal sends Ctrl-C as well.
+    NotAtAll
+}
+
+pub shareable service Interrupts {
+    /// Whether the user pressed Ctrl-C.
+    fn pending() -> bool;
+    /// Says so.
+    fn press();
+    fn set_stopping(how: Stopping);
+    fn stopping() -> Stopping;
+}
+
+pub layer Interrupts.Live: Interrupts {
+    let pressed: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0)
+    let mode: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0)
+
+    fn pending() -> bool { std.sync.Shared.with(pressed, { p => p.load(.SeqCst) }) == 1 }
+    fn press() { std.sync.Shared.with(pressed, { p => p.store(1, .SeqCst) }) }
+    fn set_stopping(how: Stopping) { std.sync.Shared.with(mode, { m => m.store(stopping_number(how), .SeqCst) }) }
+    fn stopping() -> Stopping { stopping_of(std.sync.Shared.with(mode, { m => m.load(.SeqCst) })) }
+}
+
+priv fn stopping_number(how: Stopping) -> u64 { match how { .AtOnce => 0, .Soon => 1, .WhenDone => 2, .NotAtAll => 3 } }
+priv fn stopping_of(number: u64) -> Stopping { if number == 0 { .AtOnce } else if number == 1 { .Soon } else if number == 2 { .WhenDone } else { .NotAtAll } }
+
+/// How long a wait goes on before it looks whether the user pressed Ctrl-C.
+priv const LOOK_EVERY: u64 = 100_000_000
+
+pub layer StoppableRadio(): pocket.Radio needs { pocket.Radio, std.sys.Clock, Interrupts } {
+    fn scan(duration: u64) -> Vec<pocket.Advertisement> fails { pocket.Error } {
+        check_not_interrupted()?
+        let found = pocket.Radio.scan(duration)?
+        check_not_interrupted()?
+        found
+    }
+    fn find(address: str, timeout: u64) -> Option<pocket.Advertisement> fails { pocket.Error } {
+        check_not_interrupted()?
+        let found = pocket.Radio.find(address, timeout)?
+        check_not_interrupted()?
+        found
+    }
+    fn connect(address: str, timeout: u64) -> pocket.LinkId fails { pocket.Error } {
+        check_not_interrupted()?
+        let link = pocket.Radio.connect(address, timeout) catch { e => {
+            check_not_interrupted()?
+            fail e
+        } }
+        check_not_interrupted() catch { e => {
+            pocket.Radio.disconnect(link) catch { _ => {} }
+            fail e
+        } }
+        link
+    }
+    fn take_turn(link: pocket.LinkId) fails { pocket.Error } {
+        check_not_interrupted()?
+        pocket.Radio.take_turn(link)?
+    }
+    fn write_command(link: pocket.LinkId, payload: str) fails { pocket.Error } {
+        check_not_interrupted()?
+        pocket.Radio.write_command(link, payload)?
+    }
+    fn set_audio_subscription(link: pocket.LinkId, subscribed: bool) fails { pocket.Error } {
+        check_not_interrupted()?
+        pocket.Radio.set_audio_subscription(link, subscribed)?
+    }
+    fn next_event(link: pocket.LinkId, deadline: u64) -> Option<pocket.Arrival> {
+        while !is_unwinding() {
+            let now = std.sys.Clock.now()
+            let look_again = if deadline > now + LOOK_EVERY { now + LOOK_EVERY } else { deadline }
+            if pocket.Radio.next_event(link, look_again) is .Some(arrival) { return .Some(arrival) }
+            if std.sys.Clock.now() >= deadline { return .None }
+        }
+        .None
+    }
+    fn interrupt(give_up: bool) { pocket.Radio.interrupt(give_up) }
+    fn disconnect(link: pocket.LinkId) fails { pocket.Error } { pocket.Radio.disconnect(link)? }
+}
+
+pub layer StoppableClock(): std.sys.Clock needs { std.sys.Clock, Interrupts } {
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn wall() -> std.time.Timestamp { std.sys.Clock.wall() }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { std.sys.Clock.zone_offset(t)? }
+    fn sleep(d: std.time.Duration) {
+        let end = std.sys.Clock.now() + std.num.max<i64>(d.ns, 0).to_u64()
+        while !is_unwinding() {
+            let now = std.sys.Clock.now()
+            if now >= end { return }
+            std.sys.Clock.sleep(std.time.nanos(std.num.min<u64>(end - now, LOOK_EVERY)))
+        }
+    }
+}
+
+/// Raw GATT access whose waits end with Ctrl-C, as if the connection were gone.
+pub layer StoppableGatt(): pocket.Gatt needs { pocket.Gatt, std.sys.Clock, Interrupts } {
+    fn open_gatt(address: str, timeout: u64) -> pocket.LinkId fails { pocket.Error } {
+        check_not_interrupted()?
+        let link = pocket.Gatt.open_gatt(address, timeout) catch { e => {
+            check_not_interrupted()?
+            fail e
+        } }
+        check_not_interrupted() catch { e => {
+            pocket.Gatt.close_gatt(link) catch { _ => {} }
+            fail e
+        } }
+        link
+    }
+    fn services(link: pocket.LinkId) -> Vec<pocket.GattService> { pocket.Gatt.services(link) }
+    fn read_value(link: pocket.LinkId, characteristic: str) -> Vec<u8> fails { pocket.Error } {
+        check_not_interrupted()?
+        pocket.Gatt.read_value(link, characteristic)?
+    }
+    fn write_value(link: pocket.LinkId, characteristic: str, data: Vec<u8>, with_response: bool) fails { pocket.Error } {
+        check_not_interrupted()?
+        pocket.Gatt.write_value(link, characteristic, data, with_response)?
+    }
+    fn subscribe(link: pocket.LinkId, characteristic: str) fails { pocket.Error } {
+        check_not_interrupted()?
+        pocket.Gatt.subscribe(link, characteristic)?
+    }
+    fn next_notification(link: pocket.LinkId, deadline: u64) -> pocket.GattWait {
+        while !is_unwinding() {
+            let now = std.sys.Clock.now()
+            let look_again = if deadline > now + LOOK_EVERY { now + LOOK_EVERY } else { deadline }
+            let waited = pocket.Gatt.next_notification(link, look_again)
+            if !(waited is .Nothing) || std.sys.Clock.now() >= deadline { return waited }
+        }
+        .Disconnected
+    }
+    fn close_gatt(link: pocket.LinkId) fails { pocket.Error } { pocket.Gatt.close_gatt(link)? }
+}
+
+/// Whether the user pressed Ctrl-C and the command is not finishing something first.
+pub fn is_unwinding() -> bool needs { Interrupts } { Interrupts.pending() && Interrupts.stopping().ends_waits() }
+
+/// Whether Ctrl-C ends what the command waits for.
+pub fn Stopping.ends_waits(how: Stopping) -> bool { how == .AtOnce || how == .Soon }
+
+pub fn check_not_interrupted() needs { Interrupts } fails { pocket.Error } { if is_unwinding() { fail .Interrupted } }

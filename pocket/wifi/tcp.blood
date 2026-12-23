@@ -1,0 +1,54 @@
+/// The device's transfer socket over TCP.
+namespace pocket
+
+/// Where the transfer socket listens: `192.168.200.1:8475`.
+pub fn transfer_socket_address() -> std.sys.SocketAddr { std.sys.SocketAddr.v4(TRANSFER_ADDRESS, TRANSFER_PORT) }
+
+/// How long one connection attempt may take.
+pub const DIAL_TIMEOUT: u64 = 3_000_000_000
+
+/// Dials `address` ([[transfer_socket_address]] for a real device) over TCP, for up to `timeout`
+/// ([[DIAL_TIMEOUT]]). A [[SocketId]] is the connection's file descriptor.
+pub layer TransferSocket.Tcp(address: std.sys.SocketAddr, timeout: u64): TransferSocket needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    fn dial() -> SocketId fails { std.sys.IoError } { dial_transfer_socket(address, timeout)? }
+    fn read(socket: SocketId, max: u64, deadline: u64) -> SocketRead fails { std.sys.IoError } {
+        let fd = std.os.from_raw(socket.raw.to_i32())
+        let read = read_stream(fd, max, deadline) catch { e => {
+            let _ = std.os.into_raw(move fd)
+            fail e
+        } }
+        let _ = std.os.into_raw(move fd)
+        read
+    }
+    fn close(socket: SocketId) { std.sys.Net.close_quiet(std.os.from_raw(socket.raw.to_i32())) }
+}
+
+priv fn dial_transfer_socket(address: std.sys.SocketAddr, timeout: u64) -> SocketId needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(address, .Some(std.os.Timespec { sec: (timeout / SECOND).to_i64(), nsec: (timeout % SECOND).to_i64() }))?
+    std.sys.Net.set_nonblocking(fd, true) catch { e => {
+        std.sys.Net.close_quiet(move fd)
+        fail e
+    } }
+    SocketId { raw: std.os.into_raw(move fd).to_u64() }
+}
+
+/// Reads once from the non-blocking `fd`, waiting for data until `deadline`.
+priv fn read_stream(fd: std.os.Fd, max: u64, deadline: u64) -> SocketRead needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let count: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut bytes, max)?) } catch { e => if e.kind == .WouldBlock { .None } else { fail e } }
+        if count is .Some(received) { return if received == 0 { .Closed } else { .Data { bytes: std.bytes.Bytes.into_vec(move bytes) } } }
+        let now = std.sys.Clock.now()
+        if now >= deadline { return .TimedOut }
+        wait_readable(fd, deadline - now)?
+    }
+}
+
+/// Waits up to `timeout` for `fd` to have something to read; a signal may end the wait early.
+priv fn wait_readable(fd: std.os.Fd, timeout: u64) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) catch { _ => {} } }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let ready: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(timeout))?
+}

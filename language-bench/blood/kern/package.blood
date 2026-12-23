@@ -1,0 +1,2 @@
+/// Everyday work, one kernel at a time.
+Package { name: "kern", entry: "kern.main" }

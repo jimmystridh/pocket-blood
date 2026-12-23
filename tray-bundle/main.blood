@@ -1,0 +1,23 @@
+namespace pocket_tray_bundle
+
+/// `bundle FOLDER`, run in the workspace folder: builds the tray app and writes `Pocket Tray.app` into
+/// `FOLDER`.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let .Some(folder) = std.sys.Env.arg(0) else { return complain("usage: bundle FOLDER (in the workspace folder)") }
+        build_app(folder) catch { e => return complain(e.message()) }
+        0
+    }
+}
+
+priv fn complain(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(why)
+    1
+}
+
+priv fn build_app(folder: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { BundleError } {
+    let bundle = start_bundle(folder)?
+    run_program("/usr/bin/env", ["MACOSX_DEPLOYMENT_TARGET=$OLDEST_MACOS", "blood", "build", "pocket_tray.main", "-o", "$bundle/Contents/MacOS/$EXECUTABLE"])?
+    finish_bundle(bundle, "tray/assets/AppIcon.icns")?
+    std.sys.Stdio.write_out("built $bundle\n") catch { e => fail .Io { source: e } }
+}

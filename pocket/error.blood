@@ -1,0 +1,159 @@
+/// Everything that can go wrong talking to a Pocket or handling its recordings.
+namespace pocket
+
+pub enum Error {
+    /// The device was not seen advertising.
+    DeviceNotFound { address: str }
+    /// There is no Bluetooth adapter, or it is off.
+    NoAdapter { reason: str }
+    /// The device refused the session key.
+    KeyRejected
+    /// The device did not answer a command in time. `command` has any key hidden.
+    NoReply { command: str }
+    /// The connection dropped.
+    Disconnected
+    /// The Bluetooth link failed.
+    Link { message: str }
+    /// A file could not be read or written; `context` says what was being done.
+    Io { context: str, source: std.sys.IoError }
+    /// A value failed validation. `value` is never a secret.
+    Invalid { what: str, value: str }
+    /// A download failed after every retry.
+    DownloadFailed { recording: str, attempts: u32, reason: str }
+    /// The WiFi transfer failed.
+    Wifi { error: WifiError }
+    /// This machine's WiFi could not be switched.
+    HostWifi { message: str }
+    /// The device is not in a state to do this, e.g. a download while it records.
+    WrongState { action: str, state: DeviceState }
+    /// Another process holds the device lock; `holder` is what the lock file says about it.
+    Locked { holder: str }
+    /// The user asked to stop. Nothing in this library raises it: a radio that can be stopped does.
+    Interrupted
+}
+
+/// Why a WiFi transfer failed.
+pub enum WifiError {
+    /// The device closed or reset the transfer connection before sending any of the file.
+    /// Seen on firmware 1.8; the file can be tried again on a fresh access point.
+    Dropped { reason: str }
+    /// The transfer ended or stalled part way. Seen on firmware 1.8; the file can be tried
+    /// again on a fresh access point.
+    Incomplete { reason: str }
+    /// The device did not start the transfer.
+    Transfer { reason: str }
+    /// The access point did not come up.
+    AccessPoint { reason: str }
+    /// This machine could not join the access point, or the device never saw it.
+    Join { reason: str }
+    /// The firmware is not known to support WiFi transfer.
+    UnsupportedFirmware { version: str }
+    /// The battery is too low to run the access point.
+    LowBattery { percent: u8 }
+    /// The transfer socket did not accept a connection.
+    Connect { reason: str }
+    /// The downloaded file could not be written.
+    Write { source: std.sys.IoError }
+}
+
+impl std.Show for WifiError {
+    fn show(e: Self, mut s: str) {
+        match e {
+            .Dropped { reason } => s.push("the device dropped the transfer connection before sending any data: $reason")
+            .Incomplete { reason } | .Transfer { reason } | .AccessPoint { reason } | .Join { reason } | .Connect { reason } => s.push(reason)
+            .UnsupportedFirmware { version } => s.push("this device runs firmware $version; WiFi transfer works on firmware 1.7 and 1.8, and other firmware may behave differently")
+            .LowBattery { percent } => s.push("the battery is at $percent%; the device needs more than 10% for a WiFi transfer")
+            .Write { source } => s.push("could not write the download: ${io_message(source)}")
+        }
+    }
+}
+
+pub fn io_error(context: str, source: std.sys.IoError) -> Error {
+    .Io { context: context.clone(), source: source.clone() }
+}
+
+pub fn link_error(message: str) -> Error { .Link { message: message.clone() } }
+
+/// True if the Bluetooth connection is gone, so nothing more can be sent on it.
+pub fn Error.is_link_lost(e: Error) -> bool { e is .Disconnected | .Link { .. } }
+
+/// The operating system's text for a failure, spelled as Rust's `std::io::Error` spells it.
+pub fn io_message(source: std.sys.IoError) -> str {
+    let text = source.kind.message()
+    let code: i32 = match source.kind {
+        .NotFound => std.os.ENOENT
+        .Denied => std.os.EACCES
+        .Exists => std.os.EEXIST
+        .NotDir => std.os.ENOTDIR
+        .IsDir => std.os.EISDIR
+        .Invalid => std.os.EINVAL
+        .NotEmpty => std.os.ENOTEMPTY
+        .TimedOut => std.os.ETIMEDOUT
+        .BrokenPipe => std.os.EPIPE
+        .WouldBlock => std.os.EAGAIN
+        .Other { code } => code
+        .UnexpectedEof => return text
+    }
+    "$text (os error $code)"
+}
+
+impl std.Show for Error {
+    fn show(e: Self, mut s: str) {
+        match e {
+            .DeviceNotFound { address } => s.push("device $address not found; make sure it is awake (press the button), nearby, and not connected to the vendor app")
+            .NoAdapter { reason } => s.push("no usable Bluetooth adapter: $reason")
+            .KeyRejected => s.push("the device refused the session key")
+            .NoReply { command } => s.push("the device did not answer $command")
+            .Disconnected => s.push("the Bluetooth connection to the device was lost")
+            .Link { message } => s.push(message)
+            .Io { context, source } => s.push("$context: ${io_message(source)}")
+            .Invalid { what, value } => s.push("invalid $what: ${quoted(value)}")
+            .DownloadFailed { recording, attempts, reason } => s.push("download of $recording failed after $attempts attempt(s): $reason")
+            .Wifi { error } => error.show(mut s)
+            .HostWifi { message } => s.push(message)
+            .WrongState { action, state } => s.push("cannot $action while the Pocket is ${ascii_lower("$state")}")
+            .Locked { holder } => s.push("the device is in use by another pocket process ($holder); wait for it to finish")
+            .Interrupted => s.push("interrupted")
+        }
+    }
+}
+
+/// `text` in double quotes with control characters, quotes and backslashes escaped.
+pub fn quoted(text: str) -> str {
+    let out = "\""
+    let plain_from: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let escape = if b == '"' { "\\\"" }
+            else if b == '\\' { "\\\\" }
+            else if b == '\n' { "\\n" }
+            else if b == '\r' { "\\r" }
+            else if b == '\t' { "\\t" }
+            else if b == 0 { "\\0" }
+            else if b < 32 || b == 127 { "\\u{${short_hex(b)}}" }
+            else { continue }
+        out.push(text[plain_from..i])
+        out.push(escape)
+        plain_from = i + 1
+    }
+    out.push(text[plain_from..])
+    out.push("\"")
+    out
+}
+
+
+
+priv fn short_hex(b: u8) -> str {
+    let high: u64 = (b >> 4).to_u64()
+    let low: u64 = (b & 15).to_u64()
+    if high == 0 { HEX_DIGITS[low..low + 1].clone() } else { "${HEX_DIGITS[high..high + 1]}${HEX_DIGITS[low..low + 1]}" }
+}
+
+pub fn ascii_lower(text: str) -> str {
+    let out = Vec.with_capacity_u8(text.len())
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    std.text.from_utf8_lossy(out)
+}

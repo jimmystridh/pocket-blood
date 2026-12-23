@@ -1,0 +1,57 @@
+/// What an agent works with.
+namespace pocket
+
+/// Which device the agent connects to, and the key it accepts.
+@derive(Eq)
+pub struct Credentials { pub address: str, pub key: SessionKey }
+
+/// Where the agent reads the device's address and key again before each look for it, so that a
+/// pairing made meanwhile takes effect.
+pub shareable service CredentialSource {
+    /// What they are now, or `None` to leave them as they are.
+    fn credentials() -> Option<Credentials>;
+}
+
+/// The credentials the agent started with, for good.
+pub layer CredentialSource.Unchanged: CredentialSource { fn credentials() -> Option<Credentials> { .None } }
+
+/// When to look again for a device that is not there.
+@derive(Copy)
+pub struct Retry {
+    /// The wait while it has been gone for less than `fast_for`, or while it was recording.
+    pub fast: u64 = 5_000_000_000
+    pub fast_for: u64 = 60_000_000_000
+    /// The wait while it has been gone for less than `medium_for`.
+    pub medium: u64 = 30_000_000_000
+    pub medium_for: u64 = 600_000_000_000
+    /// The wait after that.
+    pub slow: u64 = 120_000_000_000
+}
+
+/// The wait before the next try, the device having been gone for `gone`.
+pub fn Retry.delay(r: Retry, gone: u64, recording: bool) -> u64 { if recording || gone < r.fast_for { r.fast } else if gone < r.medium_for { r.medium } else { r.slow } }
+
+pub struct AgentConfig {
+    /// The device and its key, to begin with.
+    pub credentials: Credentials
+    /// Where recordings are saved.
+    pub store: Store
+    /// Where live copies are written while recordings are made.
+    pub live_dir: str
+    /// How downloads are retried.
+    pub fetch: FetchOptions = FetchOptions {}
+    /// How the device is listed before deleting.
+    pub cleanup: CleanupOptions = CleanupOptions {}
+    /// Timings of the connection.
+    pub timing: Timing = Timing {}
+    /// How long each look for the device lasts.
+    pub find_timeout: u64 = 8_000_000_000
+    /// How often the battery is asked while connected, as the vendor app does.
+    pub heartbeat: u64 = 30_000_000_000
+    /// Set the device clock when a new recording's name is this far off.
+    pub drift: u64 = 60_000_000_000
+    pub retry: Retry = Retry {}
+    /// The device lock to hold while looking for the device and connected to it, so other processes
+    /// do not connect meanwhile.
+    pub lock_path: Option<str> = .None
+}

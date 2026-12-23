@@ -1,0 +1,55 @@
+/// Frames and their JSON.
+namespace pocket
+
+test "frames are cut out of what arrives, however it is split" {
+    let sent = std.bytes.Bytes.new()
+    push_frame_of(mut sent, .Write, std.bytes.of_str("APP&BAT"))
+    push_frame_of(mut sent, .End, [])
+    push_frame_of(mut sent, .Audio, [1u8, 2u8])
+    assert sent.view_of()[..5] == [2u8, 0u8, 0u8, 0u8, 7u8]
+    let input = FrameBuffer {}
+    let frames: Vec<Frame> = []
+    for i in 0..sent.len() {
+        input.bytes.push_byte(sent.byte(i))
+        while input.next()? is .Some(frame) { frames.push(move frame) }
+    }
+    assert frames == [Frame { kind: .Write, payload: std.bytes.of_str("APP&BAT") }, Frame { kind: .End, payload: [] }, Frame { kind: .Audio, payload: [1u8, 2u8] }]
+}
+
+priv fn refuses(bytes: Vec<u8>) -> bool {
+    let input = FrameBuffer {}
+    input.bytes.push_bytes(bytes)
+    try { let _ = input.next()?; false } catch { _ => true }
+}
+
+test "a frame that is too large or unknown is refused" {
+    assert refuses([1u8, 0u8, 16u8, 0u8, 1u8])
+    assert refuses([9u8, 0u8, 0u8, 0u8, 0u8])
+    assert !refuses([1u8, 0u8, 16u8, 0u8, 0u8])
+}
+
+test "requests and answers have the JSON of the Rust version" {
+    let requests: Vec<(Request, str)> = [
+        (.Status, "\"status\"")
+        (.Find { address: "A", timeout_ms: 5 }, "{\"find\":{\"address\":\"A\",\"timeout_ms\":5}}")
+        (.SyncNow, "\"sync_now\"")
+        (.DeleteAfter(true), "{\"delete_after\":true}")
+        (.Turn, "\"turn\"")
+    ]
+    for (request, json) in requests {
+        assert std.json.encode<Request>(request) == json
+        assert std.json.decode<Request>(json)? == request
+    }
+    let answers: Vec<(Answer, str)> = [
+        (.Done, "\"done\"")
+        (.Failed("no"), "{\"failed\":\"no\"}")
+        (.Found(.None), "{\"found\":null}")
+        (.Found(.Some(Advertisement { address: "A", name: .Some("PKT01"), rssi: .Some(-60) })), "{\"found\":{\"address\":\"A\",\"name\":\"PKT01\",\"rssi\":-60}}")
+    ]
+    for (answer, json) in answers {
+        assert std.json.encode<Answer>(answer) == json
+        assert std.json.decode<Answer>(json)? == answer
+    }
+    assert std.json.decode<Answer>(std.json.encode<Answer>(.Status(AgentStatus {})))? == .Status(AgentStatus {})
+    assert std.json.encode<Outcome>(Outcome { error: .None }) == "{\"error\":null}"
+}

@@ -1,0 +1,114 @@
+/// Waiting for the device to show up, then downloading whatever is new.
+namespace pocket
+
+/// How [[watch]] polls and downloads.
+pub struct WatchOptions {
+    /// The wait after a sync, and after the first miss.
+    pub interval: u64 = 60_000_000_000
+    /// The longest wait between checks while the device stays away.
+    pub max_backoff: u64 = 300_000_000_000
+    /// How long each check looks for the device.
+    pub find_timeout: u64 = 5_000_000_000
+    pub selection: Selection = Selection {}
+    pub fetch: FetchOptions = FetchOptions {}
+    /// The device lock to hold during each sync, if any.
+    pub lock: Option<str> = .None
+    /// Stop after this many checks.
+    pub max_checks: Option<u64> = .None
+}
+
+/// What [[watch]] reports while it works.
+pub enum WatchEvent {
+    /// The device was not found; the next check is after `next_check`.
+    Absent { next_check: u64 }
+    /// The device could not be looked for, e.g. because Bluetooth is off.
+    Unavailable { error: Error, next_check: u64 }
+    /// The device was found; a sync starts.
+    Found
+    /// Another process holds the device lock; this round is skipped.
+    Busy { holder: str }
+    /// Progress of the sync.
+    Sync { event: SyncEvent }
+    /// A sync finished: recordings saved and failed.
+    Synced { saved: u64, failed: u64 }
+    /// A sync failed.
+    Failed { error: Error }
+}
+
+/// Running totals.
+@derive(Copy, Eq, Show)
+pub struct WatchStats {
+    /// Checks made.
+    pub checks: u64 = 0
+    /// Syncs started.
+    pub syncs: u64 = 0
+    /// Recordings saved.
+    pub saved: u64 = 0
+    /// Syncs that failed, and recordings that did.
+    pub failures: u64 = 0
+}
+
+/// The wait after a miss: the base interval first, then double the last, up to `ceiling`.
+pub fn next_backoff(current: u64, base: u64, ceiling: u64) -> u64 { if current < base { base } else { std.num.min<u64>(current * 2, ceiling) } }
+
+/// Watches for the device at `address` and downloads into `store` whatever is new.
+///
+/// Runs until [[WatchOptions.max_checks]], [[Error.Interrupted]] or until the process is stopped (nothing partial is ever
+/// saved). Fails only if the device refuses the session key, which no amount of waiting fixes.
+pub fn watch(address: str, key: SessionKey, store: Store, options: WatchOptions, on_event: WatchEvent -> ()) -> WatchStats needs { Radio, std.sys.Fs, std.sys.Clock, std.Log } fails { Error } {
+    let stats = WatchStats {}
+    let backoff: u64 = 0
+    while stats.checks < (options.max_checks ?? std.u64.MAX) {
+        stats.checks += 1
+        let trouble: Option<Error> = .None
+        let found = Radio.find(address, options.find_timeout) catch { Error.Interrupted => return stats, e => {
+            trouble = .Some(e)
+            .None
+        } }
+        if found is .None {
+            backoff = next_backoff(backoff, options.interval, options.max_backoff)
+            on_event(if trouble is .Some(error) { .Unavailable { error, next_check: backoff } } else { .Absent { next_check: backoff } })
+            pause(backoff)
+            continue
+        }
+        backoff = 0
+        on_event(.Found)
+        try {
+            let report = sync_once(address, key, store, options, mut stats, on_event)?
+            stats.saved += report.saved.len()
+            stats.failures += report.failed.len()
+            on_event(.Synced { saved: report.saved.len(), failed: report.failed.len() })
+        } catch {
+            Error.KeyRejected => fail .KeyRejected
+            Error.Locked { holder } => on_event(.Busy { holder })
+            Error.Interrupted => return stats
+            e => {
+                stats.failures += 1
+                on_event(.Failed { error: e })
+            }
+        }
+        pause(options.interval)
+    }
+    stats
+}
+
+priv fn sync_once(address: str, key: SessionKey, store: Store, options: WatchOptions, mut stats: WatchStats, on_event: WatchEvent -> ()) -> SyncReport needs { Radio, std.sys.Fs, std.sys.Clock, std.Log } fails { Error } {
+    match options.lock {
+        .Some(path) => {
+            let lock = DeviceLock.acquire(path, "pocket watch")?
+            defer DeviceLock.release(move lock)
+            stats.syncs += 1
+            sync_new(address, key, store, options, on_event)?
+        }
+        .None => {
+            stats.syncs += 1
+            sync_new(address, key, store, options, on_event)?
+        }
+    }
+}
+
+priv fn sync_new(address: str, key: SessionKey, store: Store, options: WatchOptions, on_event: WatchEvent -> ()) -> SyncReport needs { Radio, std.sys.Fs, std.sys.Clock, std.Log } fails { Error } {
+    let recordings = list_recordings(address, key, options.fetch.timing)?
+    let plan = plan_downloads(store, recordings, options.selection)
+    download_each(address, key, store, plan.todo, options.fetch) { event => on_event(.Sync { event: event.clone() }) }?
+}

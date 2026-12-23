@@ -1,0 +1,53 @@
+namespace pocket_cli
+
+priv const ELVISH_SCRIPT: str = r#"
+use builtin;
+use str;
+
+set edit:completion:arg-completer[@name@] = {|@words|
+    fn spaces {|n|
+        builtin:repeat $n ' ' | str:join ''
+    }
+    fn cand {|text desc|
+        edit:complex-candidate $text &display=$text' '(spaces (- 14 (wcswidth $text)))$desc
+    }
+    var command = '@name@'
+    for word $words[1..-1] {
+        if (str:has-prefix $word '-') {
+            break
+        }
+        set command = $command';'$word
+    }
+    var completions = [@cases@
+    ]
+    $completions[$command]
+}
+"#
+
+/// `text` for inside single quotes, where a quote is written twice.
+pub fn with_doubled_quotes(text: str) -> str { text.replace("'", "''") }
+
+pub fn elvish_script(cmd: CommandSpec) -> str {
+    let cases = ""
+    push_elvish_cases(cmd, [cmd.name.clone()], mut cases)
+    filled(ELVISH_SCRIPT, [("name", cmd.name.clone()), ("cases", cases)])
+}
+
+priv fn push_elvish_cases(cmd: CommandSpec, paths: Vec<str>, mut out: str) {
+    let candidates = ""
+    let options = cmd.valued()
+    options.append_cloned(cmd.switches())
+    for a in options {
+        let help = with_doubled_quotes(a.help)
+        if a.short.len() > 0 { candidates.push("\n            cand -${a.short} '$help'") }
+        candidates.push("\n            cand --${a.long} '$help'")
+    }
+    for sub in cmd.commands { for name in sub.names() { candidates.push("\n            cand $name '${with_doubled_quotes(sub.about)}'") } }
+    for path in paths { out.push("\n        &'$path'= {$candidates\n        }") }
+    for sub in cmd.commands {
+        for path in paths {
+            let names: Vec<str> = ["$path;$name" for name in sub.names()]
+            push_elvish_cases(sub, names, mut out)
+        }
+    }
+}

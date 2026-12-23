@@ -1,0 +1,26 @@
+/// An agent for a simulated Pocket with three recordings.
+namespace pocket_bench
+
+pub fn serve_simulated(folder: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, pocket.FileModes } {
+    let device = pocket.SimSetup { recordings: [pocket.sim_file("2026-12-01", "20261201093000", 30), pocket.sim_file("2026-12-01", "20261201103000", 5), pocket.sim_file("2026-12-03", "20261203080000", 12)], poll: 5_000_000 }
+    let poller = std.sys.Poll.open() catch { _ => return 1 }
+    let waker = pocket.doorbell_of(mut poller) catch { _ => return 1 }
+    defer waker.release()
+    provide { std.Log.Null, pocket.UnixSockets.Live, pocket.Radio.Sim(move device), pocket.Doorbell.Waker(waker), pocket.AgentDesk.Live(false, .None), pocket.CredentialSource.Unchanged } {
+        serve_agent(folder, mut poller) catch { e => {
+            std.sys.Stdio.eprintln("$e")
+            return 1
+        } }
+    }
+    0
+}
+
+priv fn serve_agent(folder: str, mut poller: std.sys.Poller) needs { pocket.AgentServices, pocket.ServerServices, pocket.CredentialSource, pocket.TransferSocket, pocket.HostWifi, std.tasks.Tasks } fails { pocket.Error } {
+    let config = pocket.AgentConfig { credentials: pocket.Credentials { address: "SIM-POCKET-0001", key: pocket.SessionKey.parse("SIMKEY0123456789")? }, store: pocket.Store { root: "$folder/agent-recordings" }, live_dir: "$folder/live" }
+    let listener = pocket.listen_for_clients("$folder/agent.sock")?
+    scope {
+        let agent = fork { pocket.run_agent(config) }
+        pocket.serve_clients(mut poller, move listener) { => } catch { _ => pocket.AgentWatch.ask(.Quit) }
+        std.tasks.Task.join_ok(move agent)
+    }
+}

@@ -1,0 +1,34 @@
+/// The configuration for other front ends, such as a menu bar app: what `pocket` would use.
+namespace pocket_cli
+
+pub struct Configured {
+    /// The config file read.
+    pub config_path: str
+    pub address: str
+    pub key: pocket.SessionKey
+    /// Where recordings go.
+    pub store: pocket.Store
+    /// The device lock `pocket` commands take.
+    pub lock_path: str
+    /// Where an agent writes live copies.
+    pub live_dir: str
+    /// Where an agent listens for `pocket` commands.
+    pub agent_socket: str
+    pub wifi_backend: WifiBackend
+    /// The WiFi interface; the first one if not set.
+    pub wifi_iface: Option<str>
+}
+
+/// Reads the configuration as `pocket` would without flags: `POCKET_CONFIG` or the default file,
+/// then the environment over it.
+pub fn configured(vars: Vars) -> Configured needs { std.sys.Fs } fails { Failure } {
+    let config_path = vars.config_path()?
+    let file = load_config(config_path)?
+    let settings = resolve_settings(file, vars, .None, .None) catch { e => fail e.within("in $config_path") }
+    Configured {
+        address: settings.require_address()?, key: settings.require_key()?
+        store: pocket.Store { root: settings.output_dir.clone(), layout: settings.output_layout }
+        lock_path: vars.lock_path()?, live_dir: vars.live_dir()?, agent_socket: vars.agent_socket()?
+        wifi_backend: settings.wifi_backend, wifi_iface: settings.wifi_iface.clone(), config_path
+    }
+}

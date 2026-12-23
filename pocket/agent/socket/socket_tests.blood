@@ -1,0 +1,383 @@
+/// The agent's socket, with real sockets in a temporary folder and the simulated device.
+namespace pocket
+
+/// Short, as the path of a Unix socket has to be.
+priv fn socket_folder() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("pvr")
+    let folder = "/tmp/pvr-$pid-${nonce % 1_000_000_007}"
+    std.sys.Fs.make_dir_all(folder)?
+    folder
+}
+
+priv fn remove_socket_folder(folder: str) needs { std.os.Libc } { std.os.remove_all(folder) catch { _ => {} } }
+
+priv fn quick_sim() -> SimSetup { SimSetup { poll: 2 * MILLISECOND } }
+
+priv fn served_config(folder: str) -> AgentConfig fails { Error } {
+    AgentConfig { credentials: Credentials { address: SIM_ADDRESS.clone(), key: SessionKey.parse(SIM_KEY)? }, store: Store { root: "$folder/rec" }, live_dir: "$folder/live" }
+}
+
+/// Serves clients at `path` with the poller that `desk` brings.
+priv fn receive_clients(desk: std.sync.Channel<std.sys.Poller>, path: str) needs { ServerServices, std.sys.Fs } {
+    let poller = desk.recv() catch { _ => return }
+    try {
+        let listener = listen_for_clients(path)?
+        serve_clients(mut poller, move listener) { => }?
+    } catch { e => std.Log.warn("serving stopped") }
+    std.sys.Poll.close(mut poller) catch { _ => {} }
+}
+
+priv fn close_desk(move desk: std.sync.Channel<std.sys.Poller>) { let _ = std.sync.Channel.into_vec(move desk) }
+
+/// Waits until `done`, for ten seconds at most.
+priv fn eventually(done: () -> bool) -> bool needs { std.sys.Clock } {
+    for _ in 0..2000 {
+        if done() { return true }
+        pause(5 * MILLISECOND)
+    }
+    false
+}
+
+priv fn end_agent(move agent: std.tasks.Task<(), std.tasks.NoError>, move server: std.tasks.Task<(), std.tasks.NoError>) needs { AgentWatch, std.tasks.Tasks } {
+    AgentWatch.ask(.Quit)
+    std.tasks.Task.join_ok(move agent)
+    std.tasks.Task.join_ok(move server)
+}
+
+/// Everything a client is told until its connection ends or `limit` passes.
+priv fn events_until_end(mut p: Pocket, limit: u64) -> Vec<DeviceEvent> needs { Radio, std.sys.Clock, std.Log } {
+    let events: Vec<DeviceEvent> = []
+    let mark: u64 = 0
+    let deadline = std.sys.Clock.now() + limit
+    while p.next_event(mut mark, deadline) is .Some(event) { events.push(event) }
+    events
+}
+
+/// Plays an agent for one client: answers each frame with what `answer` gives, or hangs up.
+priv fn play_agent(listener: std.os.Fd, answer: Frame -> Option<Frame>) needs { SocketServices } {
+    let fd = UnixSockets.accept(listener) catch { _ => return }
+    let input = FrameBuffer {}
+    try {
+        while std.sys.Net.recv_upto(fd, mut input.bytes, 4096)? > 0 {
+            while input.next()? is .Some(frame) {
+                let .Some(reply) = answer(frame) else {
+                    close_socket(move fd)
+                    return
+                }
+                let out = std.bytes.Bytes.new()
+                push_frame_of(mut out, reply.kind, reply.payload)
+                std.sys.Net.send(fd, out.view_of())?
+            }
+        }
+    } catch { _ => {} }
+    close_socket(move fd)
+}
+
+priv fn outcome_frame(kind: FrameKind) -> Frame { Frame { kind, payload: std.bytes.of_str("{\"error\":null}") } }
+
+priv fn agent_pocket() -> Pocket needs { Radio, std.sys.Clock, std.Log } fails { Error } { Pocket.connect(SIM_ADDRESS, SessionKey.parse(SIM_KEY)?)? }
+
+/// The number of a client in this process, below those the server gives.
+priv const HOLDER: u64 = FIRST_CLIENT - 1
+
+/// Records through the agent: the recording's name, how long the first live packet was, and what was
+/// told of it.
+priv fn record_through_agent() -> (str, u64, Vec<DeviceEvent>) needs { Radio, std.sys.Clock, std.Log } fails { Error } {
+    let pocket = agent_pocket()?
+    defer Pocket.close(move pocket)
+    let _ = pocket.battery()?
+    let started = pocket.start_recording()?
+    pocket.listen()?
+    let live = pocket.next_live(std.sys.Clock.now() + 5 * SECOND)
+    let length = if live is .Some(.Audio { bytes }) { bytes.len() } else { 0 }
+    let _ = pocket.stop_recording()?
+    (started.name, length, events_until_end(mut pocket, 300 * MILLISECOND))
+}
+
+test "a process works the device through the agent" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.os.Libc, FileModes, std.Log.Null, std.tasks.PoolTasks, UnixSockets.Live, Radio.Sim(quick_sim()) } {
+        let folder = socket_folder()?
+        defer remove_socket_folder(folder)
+        let path = "$folder/agent.sock"
+        let poller = std.sys.Poll.open()?
+        let waker = doorbell_of(mut poller)?
+        defer waker.release()
+        let desk = std.sync.Channel.unbounded<std.sys.Poller>()
+        defer close_desk(move desk)
+        let _ = desk.try_send(move poller)
+        let config = served_config(folder)?
+        provide { Doorbell.Waker(waker), AgentDesk.Live(false, .None), CredentialSource.Unchanged } {
+            scope {
+                let agent = fork { run_agent(config) }
+                let server = fork { receive_clients(desk, path) }
+                defer end_agent(move agent, move server)
+                assert eventually { => agent_answers(path, SECOND) }
+                assert eventually { => AgentWatch.status().link is .Connected { .. } }
+                provide { Radio.Agent(path) } {
+                    let found = Radio.find(SIM_ADDRESS, SECOND)?
+                    assert found.get()?.address == SIM_ADDRESS
+                    assert Radio.find("11111111-0000-0000-0000-000000000000", 5 * SECOND)? is .None
+                    let (name, frame, events) = record_through_agent()?
+                    assert frame == 144
+                    assert SimDevice.recording(name_date(name).get()?, name) is .Some(_)
+                    assert events.contains(.RecordingStarted { name }) && events.contains(.RecordingStopped)
+                    assert SimDevice.is_connected()
+                    let answer = ask_agent_at(path, .Status, .None)?
+                    assert (if answer is .Status(status) { status.link is .Connected { .. } } else { false })
+                }
+            }
+        }
+    }
+}
+
+test "a client is told when the device goes" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.os.Libc, FileModes, std.Log.Null, std.tasks.PoolTasks, UnixSockets.Live, Radio.Sim(quick_sim()) } {
+        let folder = socket_folder()?
+        defer remove_socket_folder(folder)
+        let path = "$folder/agent.sock"
+        let poller = std.sys.Poll.open()?
+        let waker = doorbell_of(mut poller)?
+        defer waker.release()
+        let desk = std.sync.Channel.unbounded<std.sys.Poller>()
+        defer close_desk(move desk)
+        let _ = desk.try_send(move poller)
+        let config = served_config(folder)?
+        provide { Doorbell.Waker(waker), AgentDesk.Live(false, .None), CredentialSource.Unchanged } {
+            scope {
+                let agent = fork { run_agent(config) }
+                let server = fork { receive_clients(desk, path) }
+                defer end_agent(move agent, move server)
+                assert eventually { => agent_answers(path, SECOND) }
+                assert eventually { => AgentWatch.status().link is .Connected { .. } }
+                provide { Radio.Agent(path) } {
+                    let pocket = agent_pocket()?
+                    defer Pocket.close(move pocket)
+                    SimDevice.set_advertising(false)
+                    SimDevice.drop_link()
+                    let asked = std.sys.Clock.now()
+                    let _ = events_until_end(mut pocket, 5 * SECOND)
+                    assert std.sys.Clock.now() - asked < 4 * SECOND
+                    assert !pocket.is_connected()
+                }
+            }
+        }
+    }
+}
+
+test "a command fails when the agent goes before answering it" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.os.Libc, FileModes, std.Log.Null, std.tasks.PoolTasks, UnixSockets.Live, Radio.Sim(quick_sim()) } {
+        let folder = socket_folder()?
+        defer remove_socket_folder(folder)
+        let path = "$folder/agent.sock"
+        let listener = UnixSockets.listen(path)?
+        defer close_socket(move listener)
+        scope {
+            let agent = fork { play_agent(listener) { frame => if frame.kind == .Connect { .Some(outcome_frame(.Connected)) } else { .None } } }
+            defer std.tasks.Task.join_ok(move agent)
+            provide { Radio.Agent(path) } {
+                let link = Radio.connect("any", SECOND)?
+                for _ in 0..2 {
+                    let asked_at = std.sys.Clock.now()
+                    let written = try { Radio.write_command(link, "APP&BAT")?; true } catch { _ => false }
+                    assert !written && std.sys.Clock.now() - asked_at < 5 * SECOND
+                }
+                Radio.disconnect(link)?
+            }
+        }
+    }
+}
+
+test "an agent without turns is still written to" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.os.Libc, FileModes, std.Log.Null, std.tasks.PoolTasks, UnixSockets.Live, Radio.Sim(quick_sim()) } {
+        let folder = socket_folder()?
+        defer remove_socket_folder(folder)
+        let path = "$folder/agent.sock"
+        let listener = UnixSockets.listen(path)?
+        defer close_socket(move listener)
+        scope {
+            let agent = fork { play_agent(listener) { frame => match frame.kind {
+                .Connect => .Some(outcome_frame(.Connected))
+                .Request => .Some(Frame { kind: .Answer, payload: std.bytes.of_str("{\"failed\":\"unknown variant\"}") })
+                .End => .None
+                _ => .Some(outcome_frame(.Ack))
+            } } }
+            defer std.tasks.Task.join_ok(move agent)
+            provide { Radio.Agent(path) } {
+                let link = Radio.connect("any", SECOND)?
+                Radio.take_turn(link)?
+                Radio.write_command(link, "APP&BAT")?
+                Radio.disconnect(link)?
+            }
+        }
+    }
+}
+
+test "a client that leaves while it waits has nothing carried out" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.os.Libc, FileModes, std.Log.Null, std.tasks.PoolTasks, UnixSockets.Live, Radio.Sim(quick_sim()) } {
+        let folder = socket_folder()?
+        defer remove_socket_folder(folder)
+        let path = "$folder/agent.sock"
+        let poller = std.sys.Poll.open()?
+        let waker = doorbell_of(mut poller)?
+        defer waker.release()
+        let desk = std.sync.Channel.unbounded<std.sys.Poller>()
+        defer close_desk(move desk)
+        let _ = desk.try_send(move poller)
+        let config = served_config(folder)?
+        provide { Doorbell.Waker(waker), AgentDesk.Live(false, .None), CredentialSource.Unchanged } {
+            scope {
+                let agent = fork { run_agent(config) }
+                let server = fork { receive_clients(desk, path) }
+                defer end_agent(move agent, move server)
+                assert eventually { => agent_answers(path, SECOND) }
+                assert eventually { => AgentWatch.status().link is .Connected { .. } }
+                provide { Radio.Agent(path) } {
+                    hasty_client(HOLDER, "APP&BAT")
+                    assert eventually { => sent("APP&BAT") > 0 }
+                    let waiting = open_pipe(path)?
+                    let request = std.json.encode<ConnectRequest>(ConnectRequest { address: SIM_ADDRESS.clone(), timeout_ms: 1000 })
+                    let opened = waiting.ask(.Connect, std.bytes.of_str(request), .Connected, .None) catch { _ => outcome_frame(.Ack) }
+                    let answered = try { let _ = waiting.ask(.Write, std.bytes.of_str("APP&USB&1"), .Ack, .Some(std.sys.Clock.now() + 200 * MILLISECOND))?; true } catch { _ => false }
+                    waiting.close()
+                    assert opened.kind == .Connected
+                    assert !answered
+                    pause(200 * MILLISECOND)
+                    AgentDoor.post(.Leave { client: HOLDER })
+                    let next = agent_pocket()?
+                    defer Pocket.close(move next)
+                    assert next.battery()? == 80
+                    assert !SimDevice.usb()
+                }
+            }
+        }
+    }
+}
+
+test "a scan through the agent finds its device" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.os.Libc, FileModes, std.Log.Null, std.tasks.PoolTasks, UnixSockets.Live, Radio.Sim(quick_sim()) } {
+        let folder = socket_folder()?
+        defer remove_socket_folder(folder)
+        let path = "$folder/agent.sock"
+        let poller = std.sys.Poll.open()?
+        let waker = doorbell_of(mut poller)?
+        defer waker.release()
+        let desk = std.sync.Channel.unbounded<std.sys.Poller>()
+        defer close_desk(move desk)
+        let _ = desk.try_send(move poller)
+        let config = served_config(folder)?
+        provide { Doorbell.Waker(waker), AgentDesk.Live(false, .None), CredentialSource.Unchanged } {
+            scope {
+                let agent = fork { run_agent(config) }
+                let server = fork { receive_clients(desk, path) }
+                defer end_agent(move agent, move server)
+                assert eventually { => agent_answers(path, SECOND) }
+                assert eventually { => AgentWatch.status().link is .Connected { .. } }
+                provide { Radio.Agent(path) } {
+                    let found = Radio.scan(SECOND)?
+                    assert found.len() == 1 && found[0].address == SIM_ADDRESS
+                    assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
+                }
+            }
+        }
+    }
+}
+
+test "a lease keeps the agent away until it ends" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.os.Libc, FileModes, std.Log.Null, std.tasks.PoolTasks, UnixSockets.Live, Radio.Sim(quick_sim()) } {
+        let folder = socket_folder()?
+        defer remove_socket_folder(folder)
+        let path = "$folder/agent.sock"
+        let poller = std.sys.Poll.open()?
+        let waker = doorbell_of(mut poller)?
+        defer waker.release()
+        let desk = std.sync.Channel.unbounded<std.sys.Poller>()
+        defer close_desk(move desk)
+        let _ = desk.try_send(move poller)
+        let config = served_config(folder)?
+        provide { Doorbell.Waker(waker), AgentDesk.Live(false, .None), CredentialSource.Unchanged } {
+            scope {
+                let agent = fork { run_agent(config) }
+                let server = fork { receive_clients(desk, path) }
+                defer end_agent(move agent, move server)
+                assert eventually { => agent_answers(path, SECOND) }
+                assert eventually { => AgentWatch.status().link is .Connected { .. } }
+                let lease = lease_from_agent(path)?
+                let let_go = eventually { => !SimDevice.is_connected() }
+                let direct: Option<u8> = try {
+                    let pocket = agent_pocket()?
+                    defer Pocket.close(move pocket)
+                    .Some(pocket.battery()?)
+                } catch { _ => .None }
+                lease.release()
+                assert let_go
+                assert direct == .Some(80)
+                assert eventually { => AgentWatch.status().link is .Connected { .. } }
+            }
+        }
+    }
+}
+
+test "a second agent is refused and a stale socket replaced" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.os.Libc, FileModes, std.Log.Null, std.tasks.PoolTasks, UnixSockets.Live, Radio.Sim(quick_sim()) } {
+        let folder = socket_folder()?
+        defer remove_socket_folder(folder)
+        let path = "$folder/agent.sock"
+        let poller = std.sys.Poll.open()?
+        let waker = doorbell_of(mut poller)?
+        defer waker.release()
+        let desk = std.sync.Channel.unbounded<std.sys.Poller>()
+        defer close_desk(move desk)
+        let _ = desk.try_send(move poller)
+        let config = served_config(folder)?
+        close_socket(move UnixSockets.listen(path)?)
+        assert file_exists(path) && !agent_answers(path, SECOND)
+        provide { Doorbell.Waker(waker), AgentDesk.Live(false, .None), CredentialSource.Unchanged } {
+            scope {
+                let agent = fork { run_agent(config) }
+                let server = fork { receive_clients(desk, path) }
+                defer end_agent(move agent, move server)
+                assert eventually { => agent_answers(path, SECOND) }
+                assert eventually { => AgentWatch.status().link is .Connected { .. } }
+                let holder = try {
+                    close_socket(move listen_for_clients(path)?)
+                    ""
+                } catch { Error.Locked { holder } => holder, e => "$e" }
+                assert holder == "an agent at $path"
+            }
+        }
+    }
+}
+
+test "what cannot be understood is answered or hung up on" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.os.Libc, FileModes, std.Log.Null, std.tasks.PoolTasks, UnixSockets.Live, Radio.Sim(quick_sim()) } {
+        let folder = socket_folder()?
+        defer remove_socket_folder(folder)
+        let path = "$folder/agent.sock"
+        let poller = std.sys.Poll.open()?
+        let waker = doorbell_of(mut poller)?
+        defer waker.release()
+        let desk = std.sync.Channel.unbounded<std.sys.Poller>()
+        defer close_desk(move desk)
+        let _ = desk.try_send(move poller)
+        let config = served_config(folder)?
+        provide { Doorbell.Waker(waker), AgentDesk.Live(false, .None), CredentialSource.Unchanged } {
+            scope {
+                let agent = fork { run_agent(config) }
+                let server = fork { receive_clients(desk, path) }
+                defer end_agent(move agent, move server)
+                assert eventually { => agent_answers(path, SECOND) }
+                assert eventually { => AgentWatch.status().link is .Connected { .. } }
+                let pipe = open_pipe(path)?
+                let refused = pipe.ask(.Request, std.bytes.of_str("{\"dance\":1}"), .Answer, .Some(std.sys.Clock.now() + SECOND)) catch { _ => outcome_frame(.Ack) }
+                let unshared = pipe.ask(.Write, std.bytes.of_str("APP&BAT"), .Ack, .Some(std.sys.Clock.now() + SECOND)) catch { _ => outcome_frame(.Answer) }
+                pipe.send(.Audio, []) catch { _ => {} }
+                let after = pipe.next(.Some(std.sys.Clock.now() + SECOND)) catch { _ => .None }
+                let ended = pipe.ended
+                pipe.close()
+                assert refused.text().starts_with("{\"failed\":")
+                assert unshared.text() == "{\"error\":\"not connected\"}"
+                assert after is .None && ended
+            }
+        }
+    }
+}

@@ -1,0 +1,176 @@
+/// `status`, `time`, `usb`, `list`, `scan`, and what every device command shares.
+namespace pocket_cli
+
+test "status shows battery, firmware, storage and state" {
+    provide { TestMachine, pocket.Radio.Sim(empty_device()), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        let run = home.run(["status"])
+        assert run.code == 0
+        assert run.out.contains("Battery:   80%")
+        assert run.out.contains("Firmware:  1.8.9 (Bluetooth and WiFi transfer)")
+        assert run.out.contains("Storage:   186 of 61,032 MB used (0%)")
+        assert run.out.contains("State:     Idle")
+        assert pocket.SimDevice.clock() is .None
+
+        let json = home.run(["status", "--json"])
+        assert json.code == 0
+        for part in ["\"battery\": 80", "\"firmware\": \"1.8.9\"", "\"total_mb\": 61032", "\"state\": \"idle\"", "\"clock_set\": false", "\"mode\": \"CON\"", "\"recording\": null"] { assert json.out.contains(part) }
+        assert value_at(json.out, "storage/total_mb") == "61032"
+    }
+}
+
+test "status and time sync set the clock" {
+    provide { TestMachine, pocket.Radio.Sim(empty_device()), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        let run = home.run(["status", "--sync-time"])
+        assert run.code == 0 && run.out.contains("Clock:")
+        assert pocket.SimDevice.clock() is .Some
+        pocket.pause(5 * pocket.SECOND)
+        let before = pocket.SimDevice.clock()
+        assert home.run(["time", "sync"]).code == 0
+        assert pocket.SimDevice.clock() != before && (pocket.SimDevice.clock() ?? "").len() == 14
+    }
+}
+
+test "status shows the switch and the recording under way" {
+    provide { TestMachine, pocket.Radio.Sim(empty_device()), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        pocket.SimDevice.press_record()
+        pocket.pause(65 * pocket.SECOND)
+        let (name, _) = pocket.SimDevice.current_recording().get()?
+        let run = home.run(["status"])
+        assert run.code == 0 && run.out.contains("Switch:    conversation") && run.out.contains("Recording: $name, 1:0")
+        let json = home.run(["status", "--json"])
+        assert json.out.contains("\"state\": \"recording\"") && value_at(json.out, "recording/name") == name
+    }
+}
+
+test "a refused key says so and fails" {
+    provide { TestMachine, pocket.Radio.Sim(pocket.SimSetup { key: .Some("OTHERKEY12345678") }), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        let run = home.run(["status"])
+        assert run.code == 1 && run.err.contains("session key")
+        assert home.run(["usb", "on"]).code == 1
+        assert !pocket.SimDevice.usb()
+    }
+}
+
+test "without a device it says how to set one up, and flags and the environment can name it" {
+    provide { TestMachine, pocket.Radio.Sim(empty_device()), pocket.Gatt.Sim } {
+        let home = home_at("/home/me")
+        let run = home.run(["status"])
+        assert run.code == 1 && run.err.contains("pocket setup")
+        home.vars.set("POCKET_SESSION_KEY", pocket.SIM_KEY)
+        assert home.run(["status", "--address", pocket.SIM_ADDRESS]).code == 0
+    }
+}
+
+test "a second process is turned away" {
+    provide { TestMachine, pocket.Radio.Sim(empty_device()), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        let held = pocket.DeviceLock.acquire(home.lock_path(), "pid 1 (download-all)")?
+        let run = home.run(["status"])
+        held.release()
+        assert run.code == 1 && run.err.contains("pid 1 (download-all)")
+        assert pocket.SimDevice.commands().is_empty()
+        assert home.run(["status"]).code == 0
+    }
+}
+
+test "usb is asked, and switched on and off" {
+    provide { TestMachine, pocket.Radio.Sim(empty_device()), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        let run = home.run(["usb"])
+        assert run.code == 0 && run.out.contains("USB mass storage: off")
+        assert commands_with("APP&USB&").is_empty() && !pocket.SimDevice.usb()
+
+        let on = home.run(["usb", "on", "--json"])
+        assert on.code == 0 && on.out.contains("\"usb\": true") && pocket.SimDevice.usb()
+        assert home.run(["usb", "off"]).code == 0 && !pocket.SimDevice.usb()
+    }
+}
+
+test "usb asks again when the switch is answered without a state" {
+    provide { TestMachine, pocket.Radio.Sim(pocket.SimSetup { faults: pocket.Faults { stateless_usb_replies: 1 } }), pocket.Gatt.Sim } {
+        let run = paired_home("/home/me")?.run(["usb", "on"])
+        assert run.code == 0 && run.out.contains("USB mass storage: on")
+        assert [c.clone() for c in pocket.SimDevice.commands() if c.contains("USB")] == ["APP&USB&1", "APP&GET&USB"]
+    }
+}
+
+test "usb that does not switch or answer fails" {
+    provide { TestMachine, pocket.Radio.Sim(pocket.SimSetup { faults: pocket.Faults { stuck_usb: true } }), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        let stuck = home.run(["usb", "on"])
+        assert stuck.code == 1 && stuck.out.contains("USB mass storage: off") && stuck.err.contains("did not switch USB mass storage on")
+        pocket.SimDevice.set_faults(pocket.Faults { silent_usb_queries: 1 })
+        let silent = home.run(["usb"])
+        assert silent.code == 1 && silent.err.contains("did not report a USB state")
+    }
+}
+
+test "list shows recordings and their copies" {
+    provide { TestMachine, pocket.Radio.Sim(two_recordings()), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        let run = home.run(["list"])
+        assert run.code == 0 && run.out.contains(NAME) && run.out.contains(LATER) && run.out.contains("2 recording(s)")
+
+        assert home.run(["download", "--date", DATE, "--timestamp", NAME]).code == 0
+        let json = home.run(["list", "--json"])
+        assert json.code == 0 && value_at(json.out, "recordings") == "2 item(s)"
+        assert value_at(json.out, "recordings/0/name") == NAME && value_at(json.out, "recordings/0/local") == "verified"
+        assert value_at(json.out, "recordings/1/name") == LATER && value_at(json.out, "recordings/1/local") == "-"
+
+        let dated = home.run(["list", "--date", LATER_DATE])
+        assert dated.code == 0 && dated.out.contains(LATER) && !dated.out.contains(NAME)
+    }
+}
+
+test "list warns about a listing that did not finish, and says when the device is empty" {
+    provide { TestMachine, pocket.Radio.Sim(pocket.SimSetup { recordings: [pocket.sim_file(DATE, NAME, 3)], faults: pocket.Faults { truncated_listings: 1 } }), pocket.Gatt.Sim } {
+        let run = paired_home("/home/me")?.run(["list", "--date", DATE])
+        assert run.code == 0 && run.err.contains("did not finish")
+    }
+    provide { TestMachine, pocket.Radio.Sim(empty_device()), pocket.Gatt.Sim } {
+        let run = paired_home("/home/me")?.run(["list"])
+        assert run.code == 0 && run.out.contains("No recordings on the device.")
+    }
+}
+
+test "scan finds the Pocket, or says what to do" {
+    provide { TestMachine, pocket.Radio.Sim(empty_device()), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        let run = home.run(["scan", "--timeout", "2"])
+        assert run.code == 0 && run.out.contains("PKT01_GREY_SIM00001") && run.out.contains(pocket.SIM_ADDRESS)
+        let json = home.run(["scan", "--json", "--timeout", "1"])
+        assert json.code == 0 && value_at(json.out, "devices/0/pocket") == "true"
+
+        pocket.SimDevice.set_advertising(false)
+        let none = home.run(["scan", "--timeout", "1"])
+        assert none.code == 0 && none.out.contains("No Pocket found")
+    }
+}
+
+test "Ctrl-C stops a command with 130" {
+    provide { TestMachine, pocket.Radio.Sim(empty_device()), pocket.Gatt.Sim } {
+        let run = paired_home("/home/me")?.run_stopped_after(pocket.SECOND, ["scan", "--timeout", "10"])
+        assert run.code == 130 && run.err.contains("interrupted")
+    }
+}
+
+test "help, usage errors and completions" {
+    provide { TestMachine, pocket.Radio.Sim(empty_device()), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        let help = home.run(["--help"])
+        assert help.code == 0 && help.out.contains("Usage: pocket") && help.err == ""
+        assert home.run(["download-all", "--help"]).out.contains("--delete-after")
+        assert home.run(["--version"]).out == "pocket $VERSION\n"
+        let wrong = home.run(["frobnicate"])
+        assert wrong.code == 2 && wrong.err.contains("frobnicate") && wrong.out == ""
+        for shell in ["bash", "elvish", "fish", "powershell", "zsh"] {
+            let script = home.run(["completions", shell.clone()])
+            assert script.code == 0 && script.out.contains("pocket") && script.out.contains("download-all")
+        }
+        assert home.run(["completions", "bash"]).out.contains("_pocket")
+    }
+}

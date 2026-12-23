@@ -1,0 +1,25 @@
+namespace pocket_tray_bundle
+
+test "installed apps are left alone" {
+    assert is_applications("/Applications") && is_applications("/Users/someone/Applications/Mine") && is_applications("/applications")
+    assert !is_applications("/tmp/My Applications") && !is_applications("/tmp/out")
+    provide { std.sys.MemFs } {
+        let refused = try { start_bundle("/Applications")? } catch { e => e.message() }
+        assert refused == "not writing into /Applications: copy the app there yourself to install it"
+        std.sys.Fs.make_dir_all("/out/Pocket Tray.app/Contents")?
+        std.sys.Fs.write("/out/Pocket Tray.app/Contents/Info.plist", std.bytes.of_str("<string>io.github.jimmystridh.pocket-tray</string>"))?
+        let kept = try { start_bundle("/out")? } catch { e => e.message() }
+        assert kept == "/out/Pocket Tray.app is another app; move it away first"
+        assert std.sys.Fs.exists("/out/Pocket Tray.app/Contents/Info.plist")?
+    }
+}
+
+test "an earlier build is replaced" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/out/Pocket Tray.app/Contents")?
+        std.sys.Fs.write("/out/Pocket Tray.app/Contents/Info.plist", std.bytes.of_str(info_plist()))?
+        std.sys.Fs.write("/out/Pocket Tray.app/stale", [])?
+        assert start_bundle("/out")? == "/out/Pocket Tray.app"
+        assert !(std.sys.Fs.exists("/out/Pocket Tray.app/stale")?) && std.sys.Fs.exists("/out/Pocket Tray.app/Contents/MacOS")?
+    }
+}

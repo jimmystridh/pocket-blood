@@ -1,0 +1,170 @@
+/// The menu bar icon: the Pocket itself, a landscape card with its button on top and its LED at the
+/// left, filled from the bottom to its battery level.
+///
+/// Idle and out of reach it is a template image (black with alpha), which macOS tints to fit the menu
+/// bar; out of reach it is faint and empty. Recording, its LED is lit a dark, matte red, and paused an
+/// amber: a template cannot carry colour, so then the card is drawn in black or white to suit the menu
+/// bar.
+namespace pocket_tray
+
+/// Pixel size: 26 x 18 points at 2x.
+pub const ICON_WIDTH: u64 = 52
+pub const ICON_HEIGHT: u64 = 36
+pub const ICON_SCALE: f64 = 2.0
+
+@derive(Copy)
+priv struct IconRect { priv x0: f32, priv y0: f32, priv x1: f32, priv y1: f32, priv radius: f32 }
+
+@derive(Copy)
+priv struct IconDot { priv x: f32, priv y: f32, priv radius: f32 }
+
+/// The card's outline, in pixels.
+priv const BODY: IconRect = IconRect { x0: 2.0, y0: 9.0, x1: 50.0, y1: 34.0, radius: 7.0 }
+priv const STROKE: f32 = 3.0
+/// Between the outline and the fill.
+priv const GAP: f32 = 2.0
+/// The side button, standing up from the top edge.
+priv const BUTTON: IconRect = IconRect { x0: 18.0, y0: 5.0, x1: 28.0, y1: 10.0, radius: 1.5 }
+priv const DARK_LED: IconDot = IconDot { x: 11.5, y: 18.5, radius: 2.4 }
+/// Larger than the dark one, so its colour reads.
+priv const LIT_LED: IconDot = IconDot { x: 13.0, y: 21.5, radius: 4.5 }
+/// Clear space around the lit LED.
+priv const LIT_LED_MARGIN: f32 = 1.5
+/// The thinnest fill shown, so an almost flat battery still shows.
+priv const MIN_FILL: f32 = 1.5
+/// Samples per pixel side, for smooth edges.
+priv const SAMPLES: u32 = 4
+/// How strongly the card shows while the Pocket is out of reach, percent.
+priv const FAINT: u32 = 40
+
+@derive(Copy, Eq, Show)
+pub struct Rgb { pub r: u8, pub g: u8, pub b: u8 }
+
+/// A very dark, matte red: recording.
+pub const RECORDING_RED: Rgb = Rgb { r: 0x7a, g: 0x14, b: 0x14 }
+/// A dull amber: paused.
+pub const PAUSED_AMBER: Rgb = Rgb { r: 0xa8, g: 0x6a, b: 0x0c }
+priv const BLACK: Rgb = Rgb { r: 0, g: 0, b: 0 }
+priv const WHITE: Rgb = Rgb { r: 255, g: 255, b: 255 }
+
+/// What the Pocket is doing, as the icon shows it.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Look {
+    /// Connected and not recording.
+    Idle
+    /// Recording: the LED lit red.
+    Recording
+    /// Paused: the LED lit amber.
+    Paused
+    /// Not connected: faint, no fill.
+    Offline
+}
+
+/// What the icon shows.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Face {
+    /// The battery, if known.
+    pub level: Option<u8>
+    pub look: Look
+}
+
+/// Whether macOS should tint it to the menu bar: only the faces without colour.
+pub fn Face.is_template(f: Face) -> bool { f.look is .Idle | .Offline }
+
+priv fn Face.lit(f: Face) -> Option<Rgb> {
+    match f.look {
+        .Recording => .Some(RECORDING_RED)
+        .Paused => .Some(PAUSED_AMBER)
+        .Idle | .Offline => .None
+    }
+}
+
+/// What colour the card of a coloured face is drawn in, to suit the menu bar.
+@derive(Copy, Eq, Show)
+pub enum Ink {
+    /// Black, for a light menu bar.
+    Dark
+    /// White, for a dark menu bar.
+    Light
+}
+
+/// The icon's RGBA pixels, `ICON_WIDTH * ICON_HEIGHT * 4` bytes.
+pub fn draw_icon(face: Face, ink: Ink) -> Vec<u8> {
+    let fill: Option<f32> = if face.look is .Offline { .None } else { match face.level { .Some(percent) => .Some(fill_top(percent)), .None => .None } }
+    let lit = face.lit()
+    let card = if lit is .Some(_) && ink is .Light { WHITE } else { BLACK }
+    let strength: u32 = if face.look is .Offline { FAINT } else { 100 }
+    let pixels: Vec<u8> = Vec.with_capacity(ICON_WIDTH * ICON_HEIGHT * 4)
+    for y in 0..ICON_HEIGHT {
+        for x in 0..ICON_WIDTH {
+            let (card_hits, led_hits) = pixel_hits(x, y, fill, lit is .Some(_))
+            let hits = card_hits + led_hits
+            let colour = if hits == 0 { BLACK } else if lit is .Some(led) { blend(card, card_hits, led, led_hits) } else { card }
+            pixels.push(colour.r)
+            pixels.push(colour.g)
+            pixels.push(colour.b)
+            pixels.push((hits * 255 * strength / (SAMPLES * SAMPLES * 100)).to_u8())
+        }
+    }
+    pixels
+}
+
+/// How many of a pixel's samples the card and the lit LED cover.
+priv fn pixel_hits(x: u64, y: u64, fill: Option<f32>, lit: bool) -> (u32, u32) {
+    let card: u32 = 0
+    let led: u32 = 0
+    for sy in 0..SAMPLES {
+        for sx in 0..SAMPLES {
+            let px = x.to_f32() + (sx.to_f32() + 0.5) / SAMPLES.to_f32()
+            let py = y.to_f32() + (sy.to_f32() + 0.5) / SAMPLES.to_f32()
+            if lit && LIT_LED.covers(px, py, 0.0) { led += 1 }
+            else if lit { if is_lit_card(px, py, fill) { card += 1 } }
+            else if is_dark_card(px, py, fill) { card += 1 }
+        }
+    }
+    (card, led)
+}
+
+priv fn blend(a: Rgb, a_hits: u32, b: Rgb, b_hits: u32) -> Rgb {
+    Rgb { r: blend_channel(a.r, a_hits, b.r, b_hits), g: blend_channel(a.g, a_hits, b.g, b_hits), b: blend_channel(a.b, a_hits, b.b, b_hits) }
+}
+
+priv fn blend_channel(a: u8, a_hits: u32, b: u8, b_hits: u32) -> u8 { ((a.to_u32() * a_hits + b.to_u32() * b_hits) / (a_hits + b_hits)).to_u8() }
+
+/// Where the fill starts for `percent`: the fill reaches from there to the bottom.
+priv fn fill_top(percent: u8) -> f32 {
+    let inner = BODY.inset(STROKE + GAP)
+    let height = inner.y1 - inner.y0
+    let filled = height * std.num.min<u8>(percent, 100).to_f32() / 100.0
+    inner.y1 - (if filled < MIN_FILL { MIN_FILL } else { filled })
+}
+
+priv fn is_frame_or_button(px: f32, py: f32) -> bool { (BODY.contains(px, py) && !BODY.inset(STROKE).contains(px, py)) || BUTTON.contains(px, py) }
+
+priv fn is_filled(px: f32, py: f32, fill: Option<f32>) -> bool {
+    if fill is .Some(top) { py >= top && BODY.inset(STROKE + GAP).contains(px, py) } else { false }
+}
+
+/// Whether the point is drawn, with the LED dark: a dot above the fill and a hole in it.
+priv fn is_dark_card(px: f32, py: f32, fill: Option<f32>) -> bool { is_frame_or_button(px, py) || (is_filled(px, py, fill) != DARK_LED.covers(px, py, 0.0)) }
+
+/// Whether the card is drawn at the point, with the LED lit: the fill keeps clear of it.
+priv fn is_lit_card(px: f32, py: f32, fill: Option<f32>) -> bool { is_frame_or_button(px, py) || (is_filled(px, py, fill) && !LIT_LED.covers(px, py, LIT_LED_MARGIN)) }
+
+priv fn IconDot.covers(d: IconDot, px: f32, py: f32, margin: f32) -> bool {
+    let (dx, dy, r) = (px - d.x, py - d.y, d.radius + margin)
+    dx * dx + dy * dy <= r * r
+}
+
+priv fn IconRect.inset(r: IconRect, by: f32) -> IconRect {
+    IconRect { x0: r.x0 + by, y0: r.y0 + by, x1: r.x1 - by, y1: r.y1 - by, radius: if r.radius > by { r.radius - by } else { 0.0 } }
+}
+
+priv fn IconRect.contains(r: IconRect, px: f32, py: f32) -> bool {
+    if px < r.x0 || px > r.x1 || py < r.y0 || py > r.y1 { return false }
+    let dx = px - clamped(px, r.x0 + r.radius, r.x1 - r.radius)
+    let dy = py - clamped(py, r.y0 + r.radius, r.y1 - r.radius)
+    dx * dx + dy * dy <= r.radius * r.radius
+}
+
+priv fn clamped(x: f32, low: f32, high: f32) -> f32 { if x < low { low } else if x > high { high } else { x } }

@@ -1,0 +1,50 @@
+/// What the Bluetooth layer asks of the operating system.
+///
+/// Nothing here waits for a device: what comes of a call is reported as a [[CentralEvent]].
+/// [[Darwin]] serves it with CoreBluetooth; the tests serve it with a script.
+namespace pocket_ble
+
+/// A service or characteristic of a device. `object` is kept until [[System.release]]; `flags` are a
+/// characteristic's `CBCharacteristicProperties`.
+@derive(Eq, Show)
+pub struct Discovered { pub object: u64, pub uuid: str, pub flags: u64 = 0 }
+
+/// Events taken, and the count to give [[System.wait]] to be woken by the next one.
+pub struct Taken { pub events: Vec<Posted>, pub seen: u64 }
+
+pub shareable service System {
+    /// Whether the user lets this program use Bluetooth, or has not been asked.
+    fn is_permitted() -> bool;
+    /// Starts reporting, the adapter's state first. macOS asks the user for permission here if it has
+    /// to. Only the first call does anything.
+    fn start();
+    /// Starts over as if by a new program, which ends every connection the system still holds for this
+    /// one. The adapter's state is reported again. Does nothing before [[System.start]].
+    fn renew();
+    /// Reports every advertisement until [[System.stop_scan]].
+    fn start_scan();
+    fn stop_scan();
+    fn connect_device(device: u64);
+    /// Ends a connection, or the attempt at one.
+    fn cancel_device(device: u64);
+    fn discover_services(device: u64);
+    fn services_of(device: u64) -> Vec<Discovered>;
+    fn discover_characteristics(device: u64, service: u64);
+    fn characteristics_of(service: u64) -> Vec<Discovered>;
+    fn discover_descriptors(device: u64, characteristic: u64);
+    fn descriptors_of(characteristic: u64) -> Vec<str>;
+    fn set_notify(device: u64, characteristic: u64, on: bool);
+    fn read_from(device: u64, characteristic: u64);
+    /// Whether the system takes a write without a response now; [[CentralEvent.WriteReady]] says when
+    /// it does again.
+    fn can_write(device: u64) -> bool;
+    fn write_to(device: u64, characteristic: u64, data: Vec<u8>, with_response: bool);
+    /// Lets go of an object an event or a call here gave out.
+    fn release(object: u64);
+    fn take_events() -> Taken;
+    /// Waits until something was reported, or [[System.wake]] was called, since `seen`; at most `limit`
+    /// nanoseconds.
+    fn wait(seen: u64, limit: u64);
+    /// Ends every [[System.wait]].
+    fn wake();
+}

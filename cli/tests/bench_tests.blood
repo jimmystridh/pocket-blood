@@ -1,0 +1,354 @@
+/// What the tests of the commands run on: a simulated Pocket, a home folder, and a user whose answers
+/// and key presses are scripted.
+namespace pocket_cli
+
+pub const DATE: str = "2026-12-01"
+pub const NAME: str = "20261201093000"
+pub const OTHER: str = "20261201101500"
+pub const LATER_DATE: str = "2026-12-03"
+pub const LATER: str = "20261203080000"
+
+pub enum Answer { Yes, No, Text { text: str } }
+
+/// Something that happens to the device while a command runs.
+pub enum Step { PressRecord, PressPause, SetMode { mode: pocket.Mode }, SetKey { key: str }, DropLink }
+
+/// When a [[Step]] happens.
+pub enum When { At { ns: u64 }, OnceThereIs { path: str } }
+
+pub shareable service Bench {
+    /// Queues the answer to a question. One that has none fails.
+    fn answer(move with: Answer);
+    /// The questions asked since the last call.
+    fn asked() -> Vec<str>;
+    /// The user presses Ctrl-C this long from now, or never.
+    fn press_ctrl_c_after(delay: Option<u64>);
+    /// What `program` answers from now on.
+    fn reply(program: str, move output: pocket.CommandOutput);
+    /// The address this machine reaches every host from.
+    fn set_address(address: Option<std.sys.Ipv4Addr>);
+    fn plan(when: When, step: Step);
+    fn after(delay: u64, step: Step);
+    /// When the next step planned by the clock is due.
+    fn next_step_at() -> u64;
+    fn steps_due() -> Vec<Step>;
+}
+
+priv struct BenchState {
+    priv answers: Vec<Answer> = []
+    priv asked: Vec<str> = []
+    priv ctrl_c_at: u64 = 18_446_744_073_709_551_615
+    priv stopping: Stopping = .Soon
+    priv replies: Map<str, pocket.CommandOutput> = Map.new()
+    priv started: Option<pocket.CommandOutput> = .None
+    priv address: Option<std.sys.Ipv4Addr> = .None
+    priv steps: Vec<(When, Step)> = []
+}
+
+priv fn next_answer(state: std.sync.Shared<std.sync.Mutex<BenchState>>, question: str) -> Option<Answer> {
+    std.sync.Shared.with_mutex<BenchState, Option<Answer>>(state, { (mut s: BenchState) -> Option<Answer> =>
+        s.asked.push(question.clone())
+        s.answers.try_remove(0)
+    })
+}
+
+pub layer Bench.Scripted: Bench, Prompter, Interrupts, pocket.HostSystem, RunningAgent needs { std.sys.Clock, std.sys.Fs } {
+    let state: std.sync.Shared<std.sync.Mutex<BenchState>> = std.sync.Shared.new_mutex<BenchState>(BenchState {})
+
+    fn answer(move with: Answer) {
+        let slot: Option<Answer> = .Some(move with)
+        std.sync.Shared.with_mutex<BenchState, ()>(state, { (mut s: BenchState) -> () => if std.Option.take(mut slot) is .Some(a) { s.answers.push(move a) } })
+    }
+    fn asked() -> Vec<str> { std.sync.Shared.with_mutex<BenchState, Vec<str>>(state, { (mut s: BenchState) -> Vec<str> => std.mem.replace<Vec<str>>(mut s.asked, []) }) }
+    fn press_ctrl_c_after(delay: Option<u64>) {
+        let at = if delay is .Some(ns) { std.sys.Clock.now() + ns } else { std.u64.MAX }
+        std.sync.Shared.with_mutex<BenchState, ()>(state, { (mut s: BenchState) -> () => s.ctrl_c_at = at })
+    }
+    fn reply(program: str, move output: pocket.CommandOutput) {
+        let slot: Option<pocket.CommandOutput> = .Some(move output)
+        std.sync.Shared.with_mutex<BenchState, ()>(state, { (mut s: BenchState) -> () => if std.Option.take(mut slot) is .Some(o) { s.replies.insert(program.clone(), move o) } })
+    }
+    fn set_address(address: Option<std.sys.Ipv4Addr>) { std.sync.Shared.with_mutex<BenchState, ()>(state, { (mut s: BenchState) -> () => s.address = address }) }
+    fn plan(when: When, step: Step) { std.sync.Shared.with_mutex<BenchState, ()>(state, { (mut s: BenchState) -> () => s.steps.push((when.clone(), step.clone())) }) }
+    fn after(delay: u64, step: Step) {
+        let at = std.sys.Clock.now() + delay
+        std.sync.Shared.with_mutex<BenchState, ()>(state, { (mut s: BenchState) -> () => s.steps.push((When.At { ns: at }, step.clone())) })
+    }
+    fn next_step_at() -> u64 {
+        std.sync.Shared.with_mutex<BenchState, u64>(state, { (mut s: BenchState) -> u64 =>
+            let next = std.u64.MAX
+            for (when, _) in s.steps { if when is .At { ns } { next = std.num.min<u64>(next, ns) } }
+            next
+        })
+    }
+    fn steps_due() -> Vec<Step> {
+        let now = std.sys.Clock.now()
+        std.sync.Shared.with_mutex<BenchState, Vec<Step>>(state, { (mut s: BenchState) -> Vec<Step> =>
+            let due: Vec<Step> = []
+            let later: Vec<(When, Step)> = []
+            for (when, step) in s.steps {
+                let is_due = match when { .At { ns } => ns <= now, .OnceThereIs { path } => pocket.file_exists(path) }
+                if is_due { due.push(step.clone()) } else { later.push((when.clone(), step.clone())) }
+            }
+            s.steps = move later
+            due
+        })
+    }
+
+    fn confirm(question: str, _default: bool) -> bool fails { Failure } {
+        match next_answer(state, question) { .Some(.Yes) => true, .Some(.No) => false, _ => fail failure("unscripted question: $question") }
+    }
+    fn input(prompt: str, default: Option<str>) -> str fails { Failure } {
+        match next_answer(state, prompt) { .Some(.Text { text }) => if text.is_empty() { default.clone() ?? "" } else { text.clone() }, _ => fail failure("unscripted question: $prompt") }
+    }
+    fn secret(prompt: str) -> str fails { Failure } {
+        match next_answer(state, prompt) { .Some(.Text { text }) => text.clone(), _ => fail failure("unscripted question: $prompt") }
+    }
+
+    fn pending() -> bool { std.sys.Clock.now() >= std.sync.Shared.with_mutex<BenchState, u64>(state, { (mut s: BenchState) -> u64 => s.ctrl_c_at }) }
+    fn press() {}
+    fn set_stopping(how: Stopping) { std.sync.Shared.with_mutex<BenchState, ()>(state, { (mut s: BenchState) -> () => s.stopping = how }) }
+    fn stopping() -> Stopping { std.sync.Shared.with_mutex<BenchState, Stopping>(state, { (mut s: BenchState) -> Stopping => s.stopping }) }
+
+    fn start(program: str, _args: Vec<str>, _timeout: u64) {
+        std.sync.Shared.with_mutex<BenchState, ()>(state, { (mut s: BenchState) -> () => s.started = .Some(s.replies.get_cloned(program) ?? pocket.CommandOutput.failed(127, "$program: not found")) })
+    }
+    fn finished(_deadline: u64) -> Option<pocket.CommandOutput> { std.sync.Shared.with_mutex<BenchState, Option<pocket.CommandOutput>>(state, { (mut s: BenchState) -> Option<pocket.CommandOutput> => std.Option.take(mut s.started) }) }
+    fn abandon() {}
+    fn local_address_for(_host: std.sys.Ipv4Addr) -> Option<std.sys.Ipv4Addr> { std.sync.Shared.with_mutex<BenchState, Option<std.sys.Ipv4Addr>>(state, { (mut s: BenchState) -> Option<std.sys.Ipv4Addr> => s.address }) }
+
+    fn ask(_request: pocket.Request) -> Option<pocket.Answer> fails { pocket.Error } { .None }
+}
+
+/// Files in memory, a clock that only waits move, and programs that do nothing.
+pub layer TestMachine = { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.Log.Null, Bench.Scripted }
+
+/// The same with real files and programs, for what those decide: file permissions and `--exec`.
+pub layer RealFilesMachine = { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.Log.Null, Bench.Scripted }
+
+pub bundle DeviceServices = { pocket.Radio, pocket.SimDevice, pocket.Gatt, pocket.TransferSocket, pocket.HostWifi }
+pub bundle TestServices = { DeviceServices, Bench, Prompter, Interrupts, pocket.HostSystem, RunningAgent, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.Log }
+
+/// The radio, with the planned steps happening to the device while it waits.
+pub layer Radio.Eventful: pocket.Radio needs { pocket.Radio, pocket.SimDevice, Bench, std.sys.Clock } {
+    fn scan(duration: u64) -> Vec<pocket.Advertisement> fails { pocket.Error } {
+        // Of the simulated radio's calls, a scan is the one that works with the adapter off.
+        let _ = pocket.Radio.find("", 0)?
+        pocket.Radio.scan(duration)?
+    }
+    fn find(address: str, timeout: u64) -> Option<pocket.Advertisement> fails { pocket.Error } {
+        take_steps()
+        pocket.Radio.find(address, timeout)?
+    }
+    fn connect(address: str, timeout: u64) -> pocket.LinkId fails { pocket.Error } {
+        take_steps()
+        pocket.Radio.connect(address, timeout)?
+    }
+    fn take_turn(link: pocket.LinkId) fails { pocket.Error } { pocket.Radio.take_turn(link)? }
+    fn write_command(link: pocket.LinkId, payload: str) fails { pocket.Error } { pocket.Radio.write_command(link, payload)? }
+    fn set_audio_subscription(link: pocket.LinkId, subscribed: bool) fails { pocket.Error } { pocket.Radio.set_audio_subscription(link, subscribed)? }
+    fn next_event(link: pocket.LinkId, deadline: u64) -> Option<pocket.Arrival> {
+        loop {
+            take_steps()
+            let until = std.num.min<u64>(deadline, Bench.next_step_at())
+            let arrival = pocket.Radio.next_event(link, until)
+            if arrival is .Some || std.sys.Clock.now() >= deadline { return arrival }
+            if std.sys.Clock.now() < until { return .None }
+        }
+    }
+    fn interrupt(give_up: bool) { pocket.Radio.interrupt(give_up) }
+    fn disconnect(link: pocket.LinkId) fails { pocket.Error } { pocket.Radio.disconnect(link)? }
+}
+
+priv fn take_steps() needs { pocket.SimDevice, Bench } {
+    for step in Bench.steps_due() {
+        match step {
+            .PressRecord => pocket.SimDevice.press_record()
+            .PressPause => pocket.SimDevice.press_pause()
+            .SetMode { mode } => pocket.SimDevice.set_mode(mode)
+            .SetKey { key } => pocket.SimDevice.set_key(key)
+            .DropLink => pocket.SimDevice.drop_link()
+        }
+    }
+}
+
+/// What a command did.
+@derive(Eq, Show)
+pub struct Run { pub code: u8, pub out: str, pub err: str }
+
+/// Stdout and stderr together.
+pub fn Run.text(r: Run) -> str { "${r.out}${r.err}" }
+
+/// A home folder with everything `pocket` keeps.
+pub struct Home { pub root: str, pub vars: Vars }
+
+/// A home at `root` without a config.
+pub fn home_at(root: str) -> Home {
+    let vars = Vars {}
+    vars.set("HOME", root)
+    vars.set("XDG_CONFIG_HOME", "$root/config")
+    vars.set("XDG_STATE_HOME", "$root/state")
+    vars.set("POCKET_OUTPUT_DIR", "$root/rec")
+    Home { root: root.clone(), vars }
+}
+
+/// A home configured for the simulated device.
+pub fn paired_home(root: str) -> Home needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let home = home_at(root)
+    home.write_config("[device]\naddress = \"${pocket.SIM_ADDRESS}\"\nsession_key = \"${pocket.SIM_KEY}\"\n\n[output]\ndirectory = '$root/rec'\n")?
+    home
+}
+
+pub fn Home.config_path(h: Home) -> str { "${h.root}/config/pocket-voice-recorder/config.toml" }
+pub fn Home.lock_path(h: Home) -> str { "${h.root}/state/pocket-voice-recorder/device.lock" }
+pub fn Home.write_config(h: Home, text: str) needs { std.sys.Fs, std.sys.Process } fails { Failure } { write_private(h.config_path(), text)? }
+pub fn Home.config(h: Home) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(h.config_path()) catch { _ => "" } }
+pub fn Home.recording_path(h: Home, date: str, name: str) -> str { "${h.root}/rec/$date/$name.mp3" }
+
+/// Every recording and record saved, relative to the recordings folder, sorted.
+pub fn Home.saved_files(h: Home) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    for entry in std.sys.Fs.list("${h.root}/rec") catch { _ => return found } {
+        if entry.kind == .Dir { for file in std.sys.Fs.list("${h.root}/rec/${entry.name}") catch { _ => [] } { found.push("${entry.name}/${file.name}") } } else { found.push(entry.name.clone()) }
+    }
+    found.sort_by { a, b => std.text.cmp(a, b) }
+    found
+}
+
+/// The files beside the config that are not it.
+pub fn Home.backups(h: Home) -> Vec<str> needs { std.sys.Fs } {
+    let folder = pocket.parent_folder(h.config_path())
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(folder) catch { _ => [] }
+    ["$folder/${e.name}" for e in entries if e.name.ends_with(".bak")]
+}
+
+/// Runs `pocket` with `args`.
+pub fn Home.run(h: Home, args: Vec<str>) -> Run needs { TestServices } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    let argv: Vec<str> = args.clone()
+    let ui = Ui { json: false, color: false, progress: false, width: 100 }
+    let started = prepare(argv, h.vars, ui)
+    let code: u8 = match move started {
+        .Finished { code } => code
+        .Ready { ctx } => provide { Radio.Eventful, StoppableRadio, StoppableGatt, StoppableClock } { execute(mut ctx) }
+    }
+    captured(args, code)
+}
+
+/// What a run of `args` that ended with `code` wrote. With `--json` its output is one JSON document and
+/// nothing else, except that `events` writes one on each line.
+priv fn captured(args: Vec<str>, code: u8) -> Run needs { std.sys.Stdio.CaptureControl } {
+    let run = Run { code, out: std.sys.Stdio.Capture.stdout_text() catch { _ => "" }, err: std.sys.Stdio.Capture.stderr_text() catch { _ => "" } }
+    if args.contains("--json") && run.out != "" {
+        if args.contains("events") { for line in run.out.trim_end().split("\n") { assert is_one_document(line) } } else { assert is_one_document(run.out) }
+    }
+    run
+}
+
+priv fn is_one_document(text: str) -> bool { try { let _ = std.json.Value.parse(text)?; true } catch { _ => false } }
+
+/// Runs `pocket` with `args` on a machine whose agent, if one runs, serves `socket`.
+pub fn Home.run_with_agent(h: Home, socket: str, args: Vec<str>) -> Run needs { TestServices, pocket.SocketServices } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    let started = prepare(args.clone(), h.vars, Ui { json: false, color: false, progress: false })
+    let code: u8 = match move started {
+        .Finished { code } => code
+        .Ready { ctx } => match route_of(ctx) {
+            .AgentOrBluetooth => {
+                ctx.through_agent = agent_runs()
+                provide { pocket.Radio.Agent(socket), StoppableRadio, StoppableClock } { execute(mut ctx) }
+            }
+            .Bluetooth => {
+                let lease = step_aside(ctx.ui, socket) catch { e => return Run { code: EXIT_FAILED, out: "", err: "$e" } }
+                defer lease.release()
+                provide { StoppableRadio, StoppableGatt, StoppableClock } { execute(mut ctx) }
+            }
+            .Nowhere | .AsAgent => execute(mut ctx)
+        }
+    }
+    captured(args, code)
+}
+
+/// Answers the questions of `args` with `answers`.
+pub fn Home.run_answering(h: Home, args: Vec<str>, move answers: Vec<Answer>) -> Run needs { TestServices } {
+    for a in move answers { Bench.answer(move a) }
+    h.run(args)
+}
+
+/// Runs `args` with Ctrl-C pressed `delay` from its start.
+pub fn Home.run_stopped_after(h: Home, delay: u64, args: Vec<str>) -> Run needs { TestServices } {
+    Bench.press_ctrl_c_after(.Some(delay))
+    let run = h.run(args)
+    Bench.press_ctrl_c_after(.None)
+    run
+}
+
+/// A paired device without recordings.
+pub fn empty_device() -> pocket.SimSetup { pocket.SimSetup {} }
+
+pub fn two_recordings() -> pocket.SimSetup { pocket.SimSetup { recordings: [pocket.sim_file(DATE, NAME, 3), pocket.sim_file(LATER_DATE, LATER, 2)] } }
+
+pub fn one_recording(seconds: u32) -> pocket.SimSetup { pocket.SimSetup { recordings: [pocket.sim_file(DATE, NAME, seconds)] } }
+
+/// The recording on the device named `name`, whatever its date.
+pub fn recorded(name: str) -> Vec<u8> needs { pocket.SimDevice } {
+    for id in pocket.SimDevice.recording_ids() {
+        let parts = id.split("/")
+        if parts[1] == name { return pocket.SimDevice.recording(parts[0], parts[1]) ?? [] }
+    }
+    []
+}
+
+/// What a download from firmware 1.8.9 saved before upstream #42: the last 192 bytes of every full
+/// 4096-byte block twice.
+pub fn with_duplicates(clean: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < clean.len {
+        let end = std.num.min<u64>(at + 4096, clean.len)
+        out.push_bytes(clean[at..end])
+        if end - at == 4096 { out.push_bytes(clean[end - 192..end]) }
+        at = end
+    }
+    out
+}
+
+/// The value at `path` in JSON output, as in `recordings/0/name`: a text without its quotes, how many
+/// items a list has, anything else as JSON. "nothing at …" if it is not there.
+pub fn value_at(json: str, path: str) -> str {
+    try {
+        let value = std.json.Value.parse(json)?
+        for step in path.split("/") { value = if value is .List { .. } { value.at(parse_whole(step) ?? 0)? } else { value.get(step)? } }
+        match value {
+            .Str { value: text } => text.clone()
+            .List { items } => "${items.len()} item(s)"
+            _ => std.json.encode<std.json.Value>(value)
+        }
+    } catch { _ => "nothing at $path" }
+}
+
+/// The values under `key` in JSON output, in order; texts without their quotes.
+pub fn values_of(json: str, key: str) -> Vec<str> {
+    let parts = json.split("\"$key\":")
+    let values: Vec<str> = []
+    for i in 1..parts.len() {
+        let rest = parts[i].trim_start()
+        let end: u64 = 0
+        if rest.starts_with("\"") {
+            end = 1
+            while end < rest.len() && rest.byte(end) != '"' { end += 1 }
+            values.push(rest[1..end].clone())
+        } else {
+            while end < rest.len() && rest.byte(end) != ',' && rest.byte(end) != '\n' && rest.byte(end) != '}' { end += 1 }
+            values.push(rest[0..end].clone())
+        }
+    }
+    values
+}
+
+/// The commands the device got that start with `prefix`.
+pub fn commands_with(prefix: str) -> Vec<str> needs { pocket.SimDevice } { [c.clone() for c in pocket.SimDevice.commands() if c.starts_with(prefix)] }
+
+pub fn file_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } { std.sys.Fs.read(path) catch { _ => [] } }

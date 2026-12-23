@@ -1,0 +1,29 @@
+/// How a command ends without having done what it was asked.
+namespace pocket_cli
+
+pub enum Failure {
+    /// Something failed and the user was already told.
+    Reported
+    /// The user pressed Ctrl-C.
+    Interrupted
+    Message { text: str }
+}
+
+impl std.Show for Failure {
+    fn show(f: Self, mut s: str) {
+        s.push(match f {
+            .Reported => "failed"
+            .Interrupted => "interrupted"
+            .Message { text } => text
+        })
+    }
+}
+
+pub fn failure(text: str) -> Failure { .Message { text: text.clone() } }
+
+pub fn failure_of(e: pocket.Error) -> Failure { if e is .Interrupted { .Interrupted } else { failure("$e") } }
+
+pub fn io_failure(context: str, e: std.sys.IoError) -> Failure { failure("$context: ${pocket.io_message(e)}") }
+
+/// `f` with what was being done in front of it.
+pub fn Failure.within(move f: Failure, context: str) -> Failure { if f is .Message { text } { failure("$context: $text") } else { f } }

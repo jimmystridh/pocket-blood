@@ -1,0 +1,60 @@
+namespace pocket_cli
+
+priv const POWERSHELL_SCRIPT: str = r#"
+using namespace System.Management.Automation
+using namespace System.Management.Automation.Language
+
+Register-ArgumentCompleter -Native -CommandName '@name@' -ScriptBlock {
+    param($wordToComplete, $commandAst, $cursorPosition)
+
+    $commandElements = $commandAst.CommandElements
+    $command = @(
+        '@name@'
+        for ($i = 1; $i -lt $commandElements.Count; $i++) {
+            $element = $commandElements[$i]
+            if ($element -isnot [StringConstantExpressionAst] -or
+                $element.StringConstantType -ne [StringConstantType]::BareWord -or
+                $element.Value.StartsWith('-') -or
+                $element.Value -eq $wordToComplete) {
+                break
+        }
+        $element.Value
+    }) -join ';'
+
+    $completions = @(switch ($command) {@cases@
+    })
+
+    $completions.Where{ $_.CompletionText -like "$wordToComplete*" } |
+        Sort-Object -Property ListItemText
+}
+"#
+
+pub fn powershell_script(cmd: CommandSpec) -> str {
+    let cases = ""
+    push_powershell_cases(cmd, [cmd.name.clone()], mut cases)
+    filled(POWERSHELL_SCRIPT, [("name", cmd.name.clone()), ("cases", cases)])
+}
+
+priv fn powershell_result(text: str, shown: str, kind: str, help: str) -> str { "\n            [CompletionResult]::new('$text', '$shown', [CompletionResultType]::$kind, '${with_doubled_quotes(help)}')" }
+
+priv fn push_powershell_cases(cmd: CommandSpec, paths: Vec<str>, mut out: str) {
+    let results = ""
+    let options = cmd.valued()
+    options.append_cloned(cmd.switches())
+    for a in options {
+        if a.short.len() > 0 {
+            // PowerShell takes `-v` and `-V` for the same unless they are shown differently.
+            let shown = if std.text.is_ascii_upper(a.short.byte(0)) { "-${a.short} " } else { "-${a.short}" }
+            results.push(powershell_result("-${a.short}", shown, "ParameterName", a.help))
+        }
+        results.push(powershell_result("--${a.long}", "--${a.long}", "ParameterName", a.help))
+    }
+    for sub in cmd.commands { for name in sub.names() { results.push(powershell_result(name, name, "ParameterValue", sub.about)) } }
+    for path in paths { out.push("\n        '$path' {$results\n            break\n        }") }
+    for sub in cmd.commands {
+        for path in paths {
+            let names: Vec<str> = ["$path;$name" for name in sub.names()]
+            push_powershell_cases(sub, names, mut out)
+        }
+    }
+}

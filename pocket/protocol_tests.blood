@@ -1,0 +1,170 @@
+namespace pocket
+
+test "status codes match observed order" {
+    assert [WifiStatus.from_code(c) for c in [3u8, 2, 1, 0]] == [WifiStatus.Starting, .WaitingForClient, .ClientJoined, .Off]
+    for code in 0u8..10 { assert WifiStatus.from_code(code).code() == code }
+}
+
+test "the frame header starts with the sync word" {
+    assert MP3_FRAME_HEADER[0] == MP3_SYNC_WORD[0] && MP3_FRAME_HEADER[1] == MP3_SYNC_WORD[1]
+}
+
+test "commands encode as captured" {
+    let id = RecordingId.parse("2026-03-26", "20260326014509")?
+    let cases: Vec<(Command, str)> = [
+        (.Battery, "APP&BAT"), (.Firmware, "APP&FW"), (.Space, "APP&SPACE"), (.State, "APP&STE"),
+        (.GetUsb, "APP&GET&USB"), (.SetUsb { on: true }, "APP&USB&1"), (.SetUsb { on: false }, "APP&USB&0"),
+        (.ListDates, "APP&LIST_DIRS"), (.List { date: "2026-03-26" }, "APP&LIST&2026-03-26"),
+        (.Delete { id: id.clone() }, "APP&D&2026-03-26&20260326014509"),
+        (.Transfer { id: id.clone() }, "APP&U&2026-03-26&20260326014509"),
+        (.SwitchToWifi, "APP&U&WIFI"), (.WifiUp, "APP&WIFIO"), (.WifiDown, "APP&WIFIC"),
+        (.WifiCredentials, "APP&WIFI"), (.WifiStatus, "APP&WIFIS"), (.WifiPing, "APP&WPING"),
+        (.SwitchPosition, "APP&REC&SECEN"), (.StartRecording, "APP&STA"), (.PauseRecording, "APP&PAU"),
+        (.ResumeRecording, "APP&RESU"), (.StopRecording, "APP&STO"), (.Version, "APP&VER"), (.Features, "APP&FEAT"),
+    ]
+    for case in cases { assert case.0.encode() == case.1 }
+}
+
+test "set time sends UTC" {
+    assert Command.SetTime { at: std.time.parse_rfc3339("2026-10-03T14:32:16+02:00")? }.encode() == "APP&T&20261003123216"
+}
+
+test "the key is sent but never displayed" {
+    let command = Command.Key { key: SessionKey.parse("ABCDEFGH12345678")? }
+    assert command.encode() == "APP&SK&ABCDEFGH12345678"
+    assert "$command" == "APP&SK&****"
+}
+
+priv fn parses(text: str, expected: Message) -> bool { Message.parse(text) == expected }
+
+test "device info replies" {
+    assert parses("MCU&BAT&58", .Battery { percent: 58 })
+    assert parses("MCU&FW&1.3.3 ", .Firmware { version: "1.3.3" })
+    assert parses("MCU&WF&V6", .WifiFirmware { version: "V6" })
+    assert parses("MCU&SPA&060846&061032", .Space { free_mb: 60_846, total_mb: 61_032 })
+    assert parses("MCU&STE&0", .State { code: 0 })
+    assert parses("MCU&STE&-3", .State { code: -3 })
+    assert parses("MCU&T&OK", .TimeSet)
+    assert parses("MCU&USB&1", .Usb { on: true }) && parses("MCU&USB&0", .Usb { on: false })
+    assert parses("MCU&REC&CON", .SwitchPosition { mode: .Conversation })
+    assert parses("MCU&SK&OK", .KeyAccepted) && parses("MCU&SK&ERR", .KeyRejected)
+}
+
+// As captured from a 1.8 device (2026-12-07).
+test "recording events" {
+    assert parses("MCU&REC&CALL", .SwitchPosition { mode: .Call })
+    assert parses("MCU&STA&PH261207223227", .RecordingStarted { name: "PH261207223227" })
+    assert parses("MCU&PAU", .RecordingPaused) && parses("MCU&RESU", .RecordingResumed) && parses("MCU&STO", .RecordingStopped)
+    assert parses("MCU&STE&2", .State { code: 2 })
+    assert parses("MCU&RT&PH261207223429&00028", .RecordingInProgress { name: "PH261207223429", elapsed_s: 28 })
+    assert parses("MCU&UNKNOWN", .UnknownCommand)
+    assert parses("MCU&REC&SIDE", .SwitchPosition { mode: .Other { code: "SIDE" } })
+    for text in ["MCU&RT&PH261207223429", "MCU&RT&PH261207223429&x"] { assert parses(text, .Other { text: text.clone() }) }
+}
+
+test "malformed values are kept as other" {
+    for text in ["MCU&BAT&", "MCU&BAT&abc", "MCU&BAT&256", "MCU&SPA&12", "MCU&SPA&a&b", "MCU&USB&2", "garbage"] {
+        assert parses(text, .Other { text: text.clone() })
+    }
+}
+
+test "listing lines" {
+    assert parses("MCU&F&2026-03-28&20260328001919&6222", .File { entry: FileEntry { date: "2026-03-28", name: "20260328001919", duration_s: 6222 } })
+    assert parses("MCU&F&2026-03-28&20260328001919&n/a", .File { entry: FileEntry { date: "2026-03-28", name: "20260328001919", duration_s: 0 } })
+    assert parses("MCU&F&2026-10-03&2026100308", .MalformedFile { text: "2026-10-03&2026100308" })
+    assert parses("MCU&F&2026-10-03&../../x&97", .File { entry: FileEntry { date: "2026-10-03", name: "../../x", duration_s: 97 } })
+    assert parses("MCU&LIST&020", .ListEnd { count: .Some(20) }) && parses("MCU&LIST&x", .ListEnd { count: .None })
+    assert parses("MCU&DIRS&2026-03-26", .Date { date: "2026-03-26" }) && parses("MCU&DIRS_SUM&003", .DatesEnd { count: 3 })
+}
+
+test "transfer and WiFi replies" {
+    assert parses("MCU&U&167798", .TransferSize { size: 167_798 }) && parses("MCU&U&WIFI", .SwitchedToWifi)
+    assert parses("MCU&OFF", .TransferEnd) && parses("MCU&D", .Deleted) && parses("MCU&WIFIO", .WifiUp)
+    assert parses("MCU&WIFIC", .WifiDown) && parses("MCU&WPING", .WifiPing) && parses("MCU&SHUT", .Shutdown)
+    assert parses("MCU&WIFIS&2", .WifiStatus { status: .WaitingForClient })
+    assert parses("MCU&WIFI&PKT01_GREY_ABCD1234&ABCDEFGH", .WifiCredentials { ssid: "PKT01_GREY_ABCD1234", password: "ABCDEFGH" })
+}
+
+priv fn split_owned(text: str) -> Vec<str> { [part.to_owned() for part in split_messages(text)] }
+
+test "notifications split into their messages" {
+    assert split_owned("MCU&WIFIOMCU&OFF") == ["MCU&WIFIO", "MCU&OFF"]
+    assert split_owned("MCU&SK&OK\0\0\0") == ["MCU&SK&OK"]
+    assert split_owned(" MCU&BAT&58 MCU&FW&1.8 ") == ["MCU&BAT&58", "MCU&FW&1.8"]
+    assert split_owned("junkMCU&D") == ["junk", "MCU&D"]
+    assert split_owned("\0 \0").len() == 0
+}
+
+// The pieces the Rust property test draws from, combined every way up to three long.
+test "splitting loses only padding" {
+    let pieces = ["MCU&", "MCU&D", "MCU&BAT&58", "MCU&&&", "abc", " a ", "\0", "MC", "é"]
+    for a in pieces { for b in pieces { for c in pieces {
+        let text = "$a$b$c"
+        let joined = ""
+        for part in split_messages(text) {
+            let _ = Message.parse(part)
+            joined.push(part)
+        }
+        assert joined.replace(" ", "") == text.replace(" ", "").replace("\0", "")
+    } } }
+}
+
+// The device is not trusted to send text at all.
+test "whatever arrives can be parsed" {
+    let openings = ["", "MCU&", "MCU&F&", "MCU&F&2026-10-03&", "MCU&LIST&", "MCU&DIRS_SUM&", "MCU&U&", "MCU&SPA&", "MCU&WIFI&", "MCU&WIFIS&", "MCU&STA&", "MCU&BAT&", "MCU&FW&"]
+    let state: u32 = 0x2545_f491
+    for opening in openings {
+        for length in 0..200u64 {
+            let noise: Vec<u8> = []
+            for _ in 0..length % 40 {
+                state = state ^ (state << 13)
+                state = state ^ (state >> 17)
+                state = state ^ (state << 5)
+                noise.push((state >> 24).to_u8())
+            }
+            for part in split_messages("$opening${std.text.from_utf8_lossy(noise)}") { let _ = Message.parse(part) }
+        }
+    }
+}
+
+priv fn build(lines: Vec<str>) -> Listing {
+    let builder = ListingBuilder.new("2026-10-03")
+    for line in lines { let _ = builder.accept(Message.parse(line)) }
+    provide { std.Log.Null } { ListingBuilder.finish(move builder) }
+}
+
+test "a listing parses its rows and knows when it is complete" {
+    let listing = build(["MCU&F&2026-10-03&20261003081846&25", "MCU&F&2026-10-03&PH261003211958&1663", "MCU&LIST&002"])
+    assert listing.complete
+    assert [r.duration_s for r in listing.recordings] == [25u32, 1663]
+    assert listing.recordings[1].id.name == "PH261003211958"
+    assert !build(["MCU&F&2026-10-03&2026100308", "MCU&F&2026-10-03&20261003090502&3", "MCU&LIST&2"]).complete
+    assert !build(["MCU&F&2026-10-03&20261003090502&3"]).complete && !build([]).complete
+    assert build(["MCU&LIST&0"]).complete && !build(["MCU&LIST&x"]).complete
+    let unknown_length = build(["MCU&F&2026-10-03&20261003090502&??", "MCU&LIST&1"])
+    assert unknown_length.complete && unknown_length.recordings[0].duration_s == 0
+}
+
+test "a listing drops traversal names but counts them" {
+    let listing = build(["MCU&F&2026-10-03&../../x&97", "MCU&F&2026-10-03&20261003090502&3", "MCU&LIST&2"])
+    assert listing.complete
+    assert listing.recordings.len() == 1
+    assert listing.skipped == ["2026-10-03/../../x"]
+}
+
+test "repeated entries count once and other dates are not part of the answer" {
+    let line = "MCU&F&2026-10-03&20261003090502&3"
+    let listing = build([line.clone(), line.clone(), line.clone(), "MCU&LIST&1", "MCU&LIST&1"])
+    assert listing.complete && listing.recordings.len() == 1
+    let other = build(["MCU&F&2026-10-02&20261002090502&3", "MCU&LIST&0"])
+    assert other.complete && other.recordings.len() == 0
+}
+
+test "dates drop traversal names and repeats" {
+    provide { std.Log.Null } {
+    let builder = DatesBuilder {}
+    for line in ["MCU&DIRS&2026-03-26", "MCU&DIRS&../etc", "MCU&DIRS&2026-03-26"] { assert builder.accept(Message.parse(line)) == .Progress }
+    assert builder.accept(Message.parse("MCU&DIRS_SUM&002")) == .Done
+    assert builder.dates == ["2026-03-26"]
+    }
+}

@@ -1,0 +1,191 @@
+/// What an agent and other processes say to each other over a Unix socket.
+///
+/// Each message is a frame: its kind (one byte), its length (four bytes, big-endian) and its payload.
+/// Device traffic travels as it is; requests and answers as JSON. It is the protocol of the Rust
+/// version, so either's commands work with the other's agent.
+namespace pocket
+
+@derive(Copy, Eq, Show)
+pub enum FrameKind { Connect, Write, End, Request, Connected, Reply, Audio, Disconnected, Ack, Answer }
+
+priv const FRAME_KINDS: [(FrameKind, u8); 10] = [
+    (.Connect, 0x01), (.Write, 0x02), (.End, 0x03), (.Request, 0x04),
+    (.Connected, 0x81), (.Reply, 0x82), (.Audio, 0x83), (.Disconnected, 0x84), (.Ack, 0x85), (.Answer, 0x86)
+]
+
+priv fn FrameKind.code(k: FrameKind) -> u8 {
+    for (kind, code) in FRAME_KINDS { if kind == k { return code } }
+    0
+}
+
+priv fn frame_kind(code: u8) -> Option<FrameKind> {
+    for (kind, known) in FRAME_KINDS { if known == code { return .Some(kind) } }
+    .None
+}
+
+/// Frames larger than this are refused.
+pub const MAX_FRAME: u64 = 1 << 20
+
+priv const FRAME_HEADER: u64 = 5
+
+@derive(Eq, Show)
+pub struct Frame { pub kind: FrameKind, pub payload: Vec<u8> }
+
+/// The payload as text; empty if it is not.
+pub fn Frame.text(f: Frame) -> str { std.bytes.to_str(f.payload) catch { _ => "" } }
+
+pub fn push_frame_of(mut out: std.bytes.Bytes, kind: FrameKind, payload: [u8]) {
+    out.push_byte(kind.code())
+    out.push_u32_be(payload.len.to_u32())
+    out.push_bytes(payload)
+}
+
+/// Bytes that arrived, cut into frames.
+pub struct FrameBuffer {
+    pub bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv at: u64 = 0
+}
+
+/// The next whole frame, if it is all here.
+pub fn FrameBuffer.next(mut b: FrameBuffer) -> Option<Frame> fails { Error } {
+    let have = b.bytes.len() - b.at
+    if have < FRAME_HEADER { return .None }
+    let length: u64 = 0
+    for i in 1..FRAME_HEADER { length = length << 8 | b.bytes.byte(b.at + i).to_u64() }
+    if length > MAX_FRAME { fail link_error("a frame of $length bytes") }
+    if have < FRAME_HEADER + length { return .None }
+    let code = b.bytes.byte(b.at)
+    let .Some(kind) = frame_kind(code) else { fail link_error("an unknown frame kind $code") }
+    let from = b.at + FRAME_HEADER
+    let payload = b.bytes.view_range(from, from + length).to_vec()
+    b.at = from + length
+    if b.at == b.bytes.len() {
+        b.bytes.clear()
+        b.at = 0
+    }
+    .Some(Frame { kind, payload: move payload })
+}
+
+/// Something to ask the agent.
+@derive(Eq, Show)
+pub enum Request {
+    /// What it knows.
+    Status
+    /// The device, if it is connected (or becomes so within `timeout_ms`).
+    Find { address: str, timeout_ms: u64 }
+    /// Download what is new now.
+    SyncNow
+    /// Let go of the device until `Reconnect`.
+    Release
+    /// Look for the device now.
+    Reconnect
+    /// Let go of the device until this connection closes.
+    Lease
+    /// Delete downloaded recordings from the device, or not.
+    DeleteAfter(bool)
+    /// The device as it advertised, if it is connected.
+    Scan
+    /// Wait until this connection has the device to itself, which it keeps until it ends.
+    Turn
+}
+
+/// The agent's answer.
+@derive(Eq, Show)
+pub enum Answer {
+    Status(AgentStatus)
+    /// The device, if found.
+    Found(Option<Advertisement>)
+    Done
+    /// It could not.
+    Failed(str)
+}
+
+// As serde writes an enum: a bare name, or an object with the name as its only key.
+
+@derive(std.Json)
+priv struct FindJson { find: ConnectRequest }
+@derive(std.Json)
+priv struct DeleteAfterJson { delete_after: bool }
+@derive(std.Json)
+priv struct StatusJson { status: AgentStatus }
+@derive(std.Json)
+priv struct FoundJson { found: Option<Advertisement> }
+@derive(std.Json)
+priv struct FailedJson { failed: str }
+
+/// The name of the variant at `from`: the string there, or the first key of the object there.
+priv fn variant_name(bytes: [u8], from: u64) -> str fails { std.json.Bad } {
+    let at = from
+    while at < bytes.len && (bytes[at] == '{' || bytes[at] <= ' ') { at += 1 }
+    std.Json.from_json(bytes, mut at)?
+}
+
+priv const PLAIN_REQUESTS: [(Request, str); 7] = [
+    (.Status, "status"), (.SyncNow, "sync_now"), (.Release, "release"), (.Reconnect, "reconnect"), (.Lease, "lease"), (.Scan, "scan"), (.Turn, "turn")
+]
+
+impl std.Json for Request {
+    fn to_json(r: Self, mut out: [u8], mut at: u64) {
+        match r {
+            .Find { address, timeout_ms } => std.Json.to_json(FindJson { find: ConnectRequest { address: address.clone(), timeout_ms } }, mut out, mut at)
+            .DeleteAfter(on) => std.Json.to_json(DeleteAfterJson { delete_after: on }, mut out, mut at)
+            plain => for (request, name) in PLAIN_REQUESTS { if request == plain { std.Json.to_json(name, mut out, mut at) } }
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Request fails { std.json.Bad } {
+        let start = at
+        let name = variant_name(bytes, at)?
+        if name == "find" {
+            let json: FindJson = std.Json.from_json(bytes, mut at)?
+            return .Find { address: json.find.address, timeout_ms: json.find.timeout_ms }
+        }
+        if name == "delete_after" {
+            let json: DeleteAfterJson = std.Json.from_json(bytes, mut at)?
+            return .DeleteAfter(json.delete_after)
+        }
+        let plain: str = std.Json.from_json(bytes, mut at)?
+        for (request, known) in PLAIN_REQUESTS { if known == plain { return request.clone() } }
+        fail bad_json(start, "a request to the agent")
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Request fails { std.json.Bad } { std.Json.from_json(bytes, mut at)? }
+    fn absent() -> Request fails { std.json.Bad } { fail bad_json(0, "a request to the agent") }
+}
+
+impl std.Json for Answer {
+    fn to_json(a: Self, mut out: [u8], mut at: u64) {
+        match a {
+            .Status(status) => std.Json.to_json(StatusJson { status: status.clone() }, mut out, mut at)
+            .Found(found) => std.Json.to_json(FoundJson { found: found.clone() }, mut out, mut at)
+            .Done => std.Json.to_json("done", mut out, mut at)
+            .Failed(failed) => std.Json.to_json(FailedJson { failed: failed.clone() }, mut out, mut at)
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Answer fails { std.json.Bad } {
+        let start = at
+        let name = variant_name(bytes, at)?
+        if name == "status" {
+            let json: StatusJson = std.Json.from_json(bytes, mut at)?
+            return .Status(json.status)
+        }
+        if name == "found" {
+            let json: FoundJson = std.Json.from_json(bytes, mut at)?
+            return .Found(json.found)
+        }
+        if name == "failed" {
+            let json: FailedJson = std.Json.from_json(bytes, mut at)?
+            return .Failed(json.failed)
+        }
+        let plain: str = std.Json.from_json(bytes, mut at)?
+        if plain == "done" { .Done } else { fail bad_json(start, "an answer from the agent") }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Answer fails { std.json.Bad } { std.Json.from_json(bytes, mut at)? }
+    fn absent() -> Answer fails { std.json.Bad } { fail bad_json(0, "an answer from the agent") }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ConnectRequest { pub address: str, pub timeout_ms: u64 }
+
+@derive(Eq, Show, std.Json)
+pub struct Outcome { pub error: Option<str> }
+
+pub fn socket_error(what: str, path: str, source: std.sys.IoError) -> Error { io_error("could not $what the agent's socket $path", source) }

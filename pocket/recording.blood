@@ -1,0 +1,157 @@
+/// Recording from afar, and what the device reports on its own.
+///
+/// Firmware 1.8 takes `APP&STA`, `APP&PAU`, `APP&RESU` and `APP&STO` to start, pause, resume and
+/// stop a recording, and reports the same changes, made on the device or from here, as messages of
+/// their own: `MCU&STA&<name>`, `MCU&PAU`, `MCU&RESU`, `MCU&STO`, and `MCU&REC&<position>` when the
+/// side switch moves. A client that connects while a recording runs is told
+/// `MCU&RT&<name>&<seconds>` after its key. [[Pocket.next_event]] follows them.
+///
+/// While a recording runs, a connected client subscribed to the audio characteristic is sent the
+/// recording as it is made, byte for byte the file it becomes, pauses left out. [[Pocket.listen]]
+/// asks for it. The same characteristic carries downloads, so nothing is downloaded while the
+/// device records.
+namespace pocket
+
+/// Something the device reported: a change it made or was asked to make.
+@derive(Eq, Show)
+pub enum DeviceEvent {
+    /// The side switch's position, when moved or when asked.
+    Mode { mode: Mode }
+    /// A recording started and will be listed under `name`.
+    RecordingStarted { name: str }
+    /// A recording was already under way when this connection came up.
+    RecordingInProgress { name: str, elapsed_s: u32 }
+    RecordingPaused
+    RecordingResumed
+    RecordingStopped
+    /// The device's state, when asked.
+    State { state: DeviceState }
+    /// The battery level, when asked.
+    Battery { percent: u8 }
+    /// The access point came up.
+    WifiUp
+    /// The access point went down.
+    WifiDown
+    /// The device is shutting down.
+    Shutdown
+}
+
+/// The event a message reports, if it reports one.
+pub fn DeviceEvent.from_message(message: Message) -> Option<DeviceEvent> {
+    match message {
+        .SwitchPosition { mode } => .Some(.Mode { mode: mode.clone() })
+        .RecordingStarted { name } => .Some(.RecordingStarted { name: name.clone() })
+        .RecordingInProgress { name, elapsed_s } => .Some(.RecordingInProgress { name: name.clone(), elapsed_s })
+        .RecordingPaused => .Some(.RecordingPaused)
+        .RecordingResumed => .Some(.RecordingResumed)
+        .RecordingStopped => .Some(.RecordingStopped)
+        .State { code } => .Some(.State { state: DeviceState.from_code(code) })
+        .Battery { percent } => .Some(.Battery { percent })
+        .WifiUp => .Some(.WifiUp)
+        .WifiDown => .Some(.WifiDown)
+        .Shutdown => .Some(.Shutdown)
+        _ => .None
+    }
+}
+
+/// The next event at or after `mark` that has already been taken in, moving `mark` past it.
+pub fn Pocket.taken_event(mut p: Pocket, mut mark: u64) -> Option<DeviceEvent> {
+    mark = p.core.mail.log.oldest_from(mark)
+    while mark < p.core.mail.log.end() {
+        let event: Option<DeviceEvent> = match p.core.mail.log.at(mark) { .Some(received) => DeviceEvent.from_message(received.message), .None => .None }
+        mark += 1
+        if event is .Some(_) { return move event }
+    }
+    .None
+}
+
+/// The next event at or after `mark`, moving `mark` past it; `None` at `deadline`, or once the
+/// connection is gone and every event before that has been read.
+pub fn Pocket.next_event(mut p: Pocket, mut mark: u64, deadline: u64) -> Option<DeviceEvent> needs { Radio, std.Log } {
+    while true {
+        let event = p.taken_event(mut mark)
+        if event is .Some(_) { return move event }
+        if !p.core.pump(deadline) { return .None }
+    }
+    .None
+}
+
+/// Subscribes to the audio characteristic for good, to receive what a recording streams from now
+/// on with [[Pocket.next_live]]. Downloads still work; they take the audio while they run.
+pub fn Pocket.listen(mut p: Pocket) needs { Radio, std.Log } fails { Error } {
+    p.core.catch_up()
+    if !p.core.is_connected() { fail .Disconnected }
+    p.core.mail.listening = true
+    Radio.set_audio_subscription(p.core.link, true)?
+}
+
+/// The next live packet, or `None` at `deadline` or once the connection is gone.
+///
+/// The device's replies and its audio arrive in order, so once an event has been read, every
+/// packet sent before it is here; and nothing that arrives after `RecordingStopped` is live, so
+/// after reading that, a deadline of 0 gives the rest of the recording and then `None`.
+pub fn Pocket.next_live(mut p: Pocket, deadline: u64) -> Option<LivePacket> needs { Radio, std.Log } {
+    while true {
+        let packet = p.core.mail.take_live()
+        if packet is .Some(_) { return move packet }
+        if !p.core.pump(deadline) { return .None }
+    }
+    .None
+}
+
+/// A recording started from here: the name it will be listed under, and the side switch's
+/// position, which decides the name's form, if it was reported.
+@derive(Eq, Show)
+pub struct StartedRecording { pub name: str, pub mode: Option<Mode> }
+
+/// What became of a stop.
+@derive(Copy, Eq, Show)
+pub enum StopOutcome { Stopped, NotRecording }
+
+/// The side switch's position.
+pub fn Pocket.mode(mut p: Pocket) -> Mode needs { Radio, std.sys.Clock, std.Log } fails { Error } {
+    p.core.query<Mode>(.SwitchPosition, { m => if m is .SwitchPosition { mode } { .Some(mode.clone()) } else { .None } })?
+}
+
+/// Starts a recording in the side switch's mode, and waits for its name.
+pub fn Pocket.start_recording(mut p: Pocket) -> StartedRecording needs { Radio, std.sys.Clock, std.Log } fails { Error } {
+    let state = p.state()?
+    if state.is_recording() { fail .WrongState { action: "start a recording", state } }
+    let mode: Option<Mode> = .None
+    let name = p.core.query<str>(.StartRecording, { m =>
+        if m is .SwitchPosition { mode: position } { mode = .Some(position.clone()) }
+        if m is .RecordingStarted { name } { .Some(name.clone()) } else { .None }
+    })?
+    StartedRecording { name, mode: move mode }
+}
+
+pub fn Pocket.pause_recording(mut p: Pocket) needs { Radio, std.sys.Clock, std.Log } fails { Error } {
+    let state = p.state()?
+    if state != .Recording { fail .WrongState { action: "pause a recording", state } }
+    let _ = p.core.query<bool>(.PauseRecording, { m => if m is .RecordingPaused { .Some(true) } else { .None } })?
+}
+
+pub fn Pocket.resume_recording(mut p: Pocket) needs { Radio, std.sys.Clock, std.Log } fails { Error } {
+    let state = p.state()?
+    if state != .Paused { fail .WrongState { action: "resume a recording", state } }
+    let _ = p.core.query<bool>(.ResumeRecording, { m => if m is .RecordingResumed { .Some(true) } else { .None } })?
+}
+
+/// Stops the recording, paused or not, and waits until it has.
+pub fn Pocket.stop_recording(mut p: Pocket) -> StopOutcome needs { Radio, std.sys.Clock, std.Log } fails { Error } {
+    if !p.state()?.is_recording() { return .NotRecording }
+    let _ = p.core.query<bool>(.StopRecording, { m => if m is .RecordingStopped { .Some(true) } else { .None } })?
+    .Stopped
+}
+
+/// Fails if a recording is under way: it streams on the audio characteristic that a transfer
+/// needs. Asks the device unless its events have already said.
+pub fn Pocket.ensure_not_recording(mut p: Pocket, action: str) needs { Radio, std.sys.Clock, std.Log } fails { Error } {
+    p.core.catch_up()
+    let state = match p.core.mail.recording {
+        .Some(known) => known
+        // A device that does not say is not known to be recording.
+        .None => p.state() catch { Error.NoReply { .. } => return, _ => ? }
+    }
+    if state.is_recording() { fail .WrongState { action: action.clone(), state } }
+}

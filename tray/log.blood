@@ -1,0 +1,15 @@
+/// Logging to stderr: `POCKET_LOG` names the least level shown (`debug`, `info`, `warn`, …).
+namespace pocket_tray
+
+pub fn log_level(wanted: Option<str>) -> std.log.Level {
+    let name = pocket.ascii_lower(wanted ?? "")
+    for level in [std.log.Level.Trace, .Debug, .Info, .Warn, .Error] { if pocket.ascii_lower(level.as_str()) == name { return level } }
+    .Info
+}
+
+pub layer StderrLog(least: std.log.Level): std.Log needs { std.sys.Stdio, std.sys.Clock } {
+    fn enabled(level: std.log.Level, _target: str) -> bool { level >= least }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) { std.sys.Stdio.eprintln("${pocket.moment_now()} ${level.as_str()} $msg") }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+}

@@ -1,0 +1,36 @@
+namespace pocket
+
+/// The length of one frame of a Pocket recording (MPEG-2 layer III, 32 kbps, 16 kHz).
+pub const FRAME_LEN: u64 = 144
+
+/// The next number of the xorshift generator behind simulated audio.
+@overflow(wrap)
+priv fn next_seed(seed: u32) -> u32 {
+    let s = seed ^ (seed << 13)
+    s = s ^ (s >> 17)
+    s ^ (s << 5)
+}
+
+/// Appends one frame with the device's header and deterministic, varied content. Returns the seed
+/// for the next one.
+pub fn push_frame(mut data: Vec<u8>, seed: u32) -> u32 {
+    data.push_bytes(MP3_FRAME_HEADER)
+    let state = seed
+    for _ in 4..FRAME_LEN {
+        state = next_seed(state)
+        // Never 0xff, so the content cannot be mistaken for a frame header.
+        data.push_byte((state % 255).to_u8())
+    }
+    state
+}
+
+/// `seconds` of audio shaped like a Pocket recording: a chain of 144-byte frames, 4000 bytes per
+/// second.
+pub fn mp3_audio(seconds: u32) -> Vec<u8> {
+    let len = seconds.to_u64() * BYTES_PER_SECOND
+    let data: Vec<u8> = Vec.with_capacity_u8(len + FRAME_LEN)
+    let seed: u32 = 0x2545_f491
+    while data.len() < len { seed = push_frame(mut data, seed) }
+    data.truncate(len)
+    data
+}

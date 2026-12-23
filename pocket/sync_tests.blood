@@ -1,0 +1,336 @@
+/// Downloading, deleting, pairing and watching against the simulated device.
+namespace pocket
+
+priv fn quick() -> FetchOptions { FetchOptions { retry_delay: 0 } }
+
+priv fn transfer_with(data: Vec<u8>, announced: Option<u64>, link_lost: bool) -> BleTransfer { BleTransfer { data: data.clone(), announced, received: data.len(), link_lost } }
+
+priv fn framed(len: u64) -> Vec<u8> {
+    let data: Vec<u8> = Vec.filled(len, 0u8)
+    data[0] = 0xff
+    data[1] = 0xf3
+    data
+}
+
+/// What [[judge]] makes of a transfer, in a word.
+priv fn verdict_on(data: Vec<u8>, announced: Option<u64>, link_lost: bool, duration_s: u32) -> str fails { Error } {
+    match judge(transfer_with(data, announced, link_lost), test_recording(duration_s)?) {
+        .Keep { data: kept, verified } => "kept ${kept.len()} $verified${if kept[..2] == [0xff, 0xf3] { "" } else { ", not from a frame" }}"
+        .Unannounced { data: kept } => "unannounced ${kept.len()}"
+        .Reject { reason } => "$reason"
+    }
+}
+
+test "transfers are judged as upstream does" {
+    assert verdict_on(framed(1000), .Some(1000), false, 0)? == "kept 1000 true"
+    assert verdict_on(framed(400), .Some(1000), true, 0)? == "the connection dropped after 400 bytes"
+    assert verdict_on(framed(900), .Some(1000), false, 0)? == "incomplete transfer: 900 of 1000 bytes"
+    assert verdict_on(framed(2000), .Some(2000), false, 1)? == "kept 2000 true"
+    assert verdict_on(framed(1999), .Some(1999), false, 1)? == "short transfer: 1999 bytes (expected about 4000)"
+    assert verdict_on(framed(1000), .None, false, 0)? == "unannounced 1000" && verdict_on(framed(1000), .Some(0), false, 0)? == "unannounced 1000"
+    assert verdict_on(framed(1000), .Some(900), false, 0)? == "kept 1000 false"
+    assert verdict_on([], .Some(1000), false, 0)? == "no data received"
+    let led: Vec<u8> = [0, 0, 0, 0]
+    led.push_bytes(framed(1000))
+    assert verdict_on(led, .Some(1004), false, 0)? == "kept 1000 true"
+    assert trim_to_sync_word([1, 2, 0xff, 0xf3, 9]) == [0xff, 0xf3, 9] && trim_to_sync_word([1, 2, 3]) == [1, 2, 3]
+}
+
+priv fn device_with_half_minute(move faults: Faults) -> SimSetup { SimSetup { recordings: [sim_file("2026-12-01", "PH261201090000", 30)], faults: move faults } }
+
+/// Fetches the half-minute recording and tells how that went, attempt by attempt.
+priv fn fetch_story() -> Vec<str> needs { Radio, std.sys.Clock, std.Log } fails { Error } {
+    let story: Vec<str> = []
+    let outcome = try {
+        let fetched = fetch(SIM_ADDRESS, sim_key()?, test_recording(30)?, quick()) { event =>
+            match event {
+                .Attempt { attempt, .. } => story.push("attempt $attempt")
+                .Rejected { reason, .. } => story.push("$reason")
+                .Progress { .. } => {}
+            }
+        }?
+        "${fetched.data == mp3_audio(30)} ${fetched.verified} ${fetched.attempts}"
+    } catch { e => "$e" }
+    story.push(outcome)
+    story
+}
+
+test "a download is retried after a disconnect, a stall, a failed connection and a silent login" {
+    provide { std.sys.Clock.Test, std.Log.Null, Radio.Sim(device_with_half_minute(Faults { drop_link_after: [40_000] })) } {
+        assert fetch_story()? == ["attempt 1", "the connection dropped after 40036 bytes", "attempt 2", "true true 2"]
+        SimDevice.set_faults(Faults { stall_after: [50_000] })
+        assert fetch_story()? == ["attempt 1", "incomplete transfer: 50128 of 120000 bytes", "attempt 2", "true true 2"]
+        SimDevice.set_faults(Faults { failed_connects: 1 })
+        assert fetch_story()? == ["attempt 1", "simulated connection failure", "attempt 2", "true true 2"]
+        SimDevice.set_faults(Faults { silent_logins: 1 })
+        assert fetch_story()? == ["attempt 1", "the device did not answer the session key", "attempt 2", "true true 2"]
+        SimDevice.set_faults(Faults { duplicate_block_tails: true })
+        assert fetch_story()? == ["attempt 1", "true true 1"]
+    }
+}
+
+test "nothing rather than a partial download, and an unannounced one only unverified" {
+    provide { std.sys.Clock.Test, std.Log.Null, Radio.Sim(device_with_half_minute(Faults { drop_link_after: [10_000, 10_000, 10_000] })) } {
+        let story = fetch_story()?
+        assert story.len() == 7 && story[6].starts_with("download of 2026-12-01/PH261201090000 failed after 3 attempt(s): the connection dropped")
+        SimDevice.set_faults(Faults { unannounced_transfers: 3 })
+        assert fetch_story()?[6] == "true false 3"
+        SimDevice.set_faults(Faults { unannounced_transfers: 1 })
+        assert fetch_story()?[3] == "true true 2"
+    }
+}
+
+test "a refused key is not retried" {
+    provide { std.sys.Clock.Test, std.Log.Null, Radio.Sim(device_with_half_minute(Faults {})) } {
+        let attempts: u64 = 0
+        let error = try {
+            let _ = fetch(SIM_ADDRESS, SessionKey.parse("WRONGKEY00000000")?, test_recording(30)?, quick()) { event => if event is .Attempt { .. } { attempts += 1 } }?
+            ""
+        } catch { Error.KeyRejected => "refused", e => "$e" }
+        assert error == "refused" && attempts == 1
+    }
+}
+
+priv fn recording_of(date: str, name: str, duration_s: u32) -> Recording fails { Error } { Recording { id: RecordingId.parse(date, name)?, duration_s } }
+
+test "plans what is missing or unverified" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.Log.Null } {
+        let store = Store { root: "/r" }
+        let a = recording_of("2026-11-30", "PH261130090000", 10)?
+        let b = recording_of("2026-12-01", "PH261201090000", 10)?
+        let c = recording_of("2026-12-02", "PH261202090000", 10)?
+        let _ = store.save(a, [1], true, .Ble)?
+        let _ = store.save(b, [2], false, .Ble)?
+        let all: Vec<Recording> = [a.clone(), b.clone(), c.clone()]
+        let plan = plan_downloads(store, all, Selection {})
+        assert plan.listed == 3 && plan.todo == [b, c] && plan.existing == [a]
+        let since = plan_downloads(store, all, Selection { since: .Some("2026-12-01") })
+        assert since.selected() == 2 && since.listed == 3
+        assert plan_downloads(store, all, Selection { overwrite: true }).todo.len() == 3
+    }
+}
+
+priv fn two_recordings(move faults: Faults) -> SimSetup { SimSetup { recordings: [sim_file("2026-12-01", "PH261201090000", 5), sim_file("2026-12-02", "PH261202100000", 3)], faults: move faults } }
+
+test "each recording is downloaded and saved verified" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.Log.Null, Radio.Sim(two_recordings(Faults {})) } {
+        let store = Store { root: "/r" }
+        let recordings = list_recordings(SIM_ADDRESS, sim_key()?, Timing {})?
+        let plan = plan_downloads(store, recordings, Selection {})
+        let started: Vec<str> = []
+        let report = download_each(SIM_ADDRESS, sim_key()?, store, plan.todo, quick()) { event => if event is .Started { index, total, .. } { started.push("$index/$total") } }?
+        assert started == ["1/2", "2/2"] && report.saved.len() == 2 && report.failed.len() == 0
+        assert std.sys.Fs.read(store.path_for(plan.todo[0].id))? == mp3_audio(5)
+        assert store.has_complete_copy(plan.todo[0]) && store.has_complete_copy(plan.todo[1])
+    }
+}
+
+test "a failed download or write is counted, writes nothing, and the run goes on" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.Log.Null, Radio.Sim(two_recordings(Faults { drop_link_after: [1000, 1000, 1000] })) } {
+        let store = Store { root: "/r" }
+        let recordings: Vec<Recording> = [recording_of("2026-12-01", "PH261201090000", 5)?, recording_of("2026-12-02", "PH261202100000", 3)?]
+        let report = download_each(SIM_ADDRESS, sim_key()?, store, recordings, quick()) { _ => () }?
+        assert report.failed.len() == 1 && report.saved.len() == 1
+        assert !std.sys.Fs.exists(store.path_for(recordings[0].id))? && std.sys.Fs.exists(store.path_for(recordings[1].id))?
+        std.sys.Fs.make_dir_all("/blocked")?
+        std.sys.Fs.write("/blocked/2026-12-01", [1])?
+        let blocked = download_each(SIM_ADDRESS, sim_key()?, Store { root: "/blocked" }, recordings, quick()) { _ => () }?
+        assert blocked.failed.len() == 1 && blocked.saved.len() == 1 && blocked.failed[0].error is .Io { .. }
+        let refused = try { let _ = download_each(SIM_ADDRESS, SessionKey.parse("WRONGKEY00000000")?, store, recordings, quick()) { _ => () }?; false } catch { Error.KeyRejected => true, _ => false }
+        assert refused
+    }
+}
+
+// Deleting.
+
+priv fn morning(name: str, duration_s: u32) -> Recording fails { Error } { recording_of("2026-12-01", name, duration_s)? }
+
+priv fn three_mornings() -> SimSetup { SimSetup { recordings: [sim_file("2026-12-01", "PH261201090000", 5), sim_file("2026-12-01", "PH261201100000", 5), sim_file("2026-12-01", "PH261201110000", 5), sim_file("2026-11-01", "PH261101090000", 5)] } }
+
+test "only recordings with a complete copy may be deleted, listed again after a failure" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.Log.Null, Radio.Sim(three_mornings()) } {
+        let store = Store { root: "/r" }
+        let _ = store.save(morning("PH261201090000", 5)?, mp3_audio(5), true, .Ble)?
+        let _ = store.save(morning("PH261201100000", 5)?, mp3_audio(5), false, .Ble)?
+        let found = find_downloaded(SIM_ADDRESS, sim_key()?, store, CleanupOptions {})?
+        assert found.deletable == [morning("PH261201090000", 5)?] && found.kept.len() == 3
+        assert find_downloaded(SIM_ADDRESS, sim_key()?, store, CleanupOptions { since: .Some("2026-12-01") })?.kept.len() == 2
+        SimDevice.set_faults(Faults { failed_connects: 1 })
+        assert find_downloaded(SIM_ADDRESS, sim_key()?, store, CleanupOptions {})?.kept.len() == 3
+        SimDevice.set_faults(Faults { failed_connects: 2 })
+        assert (try { let _ = find_downloaded(SIM_ADDRESS, sim_key()?, store, CleanupOptions {})?; "" } catch { e => "$e" }) == "simulated connection failure"
+    }
+}
+
+priv fn deletions(recordings: Vec<Recording>) -> DeleteReport needs { Radio, std.sys.Clock, std.Log } fails { Error } { delete_recordings(SIM_ADDRESS, sim_key()?, recordings, Timing {}) { _, _ => () }? }
+
+test "several recordings on one date are deleted, each confirmed" {
+    provide { std.sys.Clock.Test, std.Log.Null, Radio.Sim(three_mornings()) } {
+        let report = deletions([morning("PH261201090000", 5)?, morning("PH261201100000", 5)?])?
+        assert report.all_deleted()
+        assert SimDevice.recording_ids() == ["2026-11-01/PH261101090000", "2026-12-01/PH261201110000"]
+        assert [c.clone() for c in SimDevice.commands() if c.starts_with("APP&LIST&")].len() == 3
+    }
+}
+
+test "what is not certain is not deleted" {
+    provide { std.sys.Clock.Test, std.Log.Null, Radio.Sim(SimSetup { recordings: [sim_file("2026-12-01", "PH261201090000", 9)] }) } {
+        assert deletions([morning("PH261201090000", 5)?])?.outcomes[0].deletion == Deletion.Changed { listed_s: 9 }
+        assert deletions([morning("PH261201230000", 0)?])?.outcomes[0].deletion == .NotOnDevice
+        SimDevice.set_faults(Faults { truncated_listings: 2 })
+        assert deletions([morning("PH261201090000", 9)?])?.outcomes[0].deletion == .NotListed
+        assert [c.clone() for c in SimDevice.commands() if c.starts_with("APP&D&")].len() == 0
+        SimDevice.set_faults(Faults { ignored_deletes: 1 })
+        let ignored = deletions([morning("PH261201090000", 9)?])?
+        assert ignored.outcomes[0].deletion == .StillListed && !ignored.all_deleted()
+        SimDevice.set_faults(Faults { complete_listings_first: 1, truncated_listings: 2 })
+        assert deletions([morning("PH261201090000", 0)?])?.outcomes[0].deletion == .Unconfirmed
+        assert SimDevice.recording_ids().len() == 0
+    }
+}
+
+// Pairing.
+
+priv fn pairing_story(key: str) -> str needs { Radio, std.sys.Clock, std.Log } {
+    let story: Vec<str> = []
+    let outcome = try {
+        let paired = pair(SIM_ADDRESS, SessionKey.parse(key)?, PairOptions {}) { event => story.push(told_pairing(event)) }?
+        story.push(if paired.key_may_be_set() { "key may be set" } else { "key not set" })
+        match paired {
+            .Paired { battery, firmware } => "paired $battery ${firmware.version}"
+            .PairedUnchecked => "unchecked"
+            .Refused => "refused"
+            .RefusedOnReconnect => "refused on reconnect"
+            .NoAnswer => "no answer"
+            .Interrupted { error } => "interrupted: $error"
+        }
+    } catch { e => "failed: $e" }
+    story.push(outcome)
+    std.text.join(story, ", ")
+}
+
+priv fn told_pairing(event: PairEvent) -> str { match event { .KeySent => "key sent", .Checking { attempt } => "check $attempt" } }
+
+test "a reset device is paired, checked over a new connection, and has its clock set" {
+    provide { std.sys.Clock.Test, std.Log.Null, Radio.Sim(SimSetup { key: .None }) } {
+        assert pairing_story("NEWKEY0123456789") == "key sent, check 1, key may be set, paired 80 1.8.9"
+        assert SimDevice.key() == .Some("NEWKEY0123456789") && (SimDevice.clock() is .Some(_))
+        assert pairing_story("OTHERKEY01234567") == "key sent, key not set, refused"
+        assert SimDevice.key() == .Some("NEWKEY0123456789")
+        SimDevice.set_faults(Faults { silent_logins: 1 })
+        assert pairing_story("NEWKEY0123456789") == "key sent, key may be set, no answer"
+        SimDevice.set_faults(Faults { failed_connects: 1 })
+        assert pairing_story("NEWKEY0123456789") == "failed: simulated connection failure"
+    }
+    provide { std.sys.Clock.Test, std.Log.Null, Radio.Sim(SimSetup { key: .None, faults: Faults { failed_connects: 1 } }) } {
+        assert pairing_story("NEWKEY0123456789") == "failed: simulated connection failure"
+        assert SimDevice.key() is .None
+    }
+}
+
+test "a pairing whose checks all fail is unchecked" {
+    provide { std.sys.Clock.Test, std.Log.Null, Radio.Sim(SimSetup { key: .None }) } {
+        let story: Vec<str> = []
+        let outcome = pair(SIM_ADDRESS, SessionKey.parse("NEWKEY0123456789")?, PairOptions {}) { event =>
+            if event == .KeySent { SimDevice.set_faults(Faults { failed_connects: 3 }) }
+            story.push(told_pairing(event))
+        }?
+        assert outcome is .PairedUnchecked && outcome.key_may_be_set()
+        assert story == ["key sent", "check 1", "check 2", "check 3"]
+    }
+}
+
+test "a key refused on reconnecting is a failed pairing" {
+    provide { std.sys.Clock.Test, std.Log.Null, Radio.Sim(SimSetup { key: .None }) } {
+        let outcome = pair(SIM_ADDRESS, SessionKey.parse("NEWKEY0123456789")?, PairOptions {}) { event => if event is .Checking { .. } { SimDevice.set_key("SOMEONEELSE00000") } }?
+        assert outcome is .RefusedOnReconnect && outcome.key_may_be_set()
+    }
+}
+
+// Watching.
+
+test "the wait after a miss doubles up to the ceiling" {
+    assert next_backoff(0, 60, 300) == 60 && next_backoff(60, 60, 300) == 120 && next_backoff(240, 60, 300) == 300 && next_backoff(300, 60, 300) == 300
+}
+
+priv fn watch_story(store: Store, checks: u64, lock: Option<str>) -> Vec<str> needs { Radio, std.sys.Fs, std.sys.Clock, std.Log } fails { Error } {
+    let story: Vec<str> = []
+    let stats = watch(SIM_ADDRESS, sim_key()?, store, WatchOptions { fetch: quick(), lock: lock.clone(), max_checks: .Some(checks) }) { event =>
+        match event {
+            .Absent { next_check } => story.push("absent ${next_check / SECOND}")
+            .Unavailable { error, .. } => story.push("$error")
+            .Found => story.push("found")
+            .Busy { holder } => story.push("busy $holder")
+            .Synced { saved, failed } => story.push("synced $saved $failed")
+            .Failed { error } => story.push("failed $error")
+            .Sync { .. } => {}
+        }
+    }?
+    story.push("${stats.checks} ${stats.syncs} ${stats.saved} ${stats.failures}")
+    story
+}
+
+test "watching downloads what is new and backs off while the device is away" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.Log.Null, Radio.Sim(two_recordings(Faults {})) } {
+        let store = Store { root: "/r" }
+        assert watch_story(store, 2, .None)? == ["found", "synced 2 0", "found", "synced 0 0", "2 2 2 0"]
+        SimDevice.set_advertising(false)
+        assert watch_story(store, 4, .None)? == ["absent 60", "absent 120", "absent 240", "absent 300", "4 0 0 0"]
+        SimDevice.set_faults(Faults { adapter_off: true })
+        assert watch_story(store, 1, .None)? == ["no usable Bluetooth adapter: Bluetooth is off", "1 0 0 0"]
+        SimDevice.set_advertising(true)
+        SimDevice.set_faults(Faults { failed_connects: 1 })
+        assert watch_story(store, 1, .None)? == ["found", "failed simulated connection failure", "1 1 0 1"]
+    }
+}
+
+test "the backoff starts over after the device was found" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.Log.Null, Radio.Sim(two_recordings(Faults {})) } {
+        SimDevice.set_advertising(false)
+        let story: Vec<str> = []
+        let _ = watch(SIM_ADDRESS, sim_key()?, Store { root: "/r" }, WatchOptions { fetch: quick(), max_checks: .Some(4) }) { event =>
+            match event {
+                .Absent { next_check } => {
+                    story.push("absent ${next_check / SECOND}")
+                    if next_check == 120 * SECOND { SimDevice.set_advertising(true) }
+                }
+                .Synced { .. } => {
+                    story.push("synced")
+                    SimDevice.set_advertising(false)
+                }
+                _ => {}
+            }
+        }?
+        assert story == ["absent 60", "absent 120", "synced", "absent 60"]
+    }
+}
+
+test "a refused key stops the watch, and a failed sync does not" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.Log.Null, Radio.Sim(two_recordings(Faults { failed_connects: 1 })) } {
+        let store = Store { root: "/r" }
+        assert watch_story(store, 2, .None)? == ["found", "failed simulated connection failure", "found", "synced 2 0", "2 2 2 1"]
+        let found: u64 = 0
+        let error = try {
+            let _ = watch(SIM_ADDRESS, SessionKey.parse("WRONGKEY00000000")?, store, WatchOptions { fetch: quick(), max_checks: .Some(3) }) { event => if event is .Found { found += 1 } }?
+            "went on"
+        } catch { Error.KeyRejected => "refused", e => "$e" }
+        assert error == "refused" && found == 1
+    }
+}
+
+priv fn watch_while_held(store: Store, path: str) -> Vec<str> needs { Radio, std.sys.Fs, std.sys.Clock, std.Log } fails { Error } {
+    let held = DeviceLock.acquire(path, "pid 7 (download-all)")?
+    defer DeviceLock.release(move held)
+    watch_story(store, 1, .Some(path.clone()))?
+}
+
+test "a held lock skips the round" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, std.Log.Null, Radio.Sim(two_recordings(Faults {})) } {
+        let dir = std.r#test.TempDir.with_prefix("pocket")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/device.lock"
+        let store = Store { root: "${dir.path()}/rec" }
+        assert watch_while_held(store, path)? == ["found", "busy pid 7 (download-all)", "1 0 0 0"]
+        assert watch_story(store, 1, .Some(path))? == ["found", "synced 2 0", "1 1 2 0"]
+    }
+}

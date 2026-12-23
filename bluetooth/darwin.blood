@@ -1,0 +1,283 @@
+/// [[System]] over CoreBluetooth, which reports on a dispatch queue of its own.
+namespace pocket_ble
+
+/// An Objective-C object. Whether it is retained is up to where it came from.
+@derive(Copy)
+@repr(transparent) pub struct Object { priv raw: u64 }
+
+pub fn Object.at(address: u64) -> Object { Object { raw: address } }
+
+pub fn Object.address(o: Object) -> u64 { o.raw }
+
+/// Between `alloc` and `init`.
+@derive(Copy)
+@repr(transparent) pub struct Uninit { priv raw: u64 }
+
+@derive(Copy)
+@repr(transparent) pub struct Queue { priv raw: u64 }
+
+/// A place in memory that only C functions touch.
+@derive(Copy)
+@repr(transparent) pub struct Address { priv raw: u64 }
+
+pub fn Address.at(raw: u64) -> Address { Address { raw } }
+
+pub fn Address.number(a: Address) -> u64 { a.raw }
+
+/// A variable of a class of objects.
+@derive(Copy)
+@repr(transparent) pub struct Slot { priv raw: u64 }
+
+@derive(Copy)
+@repr(C) pub struct Timespec { pub seconds: i64, pub nanoseconds: i64 }
+
+/// The C functions, classes and methods this uses.
+pub shareable extern service Native {
+    fn calloc(count: u64, size: u64) -> Address = "calloc"
+    fn copy_in(to: Address, @ptr bytes: [u8], length: u64) -> Address = "memcpy"
+    fn copy_out(@ptr mut bytes: [u8], from: Address, length: u64) -> Address = "memmove"
+    fn mutex_init(mutex: Address, attributes: Option<Address>) -> i32 = "pthread_mutex_init"
+    fn lock(mutex: Address) -> i32 = "pthread_mutex_lock"
+    fn unlock(mutex: Address) -> i32 = "pthread_mutex_unlock"
+    fn cond_init(cond: Address, attributes: Option<Address>) -> i32 = "pthread_cond_init"
+    fn broadcast(cond: Address) -> i32 = "pthread_cond_broadcast"
+    fn wait_for(cond: Address, mutex: Address, limit: Timespec) -> i32 = "pthread_cond_timedwait_relative_np"
+    fn clock_ns(clock: u32) -> u64 = "clock_gettime_nsec_np"
+    fn queue_create(label: std.ffi.CStr, attributes: Option<Object>) -> Queue = "dispatch_queue_create"
+    fn retain(object: Object) -> Object = "objc_retain"
+    fn release_object(object: Object) = "objc_release"
+    fn pool_push() -> u64 = "objc_autoreleasePoolPush"
+    fn pool_pop(pool: u64) = "objc_autoreleasePoolPop"
+
+    fn selector(name: std.ffi.CStr) -> objc.ObjcSel = "sel_registerName"
+    fn class_named(name: std.ffi.CStr) -> Option<objc.ObjcClass> = "objc_getClass"
+    fn class_of(object: Object) -> objc.ObjcClass = "object_getClass"
+    fn new_class(parent: objc.ObjcClass, name: std.ffi.CStr, extra: u64) -> Option<objc.ObjcClass> = "objc_allocateClassPair"
+    fn add_slot(class: objc.ObjcClass, name: std.ffi.CStr, size: u64, log2_align: u8, types: std.ffi.CStr) -> bool = "class_addIvar"
+    fn add_method(class: objc.ObjcClass, selector: objc.ObjcSel, method: objc.Imp, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn register_class(class: objc.ObjcClass) = "objc_registerClassPair"
+    fn set_slot(object: Object, name: std.ffi.CStr, value: Address) -> Option<Slot> = "object_setInstanceVariable"
+    fn get_slot(object: Object, name: std.ffi.CStr, @ptr mut value: [u8]) -> Option<Slot> = "object_getInstanceVariable"
+
+    @objc_class("NSObject") fn object_class() -> objc.ObjcClass
+    @objc_class("NSMutableData") fn mutable_data_class() -> objc.ObjcClass
+    @objc_class("NSData") fn data_class() -> objc.ObjcClass
+    @objc_class("NSNumber") fn number_class() -> objc.ObjcClass
+    @objc_class("NSDictionary") fn dictionary_class() -> objc.ObjcClass
+    @objc("new") fn new(class: objc.ObjcClass) -> Object
+    @objc("alloc") fn alloc(class: objc.ObjcClass) -> Uninit
+    @objc("appendBytes:length:") fn append_bytes(data: Object, @ptr bytes: [u8], length: u64)
+    @objc("getBytes:length:") fn get_bytes(data: Object, @ptr mut bytes: [u8], length: u64)
+    @objc("dataWithBytes:length:") fn data_with(class: objc.ObjcClass, @ptr bytes: [u8], length: u64) -> Object
+    @objc("length") fn length(data: Object) -> u64
+    @objc("setLength:") fn set_length(data: Object, length: u64)
+    @objc("UTF8String") fn utf8(string: Object) -> Option<str>
+    @objc("intValue") fn int_value(number: Object) -> i32
+    @objc("numberWithBool:") fn number_with_bool(class: objc.ObjcClass, value: bool) -> Object
+    @objc("dictionaryWithObject:forKey:") fn dictionary_with(class: objc.ObjcClass, value: Object, key: Object) -> Object
+    @objc("objectForKey:") fn object_for(dictionary: Object, key: Object) -> Option<Object>
+    @objc("count") fn count(array: Object) -> u64
+    @objc("objectAtIndex:") fn object_at(array: Object, index: u64) -> Object
+    @objc("UUIDString") fn uuid_string(uuid: Object) -> Object
+    @objc("localizedDescription") fn localized_description(error: Object) -> Object
+
+    @objc_class("CBCentralManager") fn manager_class() -> objc.ObjcClass
+    @c_symbol("CBCentralManagerScanOptionAllowDuplicatesKey") fn allow_duplicates_key() -> std.ffi.Ptr<Object>
+    @c_symbol("CBAdvertisementDataLocalNameKey") fn local_name_key() -> std.ffi.Ptr<Object>
+    @objc("authorization") fn authorization(class: objc.ObjcClass) -> i64
+    @objc("initWithDelegate:queue:") fn init_manager(manager: Uninit, delegate: Object, queue: Queue) -> Object
+    @objc("state") fn state(manager: Object) -> i64
+    @objc("scanForPeripheralsWithServices:options:") fn scan(manager: Object, services: Option<Object>, options: Object)
+    @objc("stopScan") fn stop_scan_of(manager: Object)
+    @objc("connectPeripheral:options:") fn connect_to(manager: Object, device: Object, options: Option<Object>)
+    @objc("cancelPeripheralConnection:") fn cancel(manager: Object, device: Object)
+    @objc("setDelegate:") fn set_delegate(device: Object, delegate: Object)
+    @objc("identifier") fn identifier(device: Object) -> Object
+    @objc("name") fn name(device: Object) -> Option<Object>
+    @objc("UUID") fn uuid(attribute: Object) -> Object
+    @objc("services") fn services(device: Object) -> Option<Object>
+    @objc("characteristics") fn characteristics(service: Object) -> Option<Object>
+    @objc("descriptors") fn descriptors(characteristic: Object) -> Option<Object>
+    @objc("properties") fn properties(characteristic: Object) -> u64
+    @objc("service") fn service_of(characteristic: Object) -> Option<Object>
+    @objc("value") fn value(characteristic: Object) -> Option<Object>
+    @objc("discoverServices:") fn find_services(device: Object, uuids: Option<Object>)
+    @objc("discoverCharacteristics:forService:") fn find_characteristics(device: Object, uuids: Option<Object>, service: Object)
+    @objc("discoverDescriptorsForCharacteristic:") fn find_descriptors(device: Object, characteristic: Object)
+    @objc("setNotifyValue:forCharacteristic:") fn set_notify_value(device: Object, on: bool, characteristic: Object)
+    @objc("readValueForCharacteristic:") fn read_value(device: Object, characteristic: Object)
+    @objc("canSendWriteWithoutResponse") fn can_send(device: Object) -> bool
+    @objc("writeValue:forCharacteristic:type:") fn write_value(device: Object, data: Object, characteristic: Object, kind: i64)
+
+    @c_symbol("pocket_ble_power_changed") fn power_changed_imp() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Object) -> ()>
+    @c_symbol("pocket_ble_discovered") fn discovered_imp() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Object, Object, Object, Object) -> ()>
+    @c_symbol("pocket_ble_connected") fn connected_imp() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Object, Object) -> ()>
+    @c_symbol("pocket_ble_connect_failed") fn connect_failed_imp() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Object, Object, Option<Object>) -> ()>
+    @c_symbol("pocket_ble_disconnected") fn disconnected_imp() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Object, Object, Option<Object>) -> ()>
+    @c_symbol("pocket_ble_services_found") fn services_found_imp() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Object, Option<Object>) -> ()>
+    @c_symbol("pocket_ble_characteristics_found") fn characteristics_found_imp() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Object, Object, Option<Object>) -> ()>
+    @c_symbol("pocket_ble_descriptors_found") fn descriptors_found_imp() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Object, Object, Option<Object>) -> ()>
+    @c_symbol("pocket_ble_notify_changed") fn notify_changed_imp() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Object, Object, Option<Object>) -> ()>
+    @c_symbol("pocket_ble_value_updated") fn value_updated_imp() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Object, Object, Option<Object>) -> ()>
+    @c_symbol("pocket_ble_written") fn written_imp() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Object, Object, Option<Object>) -> ()>
+    @c_symbol("pocket_ble_write_ready") fn write_ready_imp() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Object) -> ()>
+    @c_symbol("pocket_ble_services_gone") fn services_gone_imp() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Object, Object) -> ()>
+}
+
+/// The eight bytes at `from`.
+pub fn word_at(from: Address) -> u64 needs { Native } {
+    let bytes: Vec<u8> = Vec.filled(8, 0u8)
+    let _ = Native.copy_out(mut bytes, from, 8)
+    std.bytes.load_u64_le(bytes, 0)
+}
+
+pub fn set_word(to: Address, value: u64) needs { Native } {
+    let bytes: Vec<u8> = Vec.filled(8, 0u8)
+    std.bytes.store_u64_le(mut bytes.items, 0, value)
+    let _ = Native.copy_in(to, bytes, 8)
+}
+
+/// The object a framework's constant names.
+pub fn constant(symbol: std.ffi.Ptr<Object>) -> Object needs { Native } { Object.at(word_at(Address.at(symbol.raw()))) }
+
+/// `CLOCK_UPTIME_RAW`, the clock [[std.sys.Clock.now]] reads.
+priv const UPTIME: u32 = 8
+
+pub fn uptime() -> u64 needs { Native } { Native.clock_ns(UPTIME) }
+
+priv fn text_of(string: Object) -> str needs { Native } { if Native.utf8(string) is .Some(text) { text.clone() } else { "" } }
+
+pub fn bytes_of(data: Object) -> Vec<u8> needs { Native } {
+    let length = Native.length(data)
+    let bytes: Vec<u8> = Vec.filled(length, 0u8)
+    if length > 0 { Native.get_bytes(data, mut bytes, length) }
+    bytes
+}
+
+priv fn objects_of(array: Option<Object>) -> Vec<Object> needs { Native } { if array is .Some(items) { [Native.object_at(items, i) for i in 0..Native.count(items)] } else { [] } }
+
+pub fn device_address(device: Object) -> str needs { Native } { text_of(Native.uuid_string(Native.identifier(device))) }
+
+/// The UUID of a service, characteristic or descriptor.
+pub fn attribute_uuid(attribute: Object) -> str needs { Native } {
+    let text = text_of(Native.uuid_string(Native.uuid(attribute)))
+    pocket.parse_uuid(text) ?? pocket.ascii_lower(text)
+}
+
+/// Where a characteristic is.
+pub fn place_of(characteristic: Object) -> Place needs { Native } {
+    let service = if Native.service_of(characteristic) is .Some(owner) { attribute_uuid(owner) } else { "" }
+    Place { service, characteristic: attribute_uuid(characteristic) }
+}
+
+/// The text of an `NSError`, which is nil when all went well.
+priv fn error_text(error: Option<Object>) -> Option<str> needs { Native } { if error is .Some(failure) { .Some(text_of(Native.localized_description(failure))) } else { .None } }
+
+/// The parts of a device or service, each kept for the caller.
+priv fn kept_parts(objects: Vec<Object>, has_flags: bool) -> Vec<Discovered> needs { Native } {
+    [Discovered { object: Native.retain(object).address(), uuid: attribute_uuid(object), flags: if has_flags { Native.properties(object) } else { 0 } } for object in objects]
+}
+
+/// What is made on first use: where events go, the central manager, and its delegate, which the
+/// manager does not retain.
+@derive(Copy)
+pub struct Manager { priv inbox: Option<Inbox> = .None, priv manager: Option<Object> = .None, priv delegate: Option<Object> = .None }
+
+priv fn new_manager(delegate: Object) -> Object needs { Native } {
+    Native.init_manager(Native.alloc(Native.manager_class()), delegate, Native.queue_create(std.ffi.cstr_static("pocket.bluetooth"), .None))
+}
+
+priv fn Manager.events(mut m: Manager) -> Inbox needs { Native } {
+    if m.inbox is .Some(known) { return known }
+    let inbox = new_inbox()
+    m.inbox = .Some(inbox)
+    inbox
+}
+
+priv fn inbox_of(state: std.sync.Shared<std.sync.Mutex<Manager>>) -> Inbox needs { Native } { std.sync.Shared.with_mutex<Manager, Inbox>(state, { (mut m: Manager) -> Inbox => m.events() }) }
+
+priv fn no_manager() -> std.sync.Shared<std.sync.Mutex<Manager>> { std.sync.Shared.new_mutex<Manager>(Manager {}) }
+
+priv fn start_manager(state: std.sync.Shared<std.sync.Mutex<Manager>>) needs { Native } {
+    std.sync.Shared.with_mutex<Manager, ()>(state, { (mut m: Manager) -> () =>
+        if m.manager is .Some(_) { return () }
+        let delegate = new_delegate(m.events())
+        m.delegate = .Some(delegate)
+        m.manager = .Some(new_manager(delegate))
+    })
+}
+
+/// The system ends what a manager holds when the manager is gone.
+priv fn renew_manager(state: std.sync.Shared<std.sync.Mutex<Manager>>) needs { Native } {
+    std.sync.Shared.with_mutex<Manager, ()>(state, { (mut m: Manager) -> () =>
+        if m.manager is .Some(old) && m.delegate is .Some(delegate) {
+            Native.release_object(old)
+            m.manager = .Some(new_manager(delegate))
+        }
+    })
+}
+
+priv fn manager_of(state: std.sync.Shared<std.sync.Mutex<Manager>>) -> Option<Object> { std.sync.Shared.with_mutex<Manager, Option<Object>>(state, { (mut m: Manager) -> Option<Object> => m.manager }) }
+
+priv fn delegate_of(state: std.sync.Shared<std.sync.Mutex<Manager>>) -> Option<Object> { std.sync.Shared.with_mutex<Manager, Option<Object>>(state, { (mut m: Manager) -> Option<Object> => m.delegate }) }
+
+/// Has `manager` report every advertisement, not only the first of each device.
+pub fn scan_everything(manager: Object) needs { Native } {
+    let pool = Native.pool_push()
+    let options = Native.dictionary_with(Native.dictionary_class(), Native.number_with_bool(Native.number_class(), true), constant(Native.allow_duplicates_key()))
+    Native.scan(manager, .None, options)
+    Native.pool_pop(pool)
+}
+
+/// This machine's adapter, through CoreBluetooth.
+pub layer Darwin: System needs { Native } {
+    let state: std.sync.Shared<std.sync.Mutex<Manager>> = no_manager()
+
+    fn is_permitted() -> bool { is_authorized(Native.authorization(Native.manager_class())) }
+    fn start() { start_manager(state) }
+    fn renew() { renew_manager(state) }
+    fn start_scan() { if manager_of(state) is .Some(manager) { scan_everything(manager) } }
+    fn stop_scan() { if manager_of(state) is .Some(manager) { Native.stop_scan_of(manager) } }
+    fn connect_device(device: u64) {
+        if delegate_of(state) is .Some(delegate) { Native.set_delegate(Object.at(device), delegate) }
+        if manager_of(state) is .Some(manager) { Native.connect_to(manager, Object.at(device), .None) }
+    }
+    fn cancel_device(device: u64) { if manager_of(state) is .Some(manager) { Native.cancel(manager, Object.at(device)) } }
+    fn discover_services(device: u64) { Native.find_services(Object.at(device), .None) }
+    fn services_of(device: u64) -> Vec<Discovered> {
+        let pool = Native.pool_push()
+        let found = kept_parts(objects_of(Native.services(Object.at(device))), false)
+        Native.pool_pop(pool)
+        found
+    }
+    fn discover_characteristics(device: u64, service: u64) { Native.find_characteristics(Object.at(device), .None, Object.at(service)) }
+    fn characteristics_of(service: u64) -> Vec<Discovered> {
+        let pool = Native.pool_push()
+        let found = kept_parts(objects_of(Native.characteristics(Object.at(service))), true)
+        Native.pool_pop(pool)
+        found
+    }
+    fn discover_descriptors(device: u64, characteristic: u64) { Native.find_descriptors(Object.at(device), Object.at(characteristic)) }
+    fn descriptors_of(characteristic: u64) -> Vec<str> {
+        let pool = Native.pool_push()
+        let found = [attribute_uuid(descriptor) for descriptor in objects_of(Native.descriptors(Object.at(characteristic)))]
+        Native.pool_pop(pool)
+        found
+    }
+    fn set_notify(device: u64, characteristic: u64, on: bool) { Native.set_notify_value(Object.at(device), on, Object.at(characteristic)) }
+    fn read_from(device: u64, characteristic: u64) { Native.read_value(Object.at(device), Object.at(characteristic)) }
+    fn can_write(device: u64) -> bool { Native.can_send(Object.at(device)) }
+    fn write_to(device: u64, characteristic: u64, data: Vec<u8>, with_response: bool) {
+        let pool = Native.pool_push()
+        Native.write_value(Object.at(device), Native.data_with(Native.data_class(), data, data.len()), Object.at(characteristic), if with_response { WITH_RESPONSE } else { WITHOUT_RESPONSE })
+        Native.pool_pop(pool)
+    }
+    fn release(object: u64) { Native.release_object(Object.at(object)) }
+    fn take_events() -> Taken { inbox_of(state).take() }
+    fn wait(seen: u64, limit: u64) { inbox_of(state).wait(seen, limit) }
+    fn wake() { inbox_of(state).wake() }
+}
+
+/// `CBCharacteristicWriteType`.
+priv const WITH_RESPONSE: i64 = 0
+priv const WITHOUT_RESPONSE: i64 = 1

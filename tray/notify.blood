@@ -1,0 +1,36 @@
+/// The texts of the notifications: a saved recording (a click shows it in Finder), an offer to
+/// download over WiFi (a click does), a problem, a low battery.
+namespace pocket_tray
+
+/// A notification; a click on it does `click`.
+@derive(Eq, Show)
+pub struct Notice { pub title: str, pub body: str, pub click: Click }
+
+/// What to tell the user about what the agent did, if anything.
+pub fn notice_of(event: pocket.AgentEvent) -> Option<Notice> {
+    match event {
+        .Device { .. } => .None
+        .Saved { name, path, duration_s, verified } => .Some(saved_notice(name, path, duration_s, verified))
+        .Problem { text } => .Some(Notice { title: "Pocket", body: text.clone(), click: .Nothing })
+        .Failed { what, why } => .Some(Notice { title: what.clone(), body: why.clone(), click: .Nothing })
+        .LowBattery { percent } => .Some(Notice { title: "Pocket battery low", body: "$percent% left. Charge it soon.", click: .Nothing })
+    }
+}
+
+priv fn saved_notice(name: str, path: str, duration_s: u32, verified: bool) -> Notice {
+    let doubt = if verified { "" } else { ", not verified against the size the Pocket gave" }
+    Notice { title: "Recording saved", body: "$name, ${clock_time(duration_s)}$doubt. Click to show it in Finder.", click: .Reveal { path: path.clone() } }
+}
+
+/// Why a download over WiFi is refused when `wifi.backend` is `manual`.
+pub fn manual_wifi_notice() -> Notice {
+    Notice {
+        title: "Could not download over WiFi",
+        body: "wifi.backend is `manual` in the configuration; run `pocket wifi-transfer` in a terminal, which says when to switch",
+        click: .Nothing,
+    }
+}
+
+/// The identifier of the `count`th notification of process `pid`: the click on it, or a name of its
+/// own when a click does nothing, so that it does not replace another.
+pub fn Notice.identifier(n: Notice, pid: i64, count: u64) -> str { if n.click is .Nothing { "note:$pid:$count" } else { n.click.identifier() } }

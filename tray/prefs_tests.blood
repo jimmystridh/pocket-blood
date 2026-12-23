@@ -1,0 +1,25 @@
+namespace pocket_tray
+
+test "preferences round-trip, and default when missing or broken" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, std.Log.Null } {
+        let dir = std.r#test.TempDir.with_prefix("pocket-tray")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = prefs_path(dir.join("state/device.lock")?)
+        assert path == dir.join("state/tray.json")?
+        assert load_prefs(path) == Prefs {}
+
+        let device = pocket.DeviceInfo { seen_at: pocket.Moment { ns: 0 }, battery: .Some(50), free_mb: .Some(1), total_mb: .Some(2), firmware: .Some("1.8.9"), usb: .Some(false) }
+        let prefs = Prefs { delete_after: true, device: .Some(device) }
+        prefs.save(path)?
+        assert load_prefs(path) == prefs
+        assert std.sys.Fs.read_text(path)? == "{\n  \"delete_after\": true,\n  \"device\": {\n    \"seen_at\": \"1970-01-01T00:00:00Z\",\n    \"battery\": 50,\n    \"free_mb\": 1,\n    \"total_mb\": 2,\n    \"firmware\": \"1.8.9\",\n    \"usb\": false,\n    \"mode\": null,\n    \"state\": null\n  }\n}"
+
+        std.sys.Fs.write(path, std.bytes.of_str("{ not json"))?
+        assert load_prefs(path) == Prefs {}
+        std.sys.Fs.write(path, std.bytes.of_str("{\"delete_after\": true}"))?
+        assert load_prefs(path) == Prefs { delete_after: true }
+        std.sys.Fs.write(path, std.bytes.of_str("{\"delete_after\": true, \"device\": {\"seen_at\": \"2026-12-07T17:00:00Z\", \"battery\": 64, \"free_mb\": 1, \"total_mb\": 2, \"firmware\": \"1.8.9\", \"recordings\": 3}}"))?
+        let read = load_prefs(path)
+        assert read.delete_after && (read.device.get()?).battery == .Some(64)
+    }
+}

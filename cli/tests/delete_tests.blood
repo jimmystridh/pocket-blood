@@ -1,0 +1,87 @@
+/// `delete`.
+namespace pocket_cli
+
+test "delete one recording after asking" {
+    provide { TestMachine, pocket.Radio.Sim(two_recordings()), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        let declined = home.run_answering(["delete", "--date", DATE, "--timestamp", NAME], [.No])
+        assert declined.code == 1 && pocket.SimDevice.recording_ids().len() == 2 && pocket.SimDevice.commands().is_empty()
+        let _ = Bench.asked()
+
+        let run = home.run_answering(["delete", "--date", DATE, "--timestamp", NAME], [.Yes])
+        let asked = Bench.asked()
+        assert run.code == 0 && asked.len() == 1 && asked[0].contains("$DATE/$NAME") && run.text().contains("Deleted")
+        assert pocket.SimDevice.recording_ids() == ["$LATER_DATE/$LATER"]
+    }
+}
+
+test "delete refuses what is not there and arguments that do not go together" {
+    provide { TestMachine, pocket.Radio.Sim(two_recordings()), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        assert home.run(["delete"]).code == 2
+        assert home.run(["delete", "--date", DATE]).code == 2
+        assert home.run(["delete", "--downloaded", "--date", DATE, "--timestamp", NAME]).code == 2
+        assert home.run(["delete", "--since", DATE, "--date", DATE, "--timestamp", NAME]).code == 2
+        let unsafe_name = home.run(["delete", "--date", "a/b", "--timestamp", NAME, "--yes"])
+        assert unsafe_name.code == 1 && unsafe_name.err.contains("plain identifiers") && pocket.SimDevice.commands().is_empty()
+
+        let missing = home.run(["delete", "--date", DATE, "--timestamp", OTHER, "--yes"])
+        assert missing.code == 1 && missing.text().contains("not on the device") && pocket.SimDevice.recording_ids().len() == 2
+    }
+}
+
+test "delete --downloaded keeps everything without a verified copy" {
+    provide { TestMachine, pocket.Radio.Sim(two_recordings()), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        let nothing = home.run(["delete", "--downloaded"])
+        assert nothing.code == 0 && nothing.err.contains("Nothing to delete.") && Bench.asked().is_empty()
+
+        assert home.run(["download", "--date", DATE, "--timestamp", NAME]).code == 0
+        let declined = home.run_answering(["delete", "--downloaded"], [.No])
+        assert declined.code == 1 && Bench.asked().len() == 1 && commands_with("APP&D&").is_empty()
+
+        let run = home.run_answering(["delete", "--downloaded", "--json"], [.Yes])
+        assert Bench.asked()[0].contains("Delete these 1 recording(s)")
+        assert run.code == 0 && run.err.contains("keeping $LATER_DATE/$LATER") && values_of(run.out, "deleted") == ["1"]
+        assert pocket.SimDevice.recording_ids() == ["$LATER_DATE/$LATER"]
+    }
+}
+
+test "delete --downloaded keeps a recording that grew" {
+    provide { TestMachine } {
+        let home = paired_home("/home/me")?
+        provide { pocket.Radio.Sim(one_recording(2)), pocket.Gatt.Sim } { assert home.run(["download-all"]).code == 0 }
+        provide { pocket.Radio.Sim(one_recording(4)), pocket.Gatt.Sim } {
+            let run = home.run(["delete", "--downloaded", "--yes"])
+            assert run.code == 0 && run.err.contains("keeping") && pocket.SimDevice.recording_ids().len() == 1
+        }
+    }
+}
+
+test "a delete the device ignores or cannot confirm fails the run" {
+    provide { TestMachine, pocket.Radio.Sim(two_recordings()), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        assert home.run(["download", "--date", DATE, "--timestamp", NAME]).code == 0
+        pocket.SimDevice.set_faults(pocket.Faults { ignored_deletes: 1 })
+        let ignored = home.run(["delete", "--date", DATE, "--timestamp", NAME, "--yes"])
+        assert ignored.code == 1 && ignored.text().contains("still on the device")
+        pocket.SimDevice.set_faults(pocket.Faults { complete_listings_first: 1, truncated_listings: 100 })
+        let unconfirmed = home.run(["delete", "--date", DATE, "--timestamp", NAME, "--yes"])
+        assert unconfirmed.code == 1 && unconfirmed.err.contains("could not confirm that")
+    }
+}
+
+test "a pass that cannot confirm counts nothing as deleted, and one that cannot connect says what to do" {
+    provide { TestMachine, pocket.Radio.Sim(one_recording(3)), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        assert home.run(["download-all"]).code == 0
+        pocket.SimDevice.set_faults(pocket.Faults { failed_connects: 10 })
+        let away = home.run(["delete", "--downloaded", "--yes"])
+        assert away.code == 1 && away.err.contains("pocket delete --downloaded") && pocket.SimDevice.recording_ids().len() == 1
+
+        // One listing to find what is downloaded, one to check before deleting.
+        pocket.SimDevice.set_faults(pocket.Faults { complete_listings_first: 2, truncated_listings: 100 })
+        let run = home.run(["delete", "--downloaded", "--yes"])
+        assert run.code == 1 && run.err.contains("could not confirm that") && run.text().contains("0 of 1 recording(s) deleted")
+    }
+}

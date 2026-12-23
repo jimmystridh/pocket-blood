@@ -1,0 +1,41 @@
+/// The live copy's file.
+namespace pocket
+
+test "a name that leads out of the folder is not written" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        std.sys.Fs.make_dir_all("/d")?
+        std.sys.Fs.write("/d/outside.mp3", std.bytes.of_str("precious"))?
+        let copy = live_copies("/d/live")
+        assert copy.open("../outside", false) is .None
+        copy.write(std.bytes.of_str("audio"))
+        assert std.sys.Fs.read_text("/d/outside.mp3")? == "precious"
+    }
+}
+
+test "a copy is written, continued and removed" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let copy = live_copies("/d/live")
+        let path = copy.open("PH261207223429", false).get()?
+        assert path == "/d/live/PH261207223429.mp3"
+        copy.write(std.bytes.of_str("abc"))
+        copy.close()
+        copy.write(std.bytes.of_str("ignored once closed"))
+        let _ = copy.open("PH261207223429", true)
+        assert copy.len == 3
+        copy.write(std.bytes.of_str("def"))
+        copy.close()
+        assert std.sys.Fs.read_text(path)? == "abcdef"
+        let _ = copy.open("PH261207223429", false)
+        copy.close()
+        assert std.sys.Fs.read_text(path)? == ""
+        copy.write(std.bytes.of_str("x"))
+        remove_live_copy("/d/live", "PH261207223429")
+        assert !file_exists(path)
+        remove_live_copy("/d/live", "PH261207223429")
+        let next = copy.open("20261207223559", false).get()?
+        for n in 1..5 {
+            copy.write(std.bytes.of_str("frame"))
+            assert std.sys.Fs.read(next)?.len() == n * 5
+        }
+    }
+}

@@ -1,0 +1,77 @@
+/// Writing files so that a crash leaves the old one or the new one, never half of either.
+namespace pocket
+
+/// Writes `data` to `path`, created or emptied first, and waits until it is on disk.
+pub fn write_synced(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } { write_through(path, .Truncate, data)? }
+
+priv fn write_through(path: str, how: std.sys.OpenHow, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, how)?
+    try {
+        std.sys.Fs.write_all(fd, data)?
+        std.sys.Fs.sync(fd, .Stable)?
+    } catch { e => {
+        close_quietly(move fd)
+        fail e
+    } }
+    std.sys.Fs.close(move fd)?
+}
+
+pub fn close_quietly(move fd: std.os.Fd) needs { std.sys.Fs } { std.sys.Fs.close(move fd) catch { _ => {} } }
+
+pub fn remove_quietly(path: str) needs { std.sys.Fs } { std.sys.Fs.remove(path) catch { _ => {} } }
+
+pub fn file_exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) catch { _ => false } }
+
+/// Writes `path` through a `.part` file, so that it is never seen half-written.
+pub fn write_whole(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let partial = "$path.part"
+    try {
+        write_synced(partial, data)?
+        std.sys.Fs.rename(partial, path)?
+    } catch { e => {
+        remove_quietly(partial)
+        fail e
+    } }
+}
+
+/// Writes `data` to `path` through a temporary file of its own in the same folder.
+pub fn write_atomically(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(path)
+    let folder = parent_folder(path)
+    let temporary = std.path.join(folder, ".${file_name(path)}.$pid.$nonce.tmp")
+    try {
+        write_through(temporary, .CreateNew, data)?
+        std.sys.Fs.rename(temporary, path)?
+    } catch { e => {
+        remove_quietly(temporary)
+        fail e
+    } }
+}
+
+/// Makes a rename in `path`'s folder durable, where the file system allows.
+pub fn sync_folder_of(path: str) needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(parent_folder(path), .Read) catch { _ => return }
+    std.sys.Fs.sync(fd, .Stable) catch { _ => {} }
+    close_quietly(move fd)
+}
+
+/// The folder `path` is in: `.` for a bare file name.
+pub fn parent_folder(path: str) -> str {
+    let folder = std.path.parent(path) catch { NotFound { .. } => "." }
+    if folder.len() == 0 { "." } else { folder }
+}
+
+/// The last component of `path`.
+pub fn file_name(path: str) -> str {
+    let from = path.len()
+    while from > 0 && path.byte(from - 1) != '/' { from -= 1 }
+    path[from..].clone()
+}
+
+/// `path`'s file name without its last extension.
+pub fn file_stem(path: str) -> str {
+    let name = file_name(path)
+    let at = name.len()
+    while at > 1 && name.byte(at - 1) != '.' { at -= 1 }
+    if at <= 1 { name } else { name[0..at - 1].clone() }
+}

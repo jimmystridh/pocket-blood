@@ -1,0 +1,23 @@
+/// The app's own login item, through `SMAppService`: only an app bundle can be one, and only on macOS
+/// 13 or later.
+namespace pocket_tray
+
+priv fn service_class() -> Option<objc.ObjcClass> needs { Kit } { if is_in_bundle() { Kit.class_named(std.ffi.cstr_static("SMAppService")) } else { .None } }
+
+priv fn read_login_item() -> LoginItem needs { Kit } {
+    let .Some(class) = service_class() else { return .Unavailable }
+    login_item_of(Kit.login_status(Kit.login_service(class)))
+}
+
+/// Makes the app open at login, or stops it; says what is so afterwards. When macOS wants the user's
+/// approval first, opens Login Items in System Settings.
+priv fn change_login_item(on: bool) -> LoginItem needs { Kit, std.Log } {
+    let .Some(class) = service_class() else { return .Unavailable }
+    let service = Kit.login_service(class)
+    let error: Option<Obj> = .None
+    let done = if on { Kit.register_login(service, mut error) } else { Kit.unregister_login(service, mut error) }
+    if !done { std.Log.warn("could not turn the login item ${on_or_off(on)}: ${if error is .Some(e) { read_ns(.Some(Kit.describe(e))) } else { "no reason given" }}") }
+    let now = read_login_item()
+    if on && now is .NeedsApproval { Kit.open_login_settings(class) }
+    now
+}

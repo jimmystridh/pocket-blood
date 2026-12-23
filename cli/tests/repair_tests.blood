@@ -1,0 +1,23 @@
+/// `repair`.
+namespace pocket_cli
+
+test "repairs files and folders" {
+    provide { TestMachine, pocket.Radio.Sim(one_recording(2)), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        let clean = recorded(NAME)
+        std.sys.Fs.make_dir_all("/old/a")?
+        std.sys.Fs.write("/old/a/broken.mp3", with_duplicates(clean))?
+        std.sys.Fs.write("/old/fine.mp3", clean)?
+
+        let dry = home.run(["repair", "--dry-run", "/old"])
+        assert dry.code == 0 && dry.out.contains("would remove 1 duplicates (192 bytes)") && dry.out.contains("Would fix 1 file(s); 1 had nothing to fix.")
+        assert file_bytes("/old/a/broken.mp3") != clean
+
+        let run = home.run(["repair", "/old"])
+        assert run.code == 0 && run.out.contains("Fixed 1 file(s)")
+        assert file_bytes("/old/a/broken.mp3") == clean && pocket.file_exists("/old/a/broken.mp3.orig")
+
+        let missing = home.run(["repair", "/no/such/file.mp3"])
+        assert missing.code == 1 && missing.err.contains("does not exist")
+    }
+}

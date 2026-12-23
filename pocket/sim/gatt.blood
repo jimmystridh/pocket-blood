@@ -1,0 +1,70 @@
+/// Raw GATT access to the simulated device, laid out like firmware 1.8's.
+namespace pocket
+
+priv const UUID_GENERIC_ACCESS: str = "00001800-0000-1000-8000-00805f9b34fb"
+pub const UUID_DEVICE_NAME: str = "00002a00-0000-1000-8000-00805f9b34fb"
+
+priv fn sim_characteristic(uuid: str, properties: GattProperties) -> Characteristic { Characteristic { uuid: uuid.clone(), properties } }
+
+/// The services a 1.8 device shows.
+priv fn sim_services() -> Vec<GattService> {
+    let read = GattProperties { read: true }
+    let notify = GattProperties { notify: true }
+    let write = GattProperties { write: true }
+    [
+        GattService { uuid: UUID_GENERIC_ACCESS, characteristics: [sim_characteristic(UUID_DEVICE_NAME, read)] },
+        GattService { uuid: UUID_BATTERY_SERVICE, characteristics: [sim_characteristic(UUID_BATTERY_LEVEL, GattProperties { read: true, notify: true })] },
+        GattService {
+            uuid: UUID_POCKET_SERVICE,
+            characteristics: [
+                sim_characteristic(UUID_AUDIO, notify),
+                sim_characteristic(UUID_APP_COMMAND, write),
+                sim_characteristic(UUID_COMMAND, GattProperties { write_without_response: true, notify: true }),
+            ],
+        },
+        GattService { uuid: UUID_UART_SERVICE, characteristics: [sim_characteristic(UUID_UART_TX, write), sim_characteristic(UUID_UART_RX, notify)] },
+    ]
+}
+
+priv fn sim_wait_for(link: LinkId, deadline: u64) -> GattWait needs { Radio } {
+    match Radio.next_event(link, deadline) {
+        .Some(arrival) => {
+            let Arrival { at, event } = move arrival
+            match move event {
+                .Reply { text } => .Arrived { at, notification: GattNotification { characteristic: UUID_COMMAND, data: std.bytes.of_str(text) } }
+                .Audio { bytes } => .Arrived { at, notification: GattNotification { characteristic: UUID_AUDIO, data: move bytes } }
+                .Disconnected => .Disconnected
+            }
+        }
+        .None => .Nothing
+    }
+}
+
+/// Raw GATT access to the device of [[Radio.Sim]].
+pub layer Gatt.Sim: Gatt needs { Radio, SimDevice } {
+    fn open_gatt(address: str, timeout: u64) -> LinkId fails { Error } { Radio.connect(address, timeout)? }
+    fn services(_link: LinkId) -> Vec<GattService> { sim_services() }
+    fn read_value(_link: LinkId, characteristic: str) -> Vec<u8> fails { Error } {
+        if characteristic == UUID_DEVICE_NAME { std.bytes.of_str(SimDevice.device_name()) }
+        else if characteristic == UUID_BATTERY_LEVEL { [SimDevice.battery()] }
+        else { fail link_error("not readable") }
+    }
+    fn write_value(link: LinkId, characteristic: str, data: Vec<u8>, _with_response: bool) fails { Error } {
+        if characteristic == UUID_COMMAND || characteristic == UUID_APP_COMMAND { Radio.write_command(link, std.text.from_utf8_lossy(data))? }
+    }
+    fn subscribe(link: LinkId, characteristic: str) fails { Error } {
+        if characteristic == UUID_AUDIO { Radio.set_audio_subscription(link, true)? }
+        else if characteristic == UUID_UART_RX {
+            // As on firmware 1.8.
+            SimDevice.drop_link()
+            fail link_error("the device dropped the connection")
+        }
+    }
+    fn next_notification(link: LinkId, deadline: u64) -> GattWait {
+        let waiting = sim_wait_for(link, 0)
+        if !(waiting is .Nothing) { return waiting }
+        if !SimDevice.is_connected() { return .Disconnected }
+        sim_wait_for(link, deadline)
+    }
+    fn close_gatt(link: LinkId) fails { Error } { Radio.disconnect(link)? }
+}

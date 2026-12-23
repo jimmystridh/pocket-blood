@@ -1,0 +1,7 @@
+/// `pocket`, the command line for the Pocket AI voice recorder, built on the `pocket` library.
+Package {
+    name: "pocket_cli"
+    entry: "pocket_cli.main"
+    deps: [Dep { name: "pocket", allow_ffi: true }, Dep { name: "pocket_ble", allow_ffi: true }, Dep { name: "toml" }]
+    ffi: Ffi {}
+}

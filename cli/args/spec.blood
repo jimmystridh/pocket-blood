@@ -1,0 +1,171 @@
+/// The shape of a command line: commands, their options and arguments, and the relations between
+/// them. The parser, the help pages and the completion scripts all read it.
+///
+/// It follows clap, which the first `pocket` was written with, so that help, errors and completions
+/// stay as they were.
+namespace pocket_cli
+
+/// What an option or argument takes.
+pub enum Takes {
+    /// Nothing: a switch, given once.
+    Switch
+    /// Nothing: a switch that counts how often it is given.
+    Count
+    /// Nothing: `--help`.
+    Help
+    /// Nothing: `--version`.
+    Version
+    Text
+    Path
+    Decimal
+    /// A whole number up to `highest`.
+    Whole { highest: u64 }
+    Ipv4
+    OneOf { values: Vec<str> }
+}
+
+/// An option (with a `long` name) or a positional argument (without).
+pub struct ArgSpec {
+    pub id: str,
+    pub takes: Takes = .Text
+    pub long: str = ""
+    pub short: str = ""
+    /// The value's name in help; the id in capitals if empty.
+    pub value_name: str = ""
+    pub help: str = ""
+    /// The value it has when not given, as help shows it.
+    pub default: str = ""
+    pub required: bool = false
+    /// Takes one value or more.
+    pub repeated: bool = false
+    /// Every command below takes it too.
+    pub global: bool = false
+    pub needs_also: Vec<str> = []
+    pub conflicts: Vec<str> = []
+    /// Required unless this one is given.
+    pub required_unless: str = ""
+    /// The options it belongs with; all of a command's own ones if none has a group.
+    pub group: str = ""
+    /// Where it stands among the options in help.
+    pub order: u64 = 0
+}
+
+/// A command, with those below it.
+pub struct CommandSpec {
+    pub name: str
+    /// Another name it answers to.
+    pub alias: str = ""
+    pub about: str = ""
+    /// What `--help` says instead of `about`, if there is more to say.
+    pub long_about: str = ""
+    pub args: Vec<ArgSpec> = []
+    pub commands: Vec<CommandSpec> = []
+    pub needs_command: bool = false
+    /// Its name with those of the commands above it.
+    pub path: str = ""
+}
+
+pub fn ArgSpec.is_positional(a: ArgSpec) -> bool { a.long.len() == 0 }
+
+pub fn ArgSpec.takes_value(a: ArgSpec) -> bool { !(a.takes is .Switch | .Count | .Help | .Version) }
+
+pub fn ArgSpec.possible_values(a: ArgSpec) -> Vec<str> { if a.takes is .OneOf(values) { values.clone() } else { [] } }
+
+/// The option or argument as usage lines show it: `--timeout <TIMEOUT>`, `[MODE]`.
+pub fn ArgSpec.shown(a: ArgSpec) -> str { a.shown_as(a.required) }
+
+/// As [[ArgSpec.shown]], with a positional argument written as required or not.
+pub fn ArgSpec.shown_as(a: ArgSpec, required: bool) -> str {
+    if a.is_positional() { return a.value_shown(required) }
+    "--${a.long}${a.suffix()}"
+}
+
+/// What follows the option's name.
+pub fn ArgSpec.suffix(a: ArgSpec) -> str {
+    if a.is_positional() { return a.value_shown(a.required) }
+    if a.takes_value() { return " <${a.value_name}>" }
+    if a.takes is .Count { "..." } else { "" }
+}
+
+priv fn ArgSpec.value_shown(a: ArgSpec, required: bool) -> str {
+    let name = if required { "<${a.value_name}>" } else { "[${a.value_name}]" }
+    if a.repeated { "$name..." } else { name }
+}
+
+/// The names a command answers to.
+pub fn CommandSpec.names(c: CommandSpec) -> Vec<str> {
+    let names: Vec<str> = [c.name.clone()]
+    if c.alias.len() > 0 { names.push(c.alias.clone()) }
+    names
+}
+
+pub fn CommandSpec.find_command(c: CommandSpec, name: str) -> Option<u64> { c.commands.find_index { sub => sub.name == name || (sub.alias.len() > 0 && sub.alias == name) } }
+
+pub fn CommandSpec.find_arg(c: CommandSpec, id: str) -> Option<u64> { c.args.find_index { a => a.id == id } }
+
+pub fn CommandSpec.positionals(c: CommandSpec) -> Vec<ArgSpec> { c.args.filter { a => a.is_positional() } }
+
+/// The options that take a value.
+pub fn CommandSpec.valued(c: CommandSpec) -> Vec<ArgSpec> { c.args.filter { a => !a.is_positional() && a.takes_value() } }
+
+/// The options that take none.
+pub fn CommandSpec.switches(c: CommandSpec) -> Vec<ArgSpec> { c.args.filter { a => !a.is_positional() && !a.takes_value() } }
+
+pub const HELP_ABOUT: str = "Print this message or the help of the given subcommand(s)"
+priv const LAST: u64 = 999
+
+/// Fills in what follows from the rest of the table: paths, value names, the options inherited from
+/// above, `--help`, and `help` where there are commands to ask about.
+pub fn CommandSpec.finish(move c: CommandSpec) -> CommandSpec {
+    let above: Vec<ArgSpec> = []
+    c.args.push(ArgSpec { id: "version", long: "version", short: "V", takes: .Version, help: "Print version", order: LAST })
+    finish_below(move c, "", above)
+}
+
+priv fn finish_below(move c: CommandSpec, above_path: str, inherited: Vec<ArgSpec>) -> CommandSpec {
+    c.path = if above_path.len() == 0 { c.name.clone() } else { "$above_path ${c.name}" }
+    let options: u64 = 0
+    let one_group = c.args.find_index { a => a.group.len() > 0 } is .None
+    for a in mut c.args {
+        if one_group && a.order != LAST { a.group = "own" }
+        if a.value_name.len() == 0 { a.value_name = capitals(a.id) }
+        if a.is_positional() || a.order == LAST { continue }
+        a.order = options
+        options += 1
+    }
+    for a in inherited { if c.find_arg(a.id) is .None { c.args.push(ArgSpec { group: "", ..a.clone() }) } }
+    let help = if c.long_about.len() > 0 { "Print help (see more with '--help')" } else { "Print help" }
+    let own_version = c.args.find_index { a => a.takes is .Version }
+    let help_flag = ArgSpec { id: "help", long: "help", short: "h", takes: .Help, help, order: LAST }
+    c.args.push(move help_flag)
+    if own_version is .Some(at) {
+        let version = c.args[at].clone()
+        c.args.retain { a => !(a.takes is .Version) }
+        c.args.push(move version)
+    }
+    let passed_on = c.args.filter { a => a.global }
+    let path = c.path.clone()
+    let below: Vec<CommandSpec> = []
+    for sub in move c.commands { below.push(finish_below(move sub, path, passed_on)) }
+    if below.len() > 0 { below.push(help_command(path)) }
+    c.commands = move below
+    c
+}
+
+priv fn help_command(above_path: str) -> CommandSpec {
+    CommandSpec {
+        name: "help"
+        about: HELP_ABOUT
+        path: "$above_path help"
+        args: [ArgSpec { id: "subcommand", value_name: "COMMAND", repeated: true, help: "Print help for the subcommand(s)" }]
+    }
+}
+
+priv fn capitals(id: str) -> str {
+    let out = ""
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        out.push_byte(if b >= 'a' && b <= 'z' { b - 32 } else if b == '-' { '_' } else { b })
+    }
+    out
+}

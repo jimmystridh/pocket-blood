@@ -1,0 +1,154 @@
+/// Downloading one recording over Bluetooth, retried and checked.
+///
+/// [[fetch]] is the port of upstream's `download_checked`: every attempt gets a connection of its
+/// own, so a dropped link costs one attempt instead of the whole run, and a partial transfer is
+/// never returned.
+namespace pocket
+
+/// How [[fetch]] retries.
+pub struct FetchOptions {
+    /// Attempts in all, each over a new connection.
+    pub attempts: u32 = 3
+    /// The pause before each attempt after the first.
+    pub retry_delay: u64 = 3_000_000_000
+    /// Timings for each connection.
+    pub timing: Timing = Timing {}
+}
+
+/// A downloaded recording.
+pub struct Fetched {
+    /// The MP3 data, starting at the first frame.
+    pub data: Vec<u8>
+    /// The device announced a size and exactly that many bytes arrived. Only a verified download may
+    /// later justify deleting the recording from the device.
+    pub verified: bool
+    /// Attempts it took.
+    pub attempts: u32
+}
+
+/// Why an attempt's data was not kept.
+pub enum Rejection {
+    /// The device did not answer the session key.
+    NoAnswer
+    /// Nothing arrived.
+    NoData
+    /// The link dropped mid-transfer.
+    LinkLost { received: u64 }
+    /// Fewer bytes arrived than the device announced: the transfer stalled.
+    Incomplete { received: u64, announced: u64 }
+    /// Much less audio arrived than the listed duration implies.
+    Short { bytes: u64, expected: u64 }
+    /// The device did not announce a size, so nothing could be checked. The data is kept in case no
+    /// later attempt does better.
+    Unannounced
+    /// The attempt failed outright.
+    Failed { error: Error }
+}
+
+impl Show for Rejection {
+    fn show(r: Self, mut s: str) {
+        match r {
+            .NoAnswer => s.push("the device did not answer the session key")
+            .NoData => s.push("no data received")
+            .LinkLost { received } => s.push("the connection dropped after $received bytes")
+            .Incomplete { received, announced } => s.push("incomplete transfer: $received of $announced bytes")
+            .Short { bytes, expected } => s.push("short transfer: $bytes bytes (expected about $expected)")
+            .Unannounced => s.push("the device did not announce the size; nothing to check the transfer against")
+            .Failed { error } => error.show(mut s)
+        }
+    }
+}
+
+/// What [[fetch]] reports while it works.
+pub enum FetchEvent {
+    /// An attempt is starting: its number, from 1, and attempts in all.
+    Attempt { attempt: u32, of: u32 }
+    /// Data arrived.
+    Progress { progress: TransferProgress }
+    /// An attempt's data was not kept.
+    Rejected { attempt: u32, reason: Rejection }
+}
+
+/// The verdict on one transfer.
+pub enum Verdict {
+    Keep { data: Vec<u8>, verified: bool }
+    Unannounced { data: Vec<u8> }
+    Reject { reason: Rejection }
+}
+
+/// Downloads `recording`, retrying as upstream does.
+///
+/// An attempt is retried when the link drops, the transfer stalls short of the announced size, much
+/// less audio arrives than the listing implies, or the device announces no size. If every attempt
+/// lacks an announced size, the last data comes back unverified. A refused session key ends it at
+/// once: the device will not change its mind.
+pub fn fetch(address: str, key: SessionKey, recording: Recording, options: FetchOptions, on_event: FetchEvent -> ()) -> Fetched needs { Radio, std.sys.Clock, std.Log } fails { Error } {
+    let attempts = std.num.max<u32>(options.attempts, 1)
+    let unverified: Option<Vec<u8>> = .None
+    let last = ""
+    for attempt in 1..attempts + 1 {
+        if attempt > 1 { pause(options.retry_delay) }
+        on_event(.Attempt { attempt, of: attempts })
+        let verdict = attempt_once(address, key, recording, options, on_event) catch {
+            Error.KeyRejected => fail .KeyRejected
+            e => Verdict.Reject { reason: .Failed { error: e } }
+        }
+        let reason: Rejection = match move verdict {
+            .Keep { data, verified } => return Fetched { data: move data, verified, attempts: attempt }
+            .Unannounced { data } => {
+                unverified = .Some(move data)
+                .Unannounced
+            }
+            .Reject { reason } => move reason
+        }
+        std.Log.info("download attempt $attempt of $attempts of ${recording.id} not kept: $reason")
+        last = "$reason"
+        on_event(.Rejected { attempt, reason: move reason })
+    }
+    if unverified is .Some(data) { return Fetched { data: move data, verified: false, attempts } }
+    fail .DownloadFailed { recording: "${recording.id}", attempts, reason: move last }
+}
+
+priv fn attempt_once(address: str, key: SessionKey, recording: Recording, options: FetchOptions, on_event: FetchEvent -> ()) -> Verdict needs { Radio, std.sys.Clock, std.Log } fails { Error } {
+    let connection = Connection.open(address, options.timing)?
+    match move connection.login(key)? {
+        .Accepted { pocket } => {
+            let transfer = pocket.download_ble(recording.id) { progress => on_event(.Progress { progress }) } catch { e => {
+                pocket.close()
+                fail e
+            } }
+            pocket.close()
+            judge(move transfer, recording)
+        }
+        .Rejected => fail .KeyRejected
+        .NoAnswer { connection: unanswered } => {
+            unanswered.close()
+            .Reject { reason: .NoAnswer }
+        }
+    }
+}
+
+/// Decides what to make of a transfer, in upstream's order.
+pub fn judge(move transfer: BleTransfer, recording: Recording) -> Verdict {
+    if transfer.data.len() == 0 { return .Reject { reason: .NoData } }
+    if transfer.link_lost { return .Reject { reason: .LinkLost { received: transfer.received } } }
+    let announced = transfer.announced ?? 0
+    if transfer.received < announced { return .Reject { reason: .Incomplete { received: transfer.received, announced } } }
+    // Checked against the raw transfer, before the trim.
+    let verified = transfer.is_verified()
+    let BleTransfer { data: raw, .. } = move transfer
+    let data = trim_to_sync_word(move raw)
+    if is_short(data.len(), recording) { return .Reject { reason: .Short { bytes: data.len(), expected: recording.estimated_bytes() } } }
+    if announced == 0 { .Unannounced { data: move data } } else { .Keep { data: move data, verified } }
+}
+
+/// True if `bytes` are less than half of what the listed duration implies.
+pub fn is_short(bytes: u64, recording: Recording) -> bool { recording.duration_s > 0 && bytes * 2 < recording.estimated_bytes() }
+
+/// Drops anything before the first MP3 sync word.
+pub fn trim_to_sync_word(move data: Vec<u8>) -> Vec<u8> {
+    for at in 0..data.len().saturating_sub(1) {
+        if data[at] == MP3_SYNC_WORD[0] && data[at + 1] == MP3_SYNC_WORD[1] { return if at == 0 { move data } else { data[at..].to_vec() } }
+    }
+    data
+}

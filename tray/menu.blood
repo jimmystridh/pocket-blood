@@ -1,0 +1,350 @@
+/// The words in the menu and what it lets you do, from a [[Snapshot]].
+namespace pocket_tray
+
+/// Seconds of audio waiting on the Pocket from which WiFi is offered in a notification: an hour takes
+/// Bluetooth over five minutes.
+priv const BIG_S: u64 = 3600
+/// Bytes per second over Bluetooth and over WiFi, as measured on firmware 1.8 with a Mac.
+priv const BLUETOOTH_RATE: u64 = 44_000
+priv const WIFI_RATE: u64 = 800_000
+/// Seconds it takes to move this Mac onto the Pocket's network and back.
+priv const WIFI_SWITCH_S: u64 = 35
+
+/// Everything the menu shows.
+@derive(Eq, Show)
+pub struct Snapshot {
+    /// What the agent knows.
+    pub status: pocket.AgentStatus = pocket.AgentStatus {}
+    /// The device as last seen in an earlier run, until the agent sees it.
+    pub remembered: Option<pocket.DeviceInfo> = .None
+    /// What came in recently.
+    pub history: Vec<Entry> = []
+    /// Why the agent is not running, if it is not.
+    pub problem: Option<str> = .None
+    /// There is a recordings folder.
+    pub has_folder: bool = true
+    /// The delete-after choice, until an agent runs that knows it.
+    pub delete_after: bool = false
+    pub login: LoginItem = .Unavailable
+}
+
+/// Whose clock the days and times are on.
+@derive(Copy, Eq)
+pub enum Zone { Machine, East { seconds: i64 } }
+
+priv fn Zone.civil(z: Zone, at: pocket.Moment) -> std.time.DateTime needs { std.sys.Clock } {
+    match z {
+        .East { seconds } => std.time.at_offset(at.timestamp(), seconds)
+        .Machine => std.time.local(at.timestamp()) catch { _ => std.time.utc(at.timestamp()) }
+    }
+}
+
+/// The device as last seen, in this run or before.
+pub fn Snapshot.device(s: Snapshot) -> Option<pocket.DeviceInfo> { if s.status.device is .Some(_) { s.status.device.clone() } else { s.remembered.clone() } }
+
+pub fn Snapshot.is_connected(s: Snapshot) -> bool { s.status.link is .Connected { .. } }
+
+priv fn Snapshot.battery(s: Snapshot) -> Option<u8> { if s.device() is .Some(device) { device.battery } else { .None } }
+
+/// Whether USB mass storage is on, as last reported.
+pub fn Snapshot.is_usb_on(s: Snapshot) -> bool { if s.device() is .Some(device) { device.usb ?? false } else { false } }
+
+/// The recordings on the Pocket not downloaded yet.
+priv fn waiting_recordings(status: pocket.AgentStatus) -> Vec<pocket.Recording> {
+    let .Some(listed) = status.on_device else { return [] }
+    [item.recording.clone() for item in listed if !item.downloaded]
+}
+
+/// What waits on the Pocket and can be downloaded over WiFi now.
+priv fn waiting_for_wifi(status: pocket.AgentStatus) -> Vec<pocket.Recording> {
+    let .Some(device) = status.device else { return [] }
+    let .Some(firmware) = device.firmware else { return [] }
+    if !(status.link is .Connected { .. }) || status.recording is .Some(_) || !pocket.Firmware.new(firmware).wifi_transfer_known() { return [] }
+    waiting_recordings(status)
+}
+
+priv fn bytes_of(recordings: Vec<pocket.Recording>) -> u64 {
+    let total: u64 = 0
+    for r in recordings { total += r.estimated_bytes() }
+    total
+}
+
+/// `about 2 min`, never less than one.
+priv fn about_minutes(seconds: u64) -> str { "about ${std.num.max<u64>((seconds + 30) / 60, 1)} min" }
+
+priv fn wifi_minutes(recordings: Vec<pocket.Recording>) -> str { about_minutes(WIFI_SWITCH_S + bytes_of(recordings) / WIFI_RATE) }
+
+/// The WiFi item's text, and whether it can be clicked.
+pub fn wifi_line(status: pocket.AgentStatus) -> (str, bool) {
+    let waiting = waiting_for_wifi(status)
+    if waiting.is_empty() { return ("Download over WiFi", false) }
+    ("Download ${waiting.len()} over WiFi (${wifi_minutes(waiting)} offline)", true)
+}
+
+/// An offer to download over WiFi what would take Bluetooth long.
+@derive(Eq, Show)
+pub struct WifiOffer {
+    pub title: str
+    pub body: str
+    /// The recordings it is about.
+    pub names: Vec<str>
+}
+
+pub fn wifi_offer(status: pocket.AgentStatus) -> Option<WifiOffer> {
+    let waiting = waiting_for_wifi(status)
+    let seconds: u64 = 0
+    for r in waiting { seconds += r.duration_s.to_u64() }
+    if seconds < BIG_S { return .None }
+    let audio = clock_time(std.num.min<u64>(seconds, std.u32.MAX.to_u64()).to_u32())
+    .Some(WifiOffer {
+        title: if waiting.len() == 1 { "A long recording is on the Pocket ($audio)" } else { "${waiting.len()} recordings are on the Pocket ($audio)" },
+        body: "Click to download over WiFi: ${wifi_minutes(waiting)}, with this Mac offline meanwhile. Otherwise Bluetooth takes ${about_minutes(bytes_of(waiting) / BLUETOOTH_RATE)}.",
+        names: [r.id.name.clone() for r in waiting],
+    })
+}
+
+/// The icon for what is known.
+pub fn face_of(s: Snapshot) -> Face {
+    let look: Look = match s.status.recording {
+        .Some(recording) => if recording.paused { .Paused } else { .Recording }
+        .None => if s.is_connected() { .Idle } else { .Offline }
+    }
+    Face { level: s.battery(), look }
+}
+
+/// The text beside the icon: the recording's time.
+pub fn title_line(s: Snapshot, now: pocket.Moment) -> Option<str> {
+    let .Some(recording) = s.status.recording else { return .None }
+    let time = clock_time(recording.elapsed_at(now))
+    .Some(if recording.paused { "❚❚ $time" } else { time })
+}
+
+/// The menu's first line.
+pub fn headline(s: Snapshot, now: pocket.Moment) -> str {
+    if s.problem is .Some(problem) { return "Pocket: ${shortened(problem, 60)}" }
+    if s.status.recording is .Some(recording) {
+        let time = clock_time(recording.elapsed_at(now))
+        return if recording.paused { "Paused at $time" } else { "Recording $time" }
+    }
+    if s.status.work.is_over_wifi() { return "Pocket: downloading over its WiFi" }
+    match s.status.link {
+        .Starting | .Connecting => "Pocket: connecting..."
+        .Connected { .. } => "Pocket: connected"
+        .Searching { .. } => "Pocket: not in range"
+        .Released => "Pocket: disconnected, the phone app can connect"
+        .KeyRefused => "Pocket: the session key was refused"
+        .Busy { holder } => "Pocket: in use by ${shortened(holder, 40)}"
+        .Unavailable { reason } => "Pocket: ${shortened(reason, 60)}"
+    }
+}
+
+/// The recording under way: its name and mode, and its live copy.
+pub fn recording_lines(s: Snapshot) -> Option<(str, str)> {
+    let .Some(recording) = s.status.recording else { return .None }
+    let mode: Option<pocket.Mode> = if s.device() is .Some(device) { device.mode.clone() } else { .None }
+    let suffix = match mode {
+        .Some(.Call) => ", call"
+        .Some(.Conversation) => ", conversation"
+        _ => ""
+    }
+    let live = if recording.live_bytes == 0 { "Live copy: nothing yet" } else { "Live copy: ${size_of_bytes(recording.live_bytes)}" }
+    if recording.partial { live.push(", from partway through") }
+    .Some(("${recording.name}$suffix", live))
+}
+
+/// Battery and free space, e.g. `Battery 82%, 58.2 GB free of 59.6 GB`.
+pub fn battery_and_storage(device: pocket.DeviceInfo) -> str {
+    let battery = if device.battery is .Some(percent) { "Battery $percent%" } else { "Battery unknown" }
+    let .Some(free) = device.free_mb else { return battery }
+    let .Some(total) = device.total_mb else { return battery }
+    "$battery, ${size_of_megabytes(free)} free of ${size_of_megabytes(total)}"
+}
+
+/// The side switch, USB and firmware.
+pub fn detail_line(device: pocket.DeviceInfo) -> Option<str> {
+    let parts: Vec<str> = []
+    if device.mode is .Some(mode) { parts.push("$mode mode") }
+    if device.usb is .Some(on) { parts.push("USB storage ${on_or_off(on)}") }
+    if device.firmware is .Some(version) { parts.push("firmware $version") }
+    if parts.is_empty() { return .None }
+    let line = std.text.join(parts, ", ")
+    let first = line.byte(0)
+    if first >= 128 { return .Some(line) }
+    let capitalized = ""
+    capitalized.push_byte(std.text.ascii_upper(first) & 127)
+    capitalized.push(line[1..])
+    .Some(capitalized)
+}
+
+pub fn on_or_off(on: bool) -> str { if on { "on" } else { "off" } }
+
+/// How long it has been connected, or when it was last around.
+pub fn seen_line(s: Snapshot, now: pocket.Moment) -> str {
+    let device = s.device()
+    match s.status.link {
+        .Connected { since } => "Connected for ${time_between(since, now)}"
+        .Searching { next_try_at } => {
+            let seen = if device is .Some(d) { "last seen ${age(d.seen_at, now)}" } else { "never seen" }
+            "Looking again in ${next_try_at.seconds_since(now)}s, $seen"
+        }
+        _ => if device is .Some(d) { "Last seen ${age(d.seen_at, now)}" } else { "Never seen" }
+    }
+}
+
+priv fn progress(received: u64, size: Option<u64>) -> str {
+    let total = size ?? 0
+    if total == 0 { "" } else { ", ${received * 100 / total}%" }
+}
+
+/// What the agent is doing, or how the last sync went.
+pub fn activity_line(s: Snapshot, now: pocket.Moment) -> str {
+    match s.status.work {
+        .Listing => "Reading the Pocket..."
+        .Downloading { index, total, received, size, .. } => "Downloading $index of $total${progress(received, size)}..."
+        .JoiningWifi => "Joining the Pocket's WiFi..."
+        .DownloadingOverWifi { index, total, received, size, .. } => "Downloading $index of $total over WiFi${progress(received, size)}..."
+        .Deleting => "Deleting downloaded recordings from the Pocket..."
+        .Idle => if s.status.last_sync is .Some(sync) { "${sync_result(sync)} (${age(sync.at, now)})" } else { "Not synced yet" }
+    }
+}
+
+priv fn sync_result(sync: pocket.SyncSummary) -> str {
+    if sync.error is .Some(error) { return "Sync failed: ${shortened(error, 60)}" }
+    let parts: Vec<str> = []
+    if sync.saved == 1 { parts.push("Downloaded 1 recording") }
+    else if sync.saved > 1 { parts.push("Downloaded ${sync.saved} recordings") }
+    else if sync.failed == 0 { parts.push("Up to date") }
+    if sync.failed > 0 { parts.push("${sync.failed} failed") }
+    if sync.deleted > 0 { parts.push("${sync.deleted} deleted from the Pocket") }
+    std.text.join(parts, ", ")
+}
+
+pub fn tooltip(s: Snapshot, now: pocket.Moment) -> str { "${headline(s, now)}\n${activity_line(s, now)}" }
+
+/// One recording on the device, e.g. `Today 18:10, 0:58 (downloaded)`.
+pub fn on_device_line(item: pocket.OnDevice, now: pocket.Moment, zone: Zone) -> str needs { std.sys.Clock } {
+    let when = if recorded_at(item.recording.id.name) is .Some(at) { day_and_time(at, now, zone) } else { item.recording.id.name.clone() }
+    "$when, ${clock_time(item.recording.duration_s)}${if item.downloaded { " (downloaded)" } else { "" }}"
+}
+
+/// What to ask before deleting a recording from the device, and what the answer costs.
+@derive(Eq, Show, std.Json)
+pub struct Question { pub text: str, pub cost: str }
+
+pub fn delete_question(item: pocket.OnDevice, now: pocket.Moment, zone: Zone) -> Question needs { std.sys.Clock } {
+    let line = on_device_line(pocket.OnDevice { recording: item.recording.clone(), downloaded: false }, now, zone)
+    Question {
+        text: "Delete the recording from the Pocket? ($line)",
+        cost: if item.downloaded { "It was downloaded to this Mac. Deleting it from the Pocket can't be undone." } else { "It has not been downloaded, so this may be the only copy. This can't be undone." },
+    }
+}
+
+/// One line of the history, e.g. `Today 18:10, 0:58`.
+pub fn history_line(entry: Entry, now: pocket.Moment, zone: Zone) -> str needs { std.sys.Clock } { "${day_and_time(entry.made_at(), now, zone)}, ${clock_time(entry.duration_s)}" }
+
+/// What can be done now.
+@derive(Copy, Eq, Show)
+pub struct Enabled {
+    pub start: bool = false
+    pub pause: bool = false
+    pub resume: bool = false
+    pub stop: bool = false
+    pub sync: bool = false
+    pub clock: bool = false
+    pub usb: bool = false
+    pub on_device: bool = false
+}
+
+pub fn what_can_be_done(s: Snapshot) -> Enabled {
+    if !s.is_connected() { return Enabled {} }
+    let recording = s.status.recording is .Some(_)
+    let paused = if s.status.recording is .Some(r) { r.paused } else { false }
+    Enabled {
+        start: !recording, pause: recording && !paused, resume: paused, stop: recording, sync: s.status.work is .Idle && !recording,
+        clock: !recording, usb: !recording, on_device: s.status.on_device is .Some(_),
+    }
+}
+
+/// What the connection item does.
+@derive(Copy, Eq, Show)
+pub enum LinkAction {
+    /// Let go of the Pocket, so the phone app can connect.
+    Release
+    /// Look for the Pocket now, after a release or between tries.
+    Reconnect
+}
+
+/// The connection item's text and what a click does; `None` while the first look is under way, when
+/// there is nothing to offer.
+pub fn link_action(link: pocket.LinkStatus) -> Option<(str, LinkAction)> {
+    match link {
+        .Connected { .. } | .Connecting => .Some(("Disconnect, so the phone app can connect", .Release))
+        .Released | .Searching { .. } | .KeyRefused | .Busy { .. } | .Unavailable { .. } => .Some(("Reconnect", .Reconnect))
+        .Starting => .None
+    }
+}
+
+/// Seconds as m:ss, or h:mm:ss from an hour.
+pub fn clock_time(seconds: u32) -> str {
+    let (h, m, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60)
+    if h > 0 { "$h:${pocket.two_digits(m)}:${pocket.two_digits(s)}" } else { "$m:${pocket.two_digits(s)}" }
+}
+
+/// `Today 18:10`, `Yesterday 09:00`, `Thursday 09:00`, `20 Nov 09:00`.
+priv fn day_and_time(at: pocket.Moment, now: pocket.Moment, zone: Zone) -> str needs { std.sys.Clock } {
+    let then = zone.civil(at)
+    let days_ago = std.time.days_from_civil(zone.civil(now).date) - std.time.days_from_civil(then.date)
+    let day = if days_ago == 0 { "Today" } else if days_ago == 1 { "Yesterday" } else if days_ago < 6 { std.time.weekday_long(std.time.weekday(then.date)) } else { "${then.date.day.to_u64()} ${std.time.month_short(then.date.month)}" }
+    "$day ${std.time.format_civil(then, "%H:%M")}"
+}
+
+priv fn size_of_megabytes(mb: u64) -> str { if mb >= 1024 { "${in_tenths(mb, 1024)} GB" } else { "$mb MB" } }
+
+priv fn size_of_bytes(bytes: u64) -> str { if bytes >= 1024 * 1024 { "${in_tenths(bytes, 1024 * 1024)} MB" } else { "${(bytes + 1023) / 1024} KB" } }
+
+/// `n / unit` with one decimal, a tie rounded to even.
+priv fn in_tenths(n: u64, unit: u64) -> str {
+    let (tenths, rest) = (n * 10 / unit, n * 10 % unit)
+    if rest * 2 > unit || (rest * 2 == unit && tenths % 2 == 1) { tenths += 1 }
+    "${tenths / 10}.${tenths % 10}"
+}
+
+priv const MINUTE_S: u64 = 60
+priv const HOUR_S: u64 = 3600
+priv const DAY_S: u64 = 86_400
+
+/// `12 min`, `3 h 5 min`, `2 days`.
+priv fn time_between(since: pocket.Moment, now: pocket.Moment) -> str {
+    let seconds = now.seconds_since(since)
+    if seconds < MINUTE_S { "less than a minute" }
+    else if seconds < HOUR_S { "${seconds / MINUTE_S} min" }
+    else if seconds < DAY_S { "${seconds / HOUR_S} h ${seconds / MINUTE_S % 60} min" }
+    else if seconds < 2 * DAY_S { "1 day" }
+    else { "${seconds / DAY_S} days" }
+}
+
+/// `just now`, `12 min ago`, `3 h ago`, `2 days ago`.
+pub fn age(then: pocket.Moment, now: pocket.Moment) -> str {
+    let seconds = now.seconds_since(then)
+    if seconds < MINUTE_S { "just now" }
+    else if seconds < HOUR_S { "${seconds / MINUTE_S} min ago" }
+    else if seconds < DAY_S { "${seconds / HOUR_S} h ago" }
+    else if seconds < 2 * DAY_S { "1 day ago" }
+    else { "${seconds / DAY_S} days ago" }
+}
+
+/// The first line of `text`, cut to `max` characters.
+priv fn shortened(text: str, max: u64) -> str {
+    let lines = text.lines()
+    if lines.is_empty() { return "" }
+    let line = lines[0].clone()
+    let (characters, cut_at, at): (u64, u64, u64) = (0, 0, 0)
+    for c in line.chars() {
+        if characters == max - 3 { cut_at = at }
+        characters += 1
+        at += utf8_width(c)
+    }
+    if characters <= max { line } else { "${line[0..cut_at]}..." }
+}
+
+priv fn utf8_width(c: u32) -> u64 { if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x1_0000 { 3 } else { 4 } }

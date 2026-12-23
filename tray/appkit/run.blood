@@ -1,0 +1,95 @@
+/// The app itself: [[run_tray]] shows it in the menu bar until the user quits.
+namespace pocket_tray
+
+/// The [[Shell]] that draws with AppKit: it hands `controller` what to do on the main thread, and
+/// reads clicks from the socket `clicks`.
+pub layer AppKitShell(controller: Obj, clicks: std.os.Fd): Shell needs { Kit, std.sys.Net, std.Log } {
+    let count: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    let ahead: std.sync.Shared<std.sync.Mutex<Vec<u8>>> = std.sync.Shared.new_mutex<Vec<u8>>([])
+
+    fn show(display: Display) { send_command(controller, .Show { display: display.clone() }) }
+    fn notify(notice: Notice) {
+        let number = std.sync.Shared.with_mutex<u64, u64>(count, { (mut n: u64) -> u64 => n += 1; n })
+        send_command(controller, .Notify { title: notice.title.clone(), body: notice.body.clone(), identifier: notice.identifier(Kit.process_id().to_i64(), number) })
+    }
+    fn reveal(path: str) { send_command(controller, .Reveal { path: path.clone() }) }
+    fn open_folder(path: str) { send_command(controller, .OpenFolder { path: path.clone() }) }
+    fn ask_to_delete(question: Question, confirmed: Click) { send_command(controller, .Ask { question: question.clone(), confirmed: confirmed.identifier() }) }
+    fn login_item() -> LoginItem { in_pool<LoginItem>() { read_login_item() } }
+    fn set_login_item(on: bool) -> LoginItem { in_pool<LoginItem>() { change_login_item(on) } }
+    fn next_click(ns: u64) -> Option<str> {
+        if std.sync.Shared.with_mutex<Vec<u8>, Option<str>>(ahead, { (mut bytes: Vec<u8>) -> Option<str> => take_identifier(mut bytes) }) is .Some(identifier) { return .Some(identifier) }
+        if !is_readable(clicks, ns) { return .None }
+        let news = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_upto(clicks, mut news, 4096) catch { std.sys.IoError { .. } => 0 }
+        std.sync.Shared.with_mutex<Vec<u8>, Option<str>>(ahead, { (mut bytes: Vec<u8>) -> Option<str> =>
+            for byte in news.view_of() { bytes.push(byte) }
+            take_identifier(mut bytes)
+        })
+    }
+    fn quit() { send_command(controller, .Quit) }
+}
+
+/// Takes the first identifier off `bytes`, if all of it is there.
+pub fn take_identifier(mut bytes: Vec<u8>) -> Option<str> {
+    for i in 0..bytes.len() {
+        if bytes[i] == 0 {
+            let identifier = std.text.from_utf8_lossy(bytes[..i])
+            let rest = bytes.slice(i + 1, bytes.len())
+            bytes = move rest
+            return .Some(identifier)
+        }
+    }
+    .None
+}
+
+/// Waits up to `ns` for something to read.
+priv fn is_readable(socket: std.os.Fd, ns: u64) -> bool needs { Kit } {
+    let batch = std.os.poll_batch(std.os.BorrowedFd.raw_fd(socket.borrow()), std.os.POLLIN)
+    Kit.poll(mut batch, std.ffi.CNfds.from_u64(1), (ns / 1_000_000).to_i32()) > 0
+}
+
+/// What a rehearsed user does, for trying the app out.
+@derive(Eq, Show)
+pub enum Act {
+    Wait { ns: u64 }
+    Do { command: ShellCommand }
+}
+
+/// Shows the app in the menu bar and follows the agent until the user quits, then asks the agent to
+/// stop; the caller waits for that. To be called on the main thread. Without `is_notifying`,
+/// notifications are only logged.
+pub fn run_tray(setup: TraySetup, is_notifying: bool = true, rehearsal: Vec<Act> = []) needs {
+    pocket.AgentWatch, Kit, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Unix, std.Log, std.tasks.Tasks,
+    objc.Runtime, objc.ClassRuntime, objc.BlockRuntime,
+} fails { std.sys.IoError } {
+    let (sender, clicks) = std.sys.Unix.pair()?
+    let pool = Kit.push_pool()
+    let app = Kit.shared_app(Kit.app_cls())
+    let _ = Kit.set_policy(app, ACCESSORY)
+    let controller = new_controller(std.os.BorrowedFd.raw_fd(sender.borrow()), is_notifying)
+    provide { AppKitShell(controller, clicks) } {
+        scope {
+            let front = fork { run_front(setup) }
+            let user = fork { rehearse(controller, rehearsal) }
+            Kit.run(app)
+            std.tasks.Task.join_ok(move front)
+            std.tasks.Task.join_ok(move user)
+        }
+    }
+    Kit.pop_pool(pool)
+    std.sys.Net.close_quiet(move sender)
+    std.sys.Net.close_quiet(move clicks)
+}
+
+/// `NSApplicationActivationPolicyAccessory`: no Dock icon and no menu of its own.
+priv const ACCESSORY: i64 = 1
+
+priv fn rehearse(controller: Obj, acts: Vec<Act>) needs { Kit, std.sys.Clock } {
+    for act in acts {
+        match act {
+            .Wait { ns } => pocket.pause(ns)
+            .Do { command } => send_command(controller, command)
+        }
+    }
+}

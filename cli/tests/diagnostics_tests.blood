@@ -1,0 +1,89 @@
+/// `explore`, `sniff` and `probe`.
+namespace pocket_cli
+
+test "explore lists services and reads values" {
+    provide { TestMachine, pocket.Radio.Sim(empty_device()), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        let run = home.run(["explore"])
+        assert run.code == 0 && run.out.contains("(Pocket)") && run.out.contains("(Pocket audio) [N]  << possible audio stream")
+        assert run.out.contains("value: \"PKT01_GREY_SIM00001\"") && run.out.contains("value: 80%")
+
+        let json = home.run(["explore", "--json"])
+        assert json.code == 0
+        let own: Vec<str> = ["services/$i/characteristics" for i in 0..values_of(json.out, "characteristics").len() if value_at(json.out, "services/$i/name") == "Pocket"]
+        assert own.len() == 1 && value_at(json.out, own[0]) == "3 item(s)"
+        let properties = "${own[0]}/2/properties"
+        assert value_at(json.out, properties) == "2 item(s)" && value_at(json.out, "$properties/0") == "write-without-response" && value_at(json.out, "$properties/1") == "notify"
+    }
+}
+
+test "explore needs an address" {
+    provide { TestMachine, pocket.Radio.Sim(empty_device()), pocket.Gatt.Sim } {
+        let run = home_at("/home/me").run(["explore"])
+        assert run.code == 1 && run.err.contains("pocket scan")
+    }
+}
+
+test "sniff reports silence, and that writing to the UART characteristic loses the connection" {
+    provide { TestMachine, pocket.Radio.Sim(empty_device()), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        let run = home.run(["sniff", "--duration", "2", "--json"])
+        assert run.code == 0 && values_of(run.out, "seconds") == ["2.0"] && values_of(run.out, "disconnected") == ["false"] && run.out.contains("\"streams\": []")
+        assert run.out.split("\"subscribed\":")[1].split("]")[0].split(",").len() == 3
+
+        let uart = home.run(["sniff", "--duration", "5", "--uart"])
+        assert uart.code == 0 && uart.err.contains("dropped the connection")
+    }
+}
+
+test "Ctrl-C ends a sniff early with what it heard" {
+    provide { TestMachine, pocket.Radio.Sim(empty_device()), pocket.Gatt.Sim } {
+        let started = std.sys.Clock.now()
+        let run = paired_home("/home/me")?.run_stopped_after(5 * pocket.SECOND, ["sniff", "--duration", "60", "--json"])
+        assert std.sys.Clock.now() - started < 10 * pocket.SECOND
+        assert run.code == 0 && values_of(run.out, "disconnected") == ["false"] && run.out.contains("\"streams\": []")
+    }
+}
+
+test "probe authenticates and asks for the battery, unless told not to" {
+    provide { TestMachine, pocket.Radio.Sim(empty_device()), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        let run = home.run(["probe", "--json"])
+        assert run.code == 0 && value_at(run.out, "writes/0/responses/0/text").starts_with("MCU&BAT&80") && value_at(run.out, "writes/0/sent") == "41505026424154"
+
+        let silent = home.run(["probe", "--no-auth", "--data", "0x415050264241 54", "--wait", "1"])
+        assert silent.code == 0 && silent.out.contains("... silence") && silent.out.contains("0 of 1 write(s) got an answer.")
+    }
+}
+
+test "probe names the writable characteristics" {
+    provide { TestMachine, pocket.Radio.Sim(empty_device()), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        let run = home.run(["probe", "--char", "2A19"])
+        assert run.code == 1 && run.err.contains("001120A3")
+        assert home.run(["probe", "--char", "001120a2", "--wait", "1"]).code == 0
+    }
+}
+
+test "a sweep tries every payload on every writable characteristic" {
+    provide { TestMachine, pocket.Radio.Sim(empty_device()), pocket.Gatt.Sim } {
+        let run = paired_home("/home/me")?.run(["probe", "--sweep", "--no-auth", "--wait", "0.5", "--json"])
+        assert run.code == 0 && values_of(run.out, "sent").len() == 3 * 16
+    }
+}
+
+test "a refused key stops the probe" {
+    provide { TestMachine, pocket.Radio.Sim(pocket.SimSetup { key: .Some("OTHERKEY12345678") }), pocket.Gatt.Sim } {
+        let run = paired_home("/home/me")?.run(["probe"])
+        assert run.code == 1 && run.err.contains("did not accept the session key")
+    }
+}
+
+test "payloads are text or hex" {
+    assert probe_payload("APP&BAT")? == std.bytes.of_str("APP&BAT") && probe_payload("0x01ff 02")? == [1, 255, 2]
+    let problems: Vec<str> = []
+    for text in ["0x1", "0x0z", "0X1\u{e9}"] { problems.push(try { let _ = probe_payload(text)?; "" } catch { e => "$e" }) }
+    assert problems[0] == "--data 0x1: not hex (two digits per byte): Odd number of digits"
+    assert problems[1] == "--data 0x0z: not hex (two digits per byte): Invalid character 'z' at position 1"
+    assert problems[2].contains("Invalid character '\u{e9}' at position 1") || problems[2].contains("Odd number of digits")
+}

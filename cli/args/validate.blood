@@ -1,0 +1,130 @@
+/// The relations between options: what is required, what goes together, what does not.
+namespace pocket_cli
+
+pub fn required_ids(cmd: CommandSpec) -> Vec<str> { [a.id.clone() for a in cmd.args if a.required] }
+
+priv fn arg_of(cmd: CommandSpec, id: str) -> ArgSpec { cmd.args[cmd.find_arg(id) ?? 0].clone() }
+
+priv fn add_once(mut ids: Vec<str>, id: str) { if !ids.contains(id) { ids.push(id.clone()) } }
+
+pub fn validate(cmd: CommandSpec, given: Vec<Given>, has_command: bool, width: u64) fails { Stop } {
+    if cmd.needs_command && !has_command {
+        if given.len() == 0 { fail Stop { text: help_page(cmd, false, width), code: 2 } }
+        let names: Vec<str> = []
+        for sub in cmd.commands { names.append_cloned(sub.names()) }
+        fail usage_error("'${cmd.path}' requires a subcommand but one was not provided\n  [subcommands: ${std.text.join(names, ", ")}]", [], usage_of(cmd, [], required_ids(cmd)))
+    }
+    for g in given {
+        let clashing = conflicts_with(cmd, g.id, given)
+        if clashing.len() > 0 { fail conflict(cmd, g.id, clashing, given) }
+    }
+    check_required(cmd, given)?
+}
+
+/// Those of `given` that `id` does not go with.
+priv fn conflicts_with(cmd: CommandSpec, id: str, given: Vec<Given>) -> Vec<str> {
+    let own = arg_of(cmd, id).conflicts
+    let found: Vec<str> = []
+    for other in given {
+        if other.id != id && (own.contains(other.id) || arg_of(cmd, other.id).conflicts.contains(id)) { add_once(mut found, other.id) }
+    }
+    found
+}
+
+priv fn conflict(cmd: CommandSpec, id: str, clashing: Vec<str>, given: Vec<Given>) -> Stop {
+    let used: Vec<str> = [g.id.clone() for g in given if !clashing.contains(g.id)]
+    let shown: Vec<str> = []
+    for u in used { for needed in arg_of(cmd, u).needs_also { if !used.contains(needed) && !clashing.contains(needed) { shown.push(needed.clone()) } } }
+    shown.append_cloned(used)
+    let others: Vec<str> = [arg_of(cmd, c).shown() for c in clashing]
+    let with = if others.len() == 1 { " '${others[0]}'" } else { ":\n  ${std.text.join(others, "\n  ")}" }
+    usage_error("the argument '${arg_of(cmd, id).shown()}' cannot be used with$with", [], usage_of(cmd, shown, required_ids(cmd)))
+}
+
+/// Everything that must come with `id`, and with what that needs in turn.
+priv fn needed_by(cmd: CommandSpec, id: str) -> Vec<str> {
+    let looked_at: Vec<str> = []
+    let to_look_at: Vec<str> = [id.clone()]
+    let needed: Vec<str> = []
+    while to_look_at.try_pop() is .Some(next) {
+        if looked_at.contains(next) { continue }
+        for also in arg_of(cmd, next).needs_also {
+            if arg_of(cmd, also).needs_also.len() > 0 { to_look_at.push(also.clone()) }
+            needed.push(also.clone())
+        }
+        looked_at.push(next)
+    }
+    needed
+}
+
+priv fn check_required(cmd: CommandSpec, given: Vec<Given>) fails { Stop } {
+    let needed = required_ids(cmd)
+    for g in given { for also in needed_by(cmd, g.id) { add_once(mut needed, also) } }
+    let missing: Vec<str> = []
+    for id in needed { if !is_given(given, id) && conflicts_with(cmd, id, given).len() == 0 { missing.push(id.clone()) } }
+    for a in cmd.args {
+        if a.required_unless.len() > 0 && !is_given(given, a.id) && !is_given(given, a.required_unless) { missing.push(a.id.clone()) }
+    }
+    if missing.len() == 0 { return }
+    let listed: Vec<str> = []
+    for id in in_usage_order(cmd, needed, missing) { if !is_given(given, id) { listed.push(arg_of(cmd, id).shown_as(true)) } }
+    let used = present_ids(given)
+    used.append_cloned(missing)
+    fail usage_error("the following required arguments were not provided:\n  ${std.text.join(listed, "\n  ")}", [], usage_of(cmd, used, needed))
+}
+
+/// `needed` with all that they need, then `more`: options in that order, then arguments by position.
+priv fn in_usage_order(cmd: CommandSpec, needed: Vec<str>, more: Vec<str>) -> Vec<str> {
+    let all: Vec<str> = []
+    for id in needed {
+        for also in needed_by(cmd, id) { add_once(mut all, also) }
+        add_once(mut all, id)
+    }
+    for id in more { add_once(mut all, id) }
+    let ordered: Vec<str> = [id.clone() for id in all if !arg_of(cmd, id).is_positional()]
+    for a in cmd.positionals() { if all.contains(a.id) { ordered.push(a.id.clone()) } }
+    ordered
+}
+
+/// How `cmd` is used when `given` and the switch `last` are there: a group of options of which one was
+/// given is shown whole.
+pub fn usage_with_groups(cmd: CommandSpec, given: Vec<Given>, last: str) -> str {
+    let groups: Vec<str> = []
+    for g in given {
+        let group = arg_of(cmd, g.id).group
+        if group.len() > 0 { add_once(mut groups, group) }
+    }
+    let used: Vec<str> = [g.id.clone() for g in given]
+    used.push(last.clone())
+    let parts: Vec<str> = [cmd.path.clone()]
+    for id in in_usage_order(cmd, required_ids(cmd), used) {
+        let arg = arg_of(cmd, id)
+        if !arg.is_positional() && !groups.contains(arg.group) { parts.push(arg.shown()) }
+    }
+    for group in groups {
+        let members: Vec<str> = []
+        for a in cmd.args { if a.group == group { members.push(if a.is_positional() { a.value_name.clone() } else { a.shown() }) } }
+        parts.push("<${std.text.join(members, "|")}>")
+    }
+    for a in cmd.positionals() { if !groups.contains(a.group) { parts.push(a.shown_as(a.required || is_given(given, a.id))) } }
+    if cmd.needs_command { parts.push("<COMMAND>") }
+    std.text.join(parts, " ")
+}
+
+/// How `cmd` is used. With `used`, what was given (and what is missing) is spelled out; without, the
+/// options are summed up.
+pub fn usage_of(cmd: CommandSpec, used: Vec<str>, needed: Vec<str>) -> str {
+    let parts: Vec<str> = [cmd.path.clone()]
+    let optional = cmd.args.find_index { a => !a.is_positional() && !(a.takes is .Help | .Version) && !a.required }
+    if used.len() == 0 && optional is .Some { parts.push("[OPTIONS]") }
+    let spelled_out = in_usage_order(cmd, needed, used)
+    for id in spelled_out {
+        let arg = arg_of(cmd, id)
+        if !arg.is_positional() { parts.push(arg.shown()) }
+    }
+    for a in cmd.positionals() { parts.push(a.shown_as(spelled_out.contains(a.id))) }
+    if cmd.commands.len() > 0 {
+        if cmd.needs_command { parts.push("<COMMAND>") } else if used.len() == 0 { parts.push("[COMMAND]") }
+    }
+    std.text.join(parts, " ")
+}

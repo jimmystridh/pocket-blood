@@ -1,0 +1,56 @@
+/// The user joins the device's network by hand, told how through a [[ManualPrompt]], while this waits for
+/// an address on the device's subnet.
+namespace pocket
+
+/// What the user should do now. `Show` gives the words for it.
+@derive(Eq)
+pub enum ManualStep {
+    /// Join this network as soon as it appears.
+    Join { ssid: str, password: str }
+    /// The access point is restarting; rejoin it when it is back.
+    Rejoin
+    /// Switch back to the usual network.
+    SwitchBack
+}
+
+impl Show for ManualStep {
+    fn show(step: Self, mut s: str) {
+        match step {
+            .Join { ssid, password } => s.push("Join the WiFi network $ssid (password $password) now.")
+            .Rejoin => s.push("The device's network is restarting: rejoin it when it is back.")
+            .SwitchBack => s.push("Done: switch back to your usual network.")
+        }
+    }
+}
+
+/// Tells the user what to do.
+pub shareable service ManualPrompt { fn tell(step: ManualStep); }
+
+/// Waits for an address on the device's subnet, telling the user what to do.
+pub layer HostWifi.Manual: HostWifi needs { HostSystem, ManualPrompt, std.sys.Clock } {
+    fn name() -> str { "manual" }
+    fn setup() fails { Error } {}
+    fn prepare(ssid: str, password: str) fails { Error } { ManualPrompt.tell(.Join { ssid: ssid.clone(), password: password.clone() }) }
+    fn join(_ssid: str, deadline: u64) -> bool fails { Error } { wait_for_address(TRANSFER_ADDRESS, deadline).is_some() }
+    fn leave() fails { Error } { ManualPrompt.tell(.Rejoin) }
+    fn restore() fails { Error } { ManualPrompt.tell(.SwitchBack) }
+}
+
+/// Which [[HostWifi]] layer to use.
+@derive(Copy, Eq)
+pub enum WifiBackend {
+    /// `networksetup`, on macOS.
+    Auto
+    Networksetup
+    /// The user joins by hand.
+    Manual
+}
+
+pub fn parse_wifi_backend(text: str) -> WifiBackend fails { Error } {
+    if text == "auto" { .Auto } else if text == "networksetup" { .Networksetup } else if text == "manual" { .Manual } else { fail .HostWifi { message: "unknown WiFi backend $text" } }
+}
+
+/// The backend `Auto` stands for.
+pub fn WifiBackend.resolve(b: WifiBackend) -> WifiBackend { if b == .Auto { .Networksetup } else { b } }
+
+impl Show for WifiBackend { fn show(b: Self, mut s: str) { s.push(match b { .Auto => "auto", .Networksetup => "networksetup", .Manual => "manual" }) } }

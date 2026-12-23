@@ -1,0 +1,342 @@
+/// The agent's own eye on the device: what it reports becomes [[AgentStatus]], a recording under way
+/// gets its live copy, and the battery is asked for now and then, which shows whether anybody is
+/// still there.
+///
+/// Everything asked of the device waits for its turn, which a client can hold for as long as a
+/// download takes, so nothing here waits for an answer: each [[Lane]] has one question out at a time.
+namespace pocket
+
+/// After this many heartbeats without an answer, the link is dead, whatever Bluetooth says.
+priv const UNANSWERED_LIMIT: u32 = 3
+
+/// Warn when the battery falls to these levels.
+priv const LOW_BATTERY: [u8; 2] = [15, 5]
+
+/// The lanes, which queue for the device beside the seats.
+priv const QUESTIONS: u64 = 0
+priv const HEARTBEAT: u64 = 1
+priv const CLOCK: u64 = 2
+priv const LANES: u64 = 3
+
+pub fn is_lane(id: u64) -> bool { id < LANES }
+
+/// Commands of the monitor's, sent one after another, each once the last was answered.
+priv struct Lane {
+    queue: std.VecDeque<Command> = std.VecDeque.new()
+    sent: Option<Command> = .None
+    deadline: u64 = 0
+}
+
+pub struct Monitor {
+    priv lanes: Vec<Lane> = [Lane {}, Lane {}, Lane {}]
+    /// Ask the questions at the next step.
+    priv questions_due: bool = false
+    /// Ask again once the questions under way are answered.
+    priv ask_again: bool = false
+    priv next_beat: u64 = FOREVER
+    /// Heartbeats in a row without an answer.
+    priv unanswered: u32 = 0
+    /// The device stopped answering.
+    pub dead: bool = false
+    /// The device's state, as it answered the questions under way.
+    priv answered_state: Option<DeviceState> = .None
+
+    priv live: LiveCopy
+    priv live_updated: u64 = 0
+
+    /// A sync is to start.
+    pub sync_due: bool = false
+    pub syncing: bool = false
+    priv sync_again: bool = false
+    /// Nothing was synced on this connection yet.
+    priv first_sync_due: bool = true
+    /// When a download's progress was last published.
+    priv progress_shown: u64 = 0
+
+    /// The lowest battery level warned of, until it is charged. Outlasts a connection.
+    priv low_battery_told: Option<u8> = .None
+}
+
+pub fn monitor_for(config: AgentConfig) -> Monitor { Monitor { live: live_copies(config.live_dir) } }
+
+/// Forgets the last connection.
+pub fn Monitor.connecting(mut m: Monitor) {
+    m.lanes = [Lane {}, Lane {}, Lane {}]
+    m.ask_again = false
+    m.questions_due = false
+    m.next_beat = FOREVER
+    m.unanswered = 0
+    m.dead = false
+    m.answered_state = .None
+    m.sync_due = false
+    m.syncing = false
+    m.sync_again = false
+    m.first_sync_due = true
+}
+
+pub fn Monitor.connected(mut m: Monitor, now: u64) { m.next_beat = now }
+
+pub fn Monitor.close_live(mut m: Monitor) { m.live.close() }
+
+/// When something is next due without anything coming from the device.
+pub fn Monitor.next_due(m: Monitor) -> u64 {
+    let due = if m.lanes[HEARTBEAT].is_free() { m.next_beat } else { FOREVER }
+    for lane in 0..LANES { if m.lanes[lane].sent is .Some(_) { due = std.num.min<u64>(due, m.lanes[lane].deadline) } }
+    due
+}
+
+priv fn Lane.is_free(l: Lane) -> bool { l.queue.is_empty() && l.sent is .None }
+
+/// Asks the device about itself: battery, firmware, storage, state, USB and the side switch.
+pub fn Hub.ask_about_everything(mut h: Hub) needs { AgentServices } {
+    if !h.monitor.lanes[QUESTIONS].is_free() {
+        h.monitor.ask_again = true
+        return
+    }
+    h.monitor.answered_state = .None
+    let questions: Vec<Command> = [.Battery, .Firmware, .Space, .State, .GetUsb, .SwitchPosition]
+    for question in questions { h.monitor.lanes[QUESTIONS].queue.push_back(question.clone()) }
+    h.queue_lane(QUESTIONS)
+}
+
+priv fn Hub.queue_lane(mut h: Hub, lane: u64) needs { AgentServices } { if h.monitor.lanes[lane].sent is .None && !h.monitor.lanes[lane].queue.is_empty() { h.queue(lane) } }
+
+/// Sends a lane's next command, it being the monitor's turn.
+pub fn Hub.send_for_lane(mut h: Hub, lane: u64) needs { AgentServices } {
+    let .Some(command) = h.monitor.lanes[lane].queue.pop_front() else { return }
+    h.write(command.encode()) catch { _ => return }
+    let deadline = std.sys.Clock.now() + h.config.timing.reply
+    h.monitor.lanes[lane].sent = .Some(move command)
+    h.monitor.lanes[lane].deadline = deadline
+}
+
+/// Whether `message` answers `command`.
+priv fn answers(command: Command, message: Message) -> bool {
+    match command {
+        .Battery => message is .Battery { .. }
+        .Firmware => message is .Firmware { .. }
+        .Space => message is .Space { .. }
+        .State => message is .State { .. }
+        .GetUsb => message is .Usb { .. }
+        .SwitchPosition => message is .SwitchPosition { .. }
+        .SetTime { .. } => message is .TimeSet
+        _ => false
+    }
+}
+
+/// Sends the heartbeat when it is due, and gives up on answers that are.
+pub fn Hub.tend(mut h: Hub, now: u64) needs { AgentServices } {
+    if !h.shared { return }
+    if h.monitor.questions_due {
+        h.monitor.questions_due = false
+        h.ask_about_everything()
+    }
+    for lane in 0..LANES {
+        if h.monitor.lanes[lane].sent is .Some(_) && now >= h.monitor.lanes[lane].deadline { h.lane_done(lane, false) }
+    }
+    if h.monitor.lanes[HEARTBEAT].is_free() && now >= h.monitor.next_beat {
+        h.monitor.next_beat = now + h.config.heartbeat
+        h.monitor.lanes[HEARTBEAT].queue.push_back(.Battery)
+        h.queue_lane(HEARTBEAT)
+    }
+}
+
+/// A lane's question was answered, or it was not in time.
+priv fn Hub.lane_done(mut h: Hub, lane: u64, answered: bool) needs { AgentServices } {
+    h.monitor.lanes[lane].sent = .None
+    if lane == HEARTBEAT {
+        h.monitor.unanswered = if answered { 0 } else { h.monitor.unanswered + 1 }
+        if h.monitor.unanswered >= UNANSWERED_LIMIT {
+            std.Log.warn("the Pocket stopped answering; connecting again")
+            h.monitor.dead = true
+        }
+    }
+    if lane == CLOCK && !answered { std.Log.warn("setting the clock failed: no answer") }
+    if lane == QUESTIONS && h.monitor.lanes[QUESTIONS].is_free() { h.questions_answered() }
+    h.queue_lane(lane)
+}
+
+/// Syncs if the device is idle for the first time on this connection.
+priv fn Hub.questions_answered(mut h: Hub) needs { AgentServices } {
+    if h.monitor.first_sync_due && h.monitor.answered_state == .Some(DeviceState.Idle) { h.want_sync() }
+    if h.monitor.ask_again {
+        h.monitor.ask_again = false
+        h.ask_about_everything()
+    }
+}
+
+/// Takes in one message of the device's.
+pub fn Hub.observe(mut h: Hub, message: Message) needs { AgentServices } {
+    if DeviceEvent.from_message(message) is .Some(event) { h.on_event(event) }
+    for lane in 0..LANES {
+        let is_answer = if h.monitor.lanes[lane].sent is .Some(command) { answers(command, message) } else { false }
+        if !is_answer { continue }
+        if lane == QUESTIONS { h.note_answer(message) }
+        h.lane_done(lane, true)
+    }
+}
+
+/// What is known only from an answer; the rest is an event too.
+priv fn Hub.note_answer(mut h: Hub, message: Message) needs { std.sys.Clock } {
+    let now = moment_now()
+    match message {
+        .Firmware { version } => h.note_device(now) { mut d => d.firmware = .Some("${Firmware.new(version)}") }
+        .Space { free_mb, total_mb } => {
+            h.note_device(now) { mut d => d.free_mb = .Some(free_mb) }
+            h.note_device(now) { mut d => d.total_mb = .Some(total_mb) }
+        }
+        .Usb { on } => h.note_device(now) { mut d => d.usb = .Some(on) }
+        .State { code } => h.monitor.answered_state = .Some(DeviceState.from_code(code))
+        _ => {}
+    }
+}
+
+/// What the device last reported, seen at `now` if it never was before.
+pub fn Hub.note_device(mut h: Hub, now: Moment, change: |mut DeviceInfo| -> ()) {
+    let device = std.Option.take(mut h.status.device) ?? DeviceInfo { seen_at: now }
+    change(mut device)
+    h.status.device = .Some(move device)
+    h.changed = true
+}
+
+pub fn Hub.is_recording(h: Hub) -> bool { h.status.recording is .Some(_) }
+
+priv fn Hub.on_event(mut h: Hub, event: DeviceEvent) needs { AgentServices } {
+    AgentDesk.tell(.Device { event: event.clone() })
+    let now = moment_now()
+    match event {
+        .Mode { mode } => h.note_device(now) { mut d => d.mode = .Some(mode.clone()) }
+        .Battery { percent } => h.battery_is(percent, now)
+        .State { state } => {
+            h.note_device(now) { mut d => d.state = .Some(state) }
+            match state {
+                .Idle => if h.is_recording() { h.recording_stopped() }
+                // A connection that joins a paused recording is told only that it runs.
+                .Paused => h.set_paused(true, now)
+                .Recording => h.set_paused(false, now)
+                .Unknown { .. } => {}
+            }
+        }
+        .RecordingStarted { name } => {
+            h.recording_began(name, 0, false)
+            h.check_clock(name)
+        }
+        .RecordingInProgress { name, elapsed_s } => h.recording_began(name, elapsed_s, true)
+        .RecordingPaused => {
+            h.note_device(now) { mut d => d.state = .Some(.Paused) }
+            h.set_paused(true, now)
+        }
+        .RecordingResumed => {
+            h.note_device(now) { mut d => d.state = .Some(.Recording) }
+            h.set_paused(false, now)
+        }
+        .RecordingStopped => h.recording_stopped()
+        .WifiUp | .WifiDown | .Shutdown => {}
+    }
+}
+
+/// Changes what is known of the recording under way, if there is one.
+pub fn Hub.note_recording(mut h: Hub, change: |mut RecordingStatus| -> ()) {
+    let .Some(recording) = std.Option.take(mut h.status.recording) else { return }
+    change(mut recording)
+    h.status.recording = .Some(move recording)
+    h.changed = true
+}
+
+priv fn Hub.set_paused(mut h: Hub, paused: bool, now: Moment) {
+    h.note_recording { mut r =>
+        if r.paused != paused {
+            r.elapsed_s = r.elapsed_at(now)
+            r.as_of = now
+            r.paused = paused
+        }
+    }
+}
+
+pub fn Hub.recording_began(mut h: Hub, name: str, elapsed_s: u32, joined: bool) needs { std.sys.Fs, std.sys.Clock, std.Log } {
+    let path = h.monitor.live.open(name, joined)
+    let now = moment_now()
+    h.note_device(now) { mut d => d.state = .Some(.Recording) }
+    h.status.recording = .Some(RecordingStatus { name: name.clone(), paused: false, elapsed_s, as_of: now, live_bytes: h.monitor.live.len, live_path: path, partial: joined })
+}
+
+priv fn Hub.recording_stopped(mut h: Hub) needs { std.sys.Clock } {
+    h.monitor.live.close()
+    h.note_device(moment_now()) { mut d => d.state = .Some(.Idle) }
+    h.status.recording = .None
+    h.want_sync()
+}
+
+/// Audio that is a recording's, since nothing is downloaded while the device records.
+pub fn Hub.record_live(mut h: Hub, bytes: [u8]) needs { std.sys.Fs, std.sys.Clock, std.Log } {
+    if !h.is_recording() { return }
+    h.monitor.live.write(bytes)
+    let now = std.sys.Clock.now()
+    if now < h.monitor.live_updated + SECOND { return }
+    h.monitor.live_updated = now
+    let written = h.monitor.live.len
+    h.note_recording { mut r => r.live_bytes = written }
+}
+
+priv fn Hub.battery_is(mut h: Hub, percent: u8, now: Moment) needs { AgentDesk } {
+    h.note_device(now) { mut d => d.battery = .Some(percent) }
+    if percent > LOW_BATTERY[0] + 5 { h.monitor.low_battery_told = .None }
+    let level: Option<u8> = .None
+    for warning in LOW_BATTERY { if percent <= warning { level = .Some(warning) } }
+    let .Some(reached) = level else { return }
+    if h.monitor.low_battery_told is .Some(told) && reached >= told { return }
+    h.monitor.low_battery_told = .Some(reached)
+    AgentDesk.tell(.LowBattery { percent })
+}
+
+/// Sets the device clock if a recording just started under a name that is off.
+priv fn Hub.check_clock(mut h: Hub, name: str) needs { AgentServices } {
+    let .Some(named) = name_started_at(name) else { return }
+    let now = std.sys.Clock.wall()
+    let off = if now.ns > named.ns { (now.ns - named.ns).to_u64() } else { (named.ns - now.ns).to_u64() }
+    if off <= h.config.drift { return }
+    std.Log.info("the Pocket's clock is off by ${off / SECOND}s; setting it")
+    h.monitor.lanes[CLOCK].queue.push_back(.SetTime { at: now })
+    h.queue_lane(CLOCK)
+}
+
+/// Syncs when nothing else does, unless the device records: it syncs when that ends.
+pub fn Hub.want_sync(mut h: Hub) {
+    if h.is_recording() { return }
+    if h.monitor.syncing {
+        h.monitor.sync_again = true
+        return
+    }
+    h.monitor.first_sync_due = false
+    h.monitor.sync_due = true
+}
+
+pub fn Hub.sync_begins(mut h: Hub) {
+    h.monitor.sync_due = false
+    h.monitor.syncing = true
+}
+
+pub fn Hub.sync_ended(mut h: Hub, move summary: SyncSummary) needs { std.Log } {
+    if summary.error is .Some(error) { std.Log.warn("sync failed: $error") }
+    h.monitor.syncing = false
+    h.status.work = .Idle
+    h.status.last_sync = .Some(move summary)
+    h.changed = true
+    if h.monitor.sync_again {
+        h.monitor.sync_again = false
+        h.want_sync()
+    }
+}
+
+/// How often a download's progress is made known.
+priv const PROGRESS_INTERVAL: u64 = 100_000_000
+
+/// Whether it is time to make a download's progress known again.
+pub fn Hub.is_progress_due(mut h: Hub, now: u64) -> bool {
+    if now < h.monitor.progress_shown + PROGRESS_INTERVAL { return false }
+    h.monitor.progress_shown = now
+    true
+}
+
+/// Asks the device about itself again as soon as it can be, after a change a session made to it.
+pub fn Hub.ask_soon(mut h: Hub) { h.monitor.questions_due = true }

@@ -1,0 +1,169 @@
+/// Where downloads go, and what is known about each.
+///
+/// A [[Store]] keeps recordings as `<root>/<date>/<name>.mp3` (or `<root>/<name>.mp3`, with
+/// [[Layout.Flat]]), each with a sidecar `<name>.mp3.json` ([[Sidecar]]) saying what its download
+/// checked. The sidecar is what makes deleting from the device safe: only a copy whose download was
+/// verified, and that still matches what was written, counts as complete.
+namespace pocket
+
+/// How a recording was downloaded.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Via { Ble, Wifi }
+
+/// The current format version of a [[Sidecar]].
+pub const SIDECAR_VERSION: u32 = 1
+
+/// What a download wrote, next to the file as `<file>.json`.
+@derive(Eq, Show, std.Json)
+pub struct Sidecar {
+    pub version: u32
+    /// The device announced a size and exactly that many bytes arrived. A copy that is not verified
+    /// is downloaded again and never justifies deleting from the device.
+    pub verified: bool
+    /// Bytes written.
+    pub size: u64
+    /// The duration the device listed when it was downloaded; 0 if it was not listed.
+    pub duration_s: u32
+    /// SHA-256 of what was written, in hex.
+    pub sha256: str
+    /// When it was downloaded (RFC 3339).
+    pub downloaded_at: str
+    /// How it was downloaded.
+    pub transport: Via
+}
+
+/// The sidecar path of `file`: `<file>.json`.
+pub fn sidecar_path(file: str) -> str { "$file.json" }
+
+/// The sidecar of `file`, if there is a readable one.
+pub fn read_sidecar(file: str) -> Option<Sidecar> needs { std.sys.Fs, std.Log } {
+    let text = std.sys.Fs.read_text(sidecar_path(file)) catch { _ => return .None }
+    let sidecar: Option<Sidecar> = try { .Some(std.json.decode<Sidecar>(text)?) } catch { std.json.Bad { .. } => .None }
+    if sidecar is .Some(read) { if is_timestamp(read.downloaded_at) { return .Some(read) } }
+    std.Log.warn("unreadable sidecar of $file")
+    .None
+}
+
+pub fn is_timestamp(text: str) -> bool { try { let _ = std.time.parse_rfc3339(text)?; true } catch { Malformed { .. } => false } }
+
+/// Writes the sidecar of `file`, atomically.
+pub fn Sidecar.write(s: Sidecar, file: str) needs { std.sys.Fs } fails { Error } {
+    let path = sidecar_path(file)
+    let text = std.json.format_pretty(std.json.encode<Sidecar>(s)) catch { std.json.Bad { .. } => std.json.encode<Sidecar>(s) }
+    text.push("\n")
+    write_atomically(path, std.bytes.of_str(text)) catch { e => fail io_error("could not write $path", e) }
+}
+
+/// A sidecar for `data`, a download of `recording`.
+pub fn describe_download(data: [u8], recording: Recording, verified: bool, transport: Via) -> Sidecar needs { std.sys.Clock } {
+    Sidecar {
+        version: SIDECAR_VERSION, verified, size: data.len(), duration_s: recording.duration_s, sha256: sha256_hex(data),
+        downloaded_at: std.time.format_rfc3339(std.sys.Clock.wall()), transport,
+    }
+}
+
+/// A recording written to disk.
+@derive(Eq, Show)
+pub struct Saved { pub path: str, pub sidecar: Sidecar }
+
+/// How a [[Store]] arranges recordings under its root.
+@derive(Copy, Eq)
+pub enum Layout {
+    /// `<root>/<date>/<name>.mp3`, a folder per device date, as upstream.
+    Dated
+    /// `<root>/<name>.mp3`: the names carry the date and time already.
+    Flat
+}
+
+impl Show for Layout { fn show(l: Self, mut s: str) { s.push(match l { .Dated => "dated", .Flat => "flat" }) } }
+
+pub fn parse_layout(text: str) -> Layout fails { Error } {
+    let name = ascii_lower(text.trim())
+    if name == "dated" { .Dated } else if name == "flat" { .Flat } else { fail .Invalid { what: "layout (dated or flat)", value: text.clone() } }
+}
+
+/// The download directory, arranged by its [[Layout]], each recording with a [[Sidecar]].
+@derive(Eq, Show)
+pub struct Store { pub root: str, pub layout: Layout = .Dated }
+
+/// Where `id` is saved.
+pub fn Store.path_for(s: Store, id: RecordingId) -> str {
+    match s.layout {
+        .Dated => std.path.join(std.path.join(s.root, id.date), id.file_name())
+        .Flat => std.path.join(s.root, id.file_name())
+    }
+}
+
+/// Whether `id` should be downloaded: it is missing, or its copy is marked unverified. A file
+/// without a sidecar counts as downloaded.
+pub fn Store.needs_download(s: Store, id: RecordingId) -> bool needs { std.sys.Fs, std.Log } { is_download_needed(s.path_for(id)) }
+
+/// Whether the store holds a complete copy of `listed`, the recording as the device lists it now:
+/// see [[is_complete_copy]].
+pub fn Store.has_complete_copy(s: Store, listed: Recording) -> bool needs { std.sys.Fs, std.Log } { is_complete_copy(s.path_for(listed.id), listed) }
+
+/// Saves a download of `recording` (see [[save_recording]]).
+pub fn Store.save(s: Store, recording: Recording, data: [u8], verified: bool, transport: Via) -> Saved needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    save_recording(s.path_for(recording.id), recording, data, verified, transport)?
+}
+
+/// Whether `path` should be downloaded: it is missing, or its sidecar marks it unverified.
+///
+/// A file without a sidecar (put there by hand or by another tool) counts as downloaded, and so does
+/// a verified sidecar whose file has gone: another tool took the recording (a transcription inbox
+/// that archives what it processed, say), and downloading it again would hand it over twice. Such a
+/// sidecar never justifies deleting from the device: see [[is_complete_copy]].
+pub fn is_download_needed(path: str) -> bool needs { std.sys.Fs, std.Log } {
+    match read_sidecar(path) {
+        .Some(sidecar) => !sidecar.verified
+        .None => !file_exists(path)
+    }
+}
+
+/// Whether `path` is a verified download of `listed`, the recording as the device lists it now.
+///
+/// The sidecar must say the download was verified, the file must have the size and SHA-256 it
+/// recorded, and the device must list the same duration it did then, so a recording that grew after
+/// it was downloaded, or a name reused for a new recording, is kept. A file without a sidecar never
+/// counts. Deleting from the device cannot be undone, so this errs towards keeping recordings.
+pub fn is_complete_copy(path: str, listed: Recording) -> bool needs { std.sys.Fs, std.Log } {
+    let .Some(sidecar) = read_sidecar(path) else { return false }
+    if !(sidecar.verified && sidecar.size > 0 && sidecar.duration_s > 0 && sidecar.duration_s == listed.duration_s) { return false }
+    let data = std.sys.Fs.read(path) catch { _ => return false }
+    data.len() == sidecar.size && sha256_hex(data) == sidecar.sha256
+}
+
+/// Writes a download of `recording` to `path`, with its sidecar.
+///
+/// The sidecar is written first, marked unverified, and the file goes through a `.part` file synced
+/// before it is renamed into place; only then is the sidecar marked verified (if `verified`). A
+/// crash or full disk at any point leaves either an unverified copy (downloaded again next time) or
+/// a complete, verified one.
+pub fn save_recording(path: str, recording: Recording, data: [u8], verified: bool, transport: Via) -> Saved needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    std.sys.Fs.make_dir_all(parent_folder(path)) catch { e => fail io_error("could not create the folder of $path", e) }
+    let sidecar = describe_download(data, recording, false, transport)
+    sidecar.write(path)?
+    write_whole(path, data) catch { e => fail io_error("could not write $path", e) }
+    sync_folder_of(path)
+    if verified {
+        sidecar.verified = true
+        sidecar.write(path)?
+    }
+    Saved { path: path.clone(), sidecar: move sidecar }
+}
+
+/// SHA-256 of `data`, in lowercase hex.
+pub fn sha256_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    let out = ""
+    for b in digest {
+        let high: u64 = (b >> 4).to_u64()
+        let low: u64 = (b & 15).to_u64()
+        out.push(HEX_DIGITS[high..high + 1])
+        out.push(HEX_DIGITS[low..low + 1])
+    }
+    out
+}
+
+pub const HEX_DIGITS: str = "0123456789abcdef"

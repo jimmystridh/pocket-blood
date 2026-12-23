@@ -1,0 +1,114 @@
+namespace kern
+
+pub struct Item { pub id: u64, pub name: str, pub score: f64, pub tags: Vec<str> }
+
+pub enum Shape { Circle { r: f64 }, Rect { w: f64, h: f64 }, Tri { a: f64, b: f64, c: f64 } }
+
+priv const TABLE: [u32; 256] = make_table()
+priv const NAMES: [str; 8] = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta"]
+
+priv fn make_table() -> [u32; 256] {
+    let t: [u32; 256] = [0; 256]
+    for i in 0..256u64 {
+        let c = i.to_u32()
+        for _ in 0..8 { c = if c & 1 == 1 { 0xEDB88320 ^ (c >> 1) } else { c >> 1 } }
+        t[i] = c
+    }
+    t
+}
+
+@overflow(wrap)
+priv fn next(mut x: u64) -> u64 { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x }
+
+@inline(never)
+priv fn numbers(n: u64) -> Vec<u64> { let x: u64 = 88172645463325252; let v: Vec<u64> = []; for _ in 0..n { v.push(next(mut x)) }; v }
+
+@inline(never)
+priv fn fib(n: u64) -> u64 { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }
+
+@inline(never)
+priv fn crc(data: [u8]) -> u32 { let c: u32 = 0xFFFFFFFF; for b in data { c = TABLE[((c ^ b.to_u32()) & 255).to_u64()] ^ (c >> 8) }; c ^ 0xFFFFFFFF }
+
+@inline(never)
+priv fn sum_squares(v: [f64]) -> f64 { let s = 0.0; for x in v { s += x * x }; s }
+
+@inline(never)
+priv fn matmul(a: [f64], b: [f64], mut c: [f64], n: u64) {
+    for i in 0..n { for k in 0..n { let x = a[i * n + k]; for j in 0..n { c[i * n + j] += x * b[k * n + j] } } }
+}
+
+@inline(never)
+priv fn area(shapes: [Shape]) -> f64 {
+    let s = 0.0
+    for shape in shapes {
+        s += match shape { .Circle { r } => 3.14159 * r * r, .Rect { w, h } => w * h, .Tri { a, b, c } => (a + b + c) * 0.5 }
+    }
+    s
+}
+
+@inline(never)
+priv fn build_text(n: u64) -> str { let s = ""; for i in 0..n { s.push("item "); s.push("$i"); s.push("\n") }; s }
+
+@inline(never)
+priv fn count_words(text: str) -> u64 { let counts: Map<str, u64> = Map.new(); for word in text.split(" ") { let so_far = counts.get(word) ?? 0; let _ = counts.insert(word.clone(), so_far + 1) }; counts.len() }
+
+@inline(never)
+priv fn names(n: u64) -> u64 { let s: u64 = 0; for i in 0..n { s += NAMES[i & 7].len() }; s }
+
+@inline(never)
+priv fn items(n: u64) -> Vec<Item> { [Item { id: i, name: "name $i", score: i.to_f64() * 0.5, tags: ["a", "b"] } for i in 0..n] }
+
+@inline(never)
+priv fn total(items: Vec<Item>) -> f64 { let s = 0.0; for item in items { if item.tags.len() == 2 && item.name.len() > 4 { s += item.score } }; s }
+
+priv struct Timer { priv name: str, priv started: u64 }
+priv fn begin(name: str) -> Timer { Timer { name: name.clone(), started: std.perf.now_ns() } }
+priv fn Timer.end(t: Timer, count: u64) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("${t.name} ${(std.perf.now_ns() - t.started) * 100 / count}") }
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let n: u64 = 1_000_000
+        let t = begin("push_1M_u64"); let v = numbers(n); t.end(n)
+        let _ = v.len().black_box()
+
+        let sorted = v.clone()
+        t = begin("sort_1M_u64"); sorted.sort(); t.end(n)
+        let _ = sorted[10].black_box()
+
+        let pairs = [(v[i], i) for i in 0..v.len()]
+        t = begin("sort_by_1M_pairs"); pairs.sort_by(|a, b| a.0.cmp(b.0)); t.end(n)
+        let _ = pairs[10].1.black_box()
+
+        t = begin("map_insert_1M"); let seen: Map<u64, u64> = Map.new(); for x in v { let _ = seen.insert(x, x >> 3) }; t.end(n)
+        let hits: u64 = 0
+        t = begin("map_get_1M"); for x in v { hits += (seen.get(x) ?? 0) & 1 }; t.end(n)
+        let _ = hits.black_box()
+
+        t = begin("fib_32"); let _ = fib(32u64.black_box()).black_box(); t.end(7_049_155)
+
+        let bytes = [(x & 255).to_u8() for x in v]
+        t = begin("crc_1MB"); let _ = crc(bytes).black_box(); t.end(n)
+
+        let floats = [(x & 1023).to_f64() for x in v]
+        t = begin("sum_squares_1M"); let _ = sum_squares(floats).black_box(); t.end(n)
+
+        let side: u64 = 256
+        let c: Vec<f64> = Vec.filled(side * side, 0.0)
+        t = begin("matmul_256"); matmul(floats[0..side * side], floats[side * side..2 * side * side], mut c, side); t.end(side * side * side)
+        let _ = c[7].black_box()
+
+        let shapes: Vec<Shape> = []
+        for x in v { let f = (x & 255).to_f64(); shapes.push(if x % 3 == 0 { .Circle { r: f } } else if x % 3 == 1 { .Rect { w: f, h: 2.0 } } else { .Tri { a: f, b: 1.0, c: 2.0 } }) }
+        t = begin("match_1M_enums"); let _ = area(shapes).black_box(); t.end(n)
+
+        t = begin("build_text_300k"); let text = build_text(300_000); t.end(300_000)
+        let words = text.replace("\n", " ")
+        t = begin("count_words_600k"); let _ = count_words(words).black_box(); t.end(600_000)
+        t = begin("const_text_table_1M"); let _ = names(n.black_box()).black_box(); t.end(n)
+
+        t = begin("make_200k_structs"); let made = items(200_000); t.end(200_000)
+        t = begin("walk_200k_structs"); let _ = total(made).black_box(); t.end(200_000)
+        t = begin("sort_200k_by_text"); made.sort_by(|a, b| a.name.cmp(b.name)); t.end(200_000)
+        let _ = made[3].id.black_box()
+    }
+}

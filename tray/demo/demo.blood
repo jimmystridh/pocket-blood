@@ -1,0 +1,96 @@
+/// The app with a made-up Pocket, for looking at it without a device. It keeps its files in a temporary
+/// folder and only logs notifications.
+namespace pocket_tray
+
+/// Runs the app with a made-up Pocket until the user quits. With `demo rehearse`, clicks through
+/// the menu by itself, writes to stderr what the menu bar shows, and quits.
+pub fn demo() -> u8 needs {
+    FakeAgent, pocket.AgentWatch, Kit, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Unix, std.Log,
+    std.tasks.Tasks, objc.Runtime, objc.ClassRuntime, objc.BlockRuntime,
+} {
+    let acts: Vec<Act> = if std.sys.Env.arg(1) == .Some("rehearse") { rehearsal() } else { [] }
+    std.testing.with_temp_dir<u8>("pocket-tray-demo") { folder => run_demo(folder, acts) catch { e => failed("$e") } } catch { e => failed(pocket.io_message(e)) }
+}
+
+priv fn failed(why: str) -> u8 needs { std.Log } {
+    std.Log.error(why)
+    1
+}
+
+priv fn give_up(why: str) needs { std.Log, pocket.AgentWatch } {
+    std.Log.error(why)
+    pocket.AgentWatch.ask(.Quit)
+}
+
+priv fn rehearsal() -> Vec<Act> {
+    let look: Act = .Do { command: .Describe }
+    let acts: Vec<Act> = [.Wait { ns: pocket.SECOND }, look.clone()]
+    for click in [Click.Primary, .Primary, .StopRecording, .Usb, .DeleteAfter, .SetClock, .Connection, .Quit] {
+        acts.push(.Do { command: .Press { identifier: click.identifier() } })
+        acts.push(.Wait { ns: pocket.SECOND })
+        if !(click is .Quit) { acts.push(look.clone()) }
+    }
+    acts
+}
+
+priv fn run_demo(folder: str, acts: Vec<Act>) -> u8 needs {
+    FakeAgent, pocket.AgentWatch, Kit, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Unix, std.Log, std.tasks.Tasks,
+    objc.Runtime, objc.ClassRuntime, objc.BlockRuntime,
+} fails { pocket.Error } {
+    let store = pocket.Store { root: "$folder/recordings", layout: .Dated }
+    let _ = store.save(made_up("2026-12-07", "20261207090000", 2730)?, std.bytes.of_str("not really audio"), true, .Ble)?
+    let waiting = made_up("2026-12-08", "20261208140000", 95)?
+    scope {
+        let agent = fork { play_agent(waiting) }
+        let setup = TraySetup { folder: .Some(store.root.clone()), prefs_path: prefs_path("$folder/device.lock") }
+        run_tray(setup, false, acts) catch { e => give_up(pocket.io_message(e)) }
+        std.tasks.Task.join_ok(move agent)
+    }
+    for control in FakeAgent.asked() { std.Log.info("the agent was asked: $control") }
+    0
+}
+
+priv fn made_up(date: str, name: str, seconds: u32) -> pocket.Recording fails { pocket.Error } { pocket.Recording { id: pocket.RecordingId.parse(date, name)?, duration_s: seconds } }
+
+/// Connects, then does what is asked, until told to quit.
+priv fn play_agent(waiting: pocket.Recording) needs { FakeAgent, std.sys.Clock } {
+    let now = pocket.moment_now()
+    let status = pocket.AgentStatus {
+        link: .Connected { since: now },
+        device: .Some(pocket.DeviceInfo { seen_at: now, battery: .Some(82), free_mb: .Some(59_600), total_mb: .Some(61_032), firmware: .Some("1.8.9"), usb: .Some(false), mode: .Some(.Conversation) }),
+        on_device: .Some([pocket.OnDevice { recording: waiting.clone(), downloaded: false }]),
+    }
+    FakeAgent.set_status(status)
+    let done: u64 = 0
+    while true {
+        let asked = FakeAgent.asked()
+        while done < asked.len() {
+            if asked[done] is .Quit { return }
+            play(mut status, asked[done])
+            FakeAgent.set_status(status)
+            done += 1
+        }
+        pocket.pause(pocket.SECOND / 20)
+    }
+}
+
+priv fn play(mut status: pocket.AgentStatus, control: pocket.Control) needs { FakeAgent, std.sys.Clock } {
+    let now = pocket.moment_now()
+    match control {
+        .Record { action } => match action {
+            .Start => status.recording = .Some(pocket.RecordingStatus { name: "20261209101500", paused: false, elapsed_s: 0, as_of: now, live_bytes: 0, live_path: .None, partial: false })
+            .Stop => {
+                status.recording = .None
+                status.last_sync = .Some(pocket.SyncSummary { at: now, saved: 1 })
+                FakeAgent.tell(.Saved { name: "20261209101500", path: "/nowhere/20261209101500.mp3", duration_s: 2, verified: true })
+            }
+            .Pause | .Resume => if status.recording is .Some(r) { status.recording = .Some(pocket.RecordingStatus { paused: action is .Pause, elapsed_s: r.elapsed_at(now), as_of: now, ..r.clone() }) }
+        }
+        .SetUsb { on } => if status.device is .Some(device) { status.device = .Some(pocket.DeviceInfo { usb: .Some(on), ..device.clone() }) }
+        .DeleteAfter { on } => status.delete_after = on
+        .SetClock => FakeAgent.tell(.Failed { what: "Could not set the clock", why: "a made-up Pocket has none" })
+        .Release => status.link = .Released
+        .Reconnect => status.link = .Connected { since: now }
+        _ => {}
+    }
+}

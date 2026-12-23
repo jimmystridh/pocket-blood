@@ -1,0 +1,104 @@
+/// The menu as data: every item with its text, whether it can be clicked and its check, in order.
+namespace pocket_tray
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ItemKind { Line, Check, Submenu, Separator }
+
+/// One item of a menu. A click on it comes back as its `id`, which is also how it is found again when
+/// the menu changes: ids are unique within a menu.
+@derive(Eq, Show, std.Json)
+pub struct Item {
+    pub id: str
+    pub title: str = ""
+    pub enabled: bool = false
+    pub checked: bool = false
+    pub kind: ItemKind = .Line
+    pub items: Vec<Item> = []
+}
+
+/// Everything the menu bar shows.
+@derive(Eq, Show, std.Json)
+pub struct Display { pub face: Face, pub title: Option<str>, pub tooltip: str, pub menu: Vec<Item> }
+
+pub fn display_of(s: Snapshot, now: pocket.Moment, zone: Zone) -> Display needs { std.sys.Clock } {
+    Display { face: face_of(s), title: title_line(s, now), tooltip: tooltip(s, now), menu: menu_items(s, now, zone) }
+}
+
+priv fn info(id: str, title: str) -> Item { Item { id: id.clone(), title: title.clone() } }
+priv fn action(click: Click, title: str, enabled: bool) -> Item { Item { id: click.identifier(), title: title.clone(), enabled } }
+priv fn check(click: Click, title: str, enabled: bool, checked: bool) -> Item { Item { id: click.identifier(), title: title.clone(), enabled, checked, kind: .Check } }
+priv fn submenu(id: str, title: str, enabled: bool, move items: Vec<Item>) -> Item { Item { id: id.clone(), title: title.clone(), enabled, kind: .Submenu, items: move items } }
+priv fn separator(before: str) -> Item { Item { id: "before-$before", kind: .Separator } }
+
+pub fn menu_items(s: Snapshot, now: pocket.Moment, zone: Zone) -> Vec<Item> needs { std.sys.Clock } {
+    let can = what_can_be_done(s)
+    let device = s.device()
+    let items: Vec<Item> = [info("headline", headline(s, now))]
+    if recording_lines(s) is .Some((name, live)) {
+        items.push(info("recording-name", name))
+        items.push(info("recording-live", live))
+    }
+    items.push(info("battery", if device is .Some(d) { battery_and_storage(d) } else { "Battery unknown" }))
+    items.push(info("details", if device is .Some(d) { detail_line(d) ?? "" } else { "" }))
+    items.push(info("seen", seen_line(s, now)))
+    items.push(separator("recording"))
+    items.push(primary_item(s, can))
+    items.push(action(.StopRecording, "Stop recording", can.stop))
+    items.push(separator("downloads"))
+    items.push(info("activity", activity_line(s, now)))
+    items.push(submenu("history", "Recent recordings", true, history_items(s.history, now, zone)))
+    items.push(submenu("on-device", "Recordings on the Pocket", can.on_device, on_device_items(s.status, now, zone)))
+    items.push(action(.SyncNow, "Sync now", can.sync && s.has_folder))
+    let (over_wifi, over_wifi_on) = wifi_line(s.status)
+    items.push(action(.DownloadOverWifi, over_wifi, over_wifi_on && s.has_folder))
+    items.push(separator("settings"))
+    items.push(action(.SetClock, "Set the Pocket's clock now", can.clock))
+    items.push(check(.Usb, "USB storage", can.usb, s.is_usb_on()))
+    items.push(check(.DeleteAfter, "Delete from the Pocket after download", s.has_folder, s.deletes_after()))
+    items.push(separator("folder"))
+    items.push(action(.OpenFolder, "Open recordings folder", s.has_folder))
+    items.push(connection_item(s))
+    items.push(separator("app"))
+    let (login, login_on, login_checked) = login_line(s.login)
+    items.push(check(.OpenAtLogin, login, login_on, login_checked))
+    items.push(action(.Quit, "Quit Pocket Tray", true))
+    items
+}
+
+/// Whether downloaded recordings are deleted from the Pocket: the agent knows, once there is one.
+pub fn Snapshot.deletes_after(s: Snapshot) -> bool { if s.problem is .None { s.status.delete_after } else { s.delete_after } }
+
+priv fn primary_item(s: Snapshot, can: Enabled) -> Item {
+    match s.status.recording {
+        .Some(recording) => if recording.paused { action(.Primary, "Resume recording", can.resume) } else { action(.Primary, "Pause recording", can.pause) }
+        .None => action(.Primary, "Start recording", can.start)
+    }
+}
+
+priv fn connection_item(s: Snapshot) -> Item {
+    match link_action(s.status.link) {
+        .Some((text, _)) => action(.Connection, text, s.problem is .None && !s.status.work.is_over_wifi())
+        .None => action(.Connection, "Reconnect", false)
+    }
+}
+
+priv fn history_items(entries: Vec<Entry>, now: pocket.Moment, zone: Zone) -> Vec<Item> needs { std.sys.Clock } {
+    if entries.is_empty() { return [info("no-history", "None yet")] }
+    [action(.ShowSaved { path: e.path.clone() }, history_line(e, now, zone), true) for e in entries]
+}
+
+/// The recordings on the device, the newest first.
+priv fn on_device_items(status: pocket.AgentStatus, now: pocket.Moment, zone: Zone) -> Vec<Item> needs { std.sys.Clock } {
+    let items: Vec<Item> = []
+    if status.on_device is .Some(listed) {
+        for item in listed {
+            let id = item.recording.id
+            items.push(submenu("on-device:$id", on_device_line(item, now, zone), true, [
+                action(.Download { id: id.clone() }, if item.downloaded { "Download again" } else { "Download" }, true),
+                action(.Delete { id: id.clone() }, "Delete from the Pocket", true),
+            ]))
+        }
+    }
+    items.reverse()
+    if items.is_empty() { [info("nothing-on-device", "None")] } else { items }
+}

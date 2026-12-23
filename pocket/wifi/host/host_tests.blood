@@ -1,0 +1,208 @@
+/// The host WiFi layers against a scripted operating system, and the real one with harmless programs.
+/// Nothing here runs `networksetup`.
+namespace pocket
+
+priv const PORTS: str = "
+Hardware Port: Thunderbolt Bridge
+Device: bridge0
+Ethernet Address: 36:74:08:b0:82:00
+
+Hardware Port: Wi-Fi
+Device: en0
+Ethernet Address: 3c:22:fb:00:00:00
+"
+
+test "backend names round trip" {
+    for name in ["auto", "networksetup", "manual"] { assert "${parse_wifi_backend(name)?}" == name }
+    let refusal = try { "${parse_wifi_backend("airport")?}" } catch { e => "$e" }
+    assert refusal == "unknown WiFi backend airport"
+    assert WifiBackend.Auto.resolve() == .Networksetup && WifiBackend.Manual.resolve() == .Manual
+}
+
+test "output summaries" {
+    let output = CommandOutput { code: 1, stdout: "first\nsecond\n", stderr: "oops\n" }
+    assert output.text() == "first\nsecond\noops" && output.summary() == "oops"
+    assert CommandOutput.failed(4, "").summary() == "exit code 4"
+    assert CommandOutput.ok(" yes \n").text() == "yes"
+}
+
+test "hardware ports are parsed" {
+    let ports = parse_hardware_ports(PORTS)
+    assert ports == [HardwarePort { name: "Thunderbolt Bridge", device: "bridge0" }, HardwarePort { name: "Wi-Fi", device: "en0" }]
+    assert wifi_interface(ports) == .Some("en0")
+    assert wifi_interface([]) is .None
+}
+
+test "the current network is read when macOS tells it" {
+    assert current_network("Current Wi-Fi Network: Home\n") == .Some("Home")
+    assert current_network("You are not associated with an AirPort network.\n") is .None
+}
+
+test "failures are recognized with exit code 0 too" {
+    assert reports_failure(.ok("Could not find network PKT.\n")) && reports_failure(.ok("** Error: Unable to commit changes to network database.\n"))
+    assert reports_failure(.ok("Failed to join network PKT.\n")) && reports_failure(.failed(1, ""))
+    assert !reports_failure(.ok(""))
+}
+
+test "networksetup commands are spelled as it wants them" {
+    let commands: Vec<(NetworksetupCommand, str)> = [
+        (.ListPorts, "-listallhardwareports"), (.CurrentNetwork { iface: "en0" }, "-getairportnetwork en0"),
+        (.Join { iface: "en0", ssid: "PKT", password: .Some("PW") }, "-setairportnetwork en0 PKT PW"), (.Join { iface: "en0", ssid: "Home", password: .None }, "-setairportnetwork en0 Home"),
+        (.Forget { iface: "en0", ssid: "PKT" }, "-removepreferredwirelessnetwork en0 PKT"),
+        (.Power { iface: "en0", on: true }, "-setairportpower en0 on"), (.Power { iface: "en0", on: false }, "-setairportpower en0 off"),
+    ]
+    for (command, line) in commands { assert std.text.join(command.arguments(), " ") == line }
+}
+
+/// What went wrong in an operation of the host WiFi, or "".
+priv fn host_problem(operation: str) -> str needs { HostWifi } {
+    try {
+        if operation == "setup" { HostWifi.setup()? }
+        if operation == "prepare" { HostWifi.prepare("PKT", "PASSWORD")? }
+        if operation == "leave" { HostWifi.leave()? }
+        if operation == "restore" { HostWifi.restore()? }
+        if operation == "join" { let _ = HostWifi.join("PKT", 0)? }
+        ""
+    } catch { e => "$e" }
+}
+
+priv fn mac_host(network: str) -> FakeHost {
+    FakeHost { replies: [
+        FakeReply { prefix: "networksetup -listallhardwareports", outputs: [.ok(PORTS)] },
+        FakeReply { prefix: "networksetup -getairportnetwork", outputs: [.ok(network)] },
+    ] }
+}
+
+test "an unknown network is restored by turning WiFi off and on, once the device's is forgotten" {
+    provide { std.sys.Clock.Test, std.Log.Null, HostSystem.Fake(mac_host("You are not associated with an AirPort network.\n")), HostWifi.Networksetup(.None) } {
+        for operation in ["setup", "prepare", "restore"] { assert host_problem(operation) == "" }
+        assert FakeHostControl.calls() == [
+            "networksetup -listallhardwareports", "networksetup -getairportnetwork en0", "networksetup -removepreferredwirelessnetwork en0 PKT",
+            "networksetup -setairportpower en0 off", "networksetup -setairportpower en0 on",
+        ]
+        assert std.sys.Clock.now() == SECOND
+    }
+}
+
+test "a known network is rejoined without turning WiFi off" {
+    provide { std.sys.Clock.Test, std.Log.Null, HostSystem.Fake(mac_host("Current Wi-Fi Network: Home\n")), HostWifi.Networksetup(.Some("en7")) } {
+        for operation in ["setup", "prepare", "restore"] { assert host_problem(operation) == "" }
+        assert FakeHostControl.calls() == ["networksetup -getairportnetwork en7", "networksetup -removepreferredwirelessnetwork en7 PKT", "networksetup -setairportnetwork en7 Home"]
+    }
+}
+
+test "a known network that cannot be rejoined falls back to turning WiFi off and on" {
+    let host = mac_host("Current Wi-Fi Network: Home\n")
+    host.replies.push(FakeReply { prefix: "networksetup -setairportnetwork en0 Home", outputs: [.ok("Could not find network Home.\n")] })
+    provide { std.sys.Clock.Test, std.Log.Null, HostSystem.Fake(host), HostWifi.Networksetup(.None) } {
+        for operation in ["setup", "prepare", "restore"] { assert host_problem(operation) == "" }
+        let calls = FakeHostControl.calls()
+        assert calls[calls.len() - 1] == "networksetup -setairportpower en0 on"
+    }
+}
+
+test "restoring reports what it could not do, and does the rest" {
+    let host = mac_host("")
+    host.replies.push(FakeReply { prefix: "networksetup -removepreferredwirelessnetwork", outputs: [.ok("** Error: Unable to commit changes to network database.\n")] })
+    host.replies.push(FakeReply { prefix: "networksetup -setairportpower en0 on", outputs: [.failed(1, "no power")] })
+    provide { std.sys.Clock.Test, std.Log.Null, HostSystem.Fake(host), HostWifi.Networksetup(.None) } {
+        for operation in ["setup", "prepare"] { assert host_problem(operation) == "" }
+        assert host_problem("restore") == "could not remove PKT from the preferred networks (** Error: Unable to commit changes to network database.); remove it in System Settings > Wi-Fi; could not turn WiFi off and on: no power"
+        let calls = FakeHostControl.calls()
+        assert calls[calls.len() - 1] == "networksetup -setairportpower en0 on"
+    }
+}
+
+test "a Mac without WiFi, or without networksetup, says so" {
+    provide { std.sys.Clock.Test, std.Log.Null, HostSystem.Fake(FakeHost {}), HostWifi.Networksetup(.None) } {
+        assert host_problem("setup") == "no Wi-Fi hardware port found"
+        assert host_problem("join") == "join before prepare"
+    }
+    let missing = FakeHost { replies: [FakeReply { prefix: "networksetup", outputs: [.failed(127, "networksetup: No such file or directory (os error 2)")] }] }
+    provide { std.sys.Clock.Test, std.Log.Null, HostSystem.Fake(missing), HostWifi.Networksetup(.None) } {
+        assert host_problem("setup") == "networksetup is not usable: networksetup: No such file or directory (os error 2)"
+    }
+}
+
+/// Joins in turns of 200 ms, as a session does. Gives how many turns it took, or `None` when it did not
+/// join by `deadline`.
+priv fn join_in_turns(deadline: u64) -> Option<u64> needs { HostWifi, std.sys.Clock } fails { Error } {
+    let turns: u64 = 0
+    while std.sys.Clock.now() < deadline {
+        turns += 1
+        let turn_ends = std.sys.Clock.now() + 200 * MILLISECOND
+        if HostWifi.join("PKT", turn_ends)? { return .Some(turns) }
+        assert std.sys.Clock.now() == turn_ends
+    }
+    .None
+}
+
+test "joining gives the password, retries a failure, and never asks again while a join runs" {
+    let host = FakeHost {
+        replies: [FakeReply { prefix: "networksetup -setairportnetwork en0 PKT", outputs: [.ok("Could not find network PKT.\n"), .ok("")] }]
+        runs_for: 3 * SECOND, address_at: .Some(13 * SECOND),
+    }
+    provide { std.sys.Clock.Test, std.Log.Null, HostSystem.Fake(host), HostWifi.Networksetup(.Some("en0")) } {
+        assert host_problem("prepare") == ""
+        assert join_in_turns(60 * SECOND)?.is_some()
+        // 3 s to fail, 5 s without an address, 1 s of rest, 3 s to join, and the address 1 s later.
+        assert std.sys.Clock.now() == 13 * SECOND
+        assert FakeHostControl.calls() == ["networksetup -setairportnetwork en0 PKT PASSWORD", "networksetup -setairportnetwork en0 PKT PASSWORD"]
+        assert FakeHostControl.abandoned() == 0
+    }
+}
+
+test "restoring in the middle of a join ends it first" {
+    provide { std.sys.Clock.Test, std.Log.Null, HostSystem.Fake(FakeHost { runs_for: 3 * SECOND }), HostWifi.Networksetup(.Some("en0")) } {
+        assert host_problem("prepare") == ""
+        assert join_in_turns(SECOND)? is .None
+        assert host_problem("restore") == ""
+        assert FakeHostControl.abandoned() == 1
+        assert FakeHostControl.calls() == [
+            "networksetup -setairportnetwork en0 PKT PASSWORD", "networksetup -removepreferredwirelessnetwork en0 PKT",
+            "networksetup -setairportpower en0 off", "networksetup -setairportpower en0 on",
+        ]
+    }
+}
+
+/// Keeps what the user was told.
+priv shareable service ToldSteps { fn told() -> Vec<ManualStep>; }
+
+priv fn no_steps() -> std.sync.Shared<std.sync.Mutex<Vec<ManualStep>>> { std.sync.Shared.new_mutex<Vec<ManualStep>>([]) }
+
+priv layer ManualPrompt.Kept: ManualPrompt, ToldSteps {
+    let steps: std.sync.Shared<std.sync.Mutex<Vec<ManualStep>>> = no_steps()
+    fn tell(step: ManualStep) { std.sync.Shared.with_mutex<Vec<ManualStep>, ()>(steps, { (mut s: Vec<ManualStep>) -> () => s.push(step.clone()) }) }
+    fn told() -> Vec<ManualStep> { std.sync.Shared.with_mutex<Vec<ManualStep>, Vec<ManualStep>>(steps, { (mut s: Vec<ManualStep>) -> Vec<ManualStep> => s.clone() }) }
+}
+
+test "by hand, the user is told each step and an address is waited for" {
+    provide { std.sys.Clock.Test, std.Log.Null, HostSystem.Fake(FakeHost { address_at: .Some(7 * SECOND) }), ManualPrompt.Kept, HostWifi.Manual } {
+        assert host_problem("setup") == "" && host_problem("prepare") == ""
+        assert !HostWifi.join("PKT", 5 * SECOND)?
+        assert std.sys.Clock.now() == 5 * SECOND
+        assert HostWifi.join("PKT", 10 * SECOND)?
+        assert host_problem("leave") == "" && host_problem("restore") == ""
+        assert ToldSteps.told() == [.Join { ssid: "PKT", password: "PASSWORD" }, .Rejoin, .SwitchBack]
+        assert "${ManualStep.Join { ssid: "PKT", password: "PW" }}" == "Join the WiFi network PKT (password PW) now."
+    }
+}
+
+test "the real system runs programs in the background and tells how they ended" {
+    provide { std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live, std.Log.Null, HostSystem.Live } {
+        assert run_program("/bin/sh", ["-c", "echo out; echo err >&2; exit 3"], 5 * SECOND) == CommandOutput { code: 3, stdout: "out\n", stderr: "err\n" }
+        assert run_program("pocket-no-such-program", [], 5 * SECOND) == CommandOutput { code: 127, stderr: "pocket-no-such-program: No such file or directory (os error 2)" }
+        assert run_program("/bin/sleep", ["30"], 50 * MILLISECOND) == CommandOutput { code: 124, stderr: "/bin/sleep: timed out after 0s" }
+        HostSystem.start("/bin/sh", ["-c", "sleep 0.2; echo done"], 5 * SECOND)
+        assert HostSystem.finished(0) is .None
+        assert HostSystem.finished(std.sys.Clock.now() + 5 * SECOND) == .Some(.ok("done\n"))
+        assert HostSystem.finished(0) is .None
+        let started = std.sys.Clock.now()
+        HostSystem.start("/bin/sleep", ["30"], 60 * SECOND)
+        HostSystem.abandon()
+        assert HostSystem.finished(0) is .None
+        // Left running: the layer ends it.
+        HostSystem.start("/bin/sleep", ["30"], 60 * SECOND)
+        assert std.sys.Clock.now() - started < 10 * SECOND
+    }
+}

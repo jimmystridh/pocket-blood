@@ -1,0 +1,293 @@
+/// `explore`, `sniff`, `probe`: raw GATT diagnostics, for firmware nobody has decoded yet.
+namespace pocket_cli
+
+priv const CONNECT_TIMEOUT: u64 = 15_000_000_000
+/// How long the device has to take the session key.
+priv const KEY_WAIT: u64 = 3_000_000_000
+/// More than this on one characteristic is likely audio.
+priv const HIGH_VOLUME: u64 = 1000
+
+priv fn open_gatt(ctx: Ctx) -> pocket.LinkId needs { pocket.Gatt, std.sys.Stdio } fails { Failure } {
+    let address = ctx.settings.require_address()?
+    ctx.ui.note("Connecting to $address...")
+    pocket.Gatt.open_gatt(address, CONNECT_TIMEOUT) catch {
+        pocket.Error.Interrupted => fail .Interrupted
+        e => fail failure("could not connect to $address; make sure the device is on and not connected to the vendor app: $e")
+    }
+}
+
+priv fn close_gatt(link: pocket.LinkId) needs { pocket.Gatt } { pocket.Gatt.close_gatt(link) catch { _ => {} } }
+
+/// `uuid (name)`.
+priv fn gatt_label(uuid: str, name: Option<str>) -> str { if name is .Some(known) { "$uuid ($known)" } else { uuid.clone() } }
+
+priv fn characteristic_label(uuid: str) -> str { gatt_label(uuid, pocket.characteristic_name(uuid)) }
+
+pub fn gatt_value_text(uuid: str, value: [u8]) -> str {
+    if uuid == pocket.UUID_BATTERY_LEVEL && value.len == 1 { return "${value[0]}%" }
+    if pocket.as_text(value) is .Some(text) { "\"$text\"" } else { hex_text(value) }
+}
+
+pub fn run_explore(ctx: Ctx) needs { CommandServices } fails { Failure, pocket.Error } {
+    let turn = ctx.take_turn("explore")?
+    defer turn.end()
+    let link = open_gatt(ctx)?
+    let explored = pocket.explore(link)
+    close_gatt(link)
+    check_not_interrupted()?
+
+    let ui = ctx.ui
+    let custom = false
+    for service in explored {
+        let name = pocket.service_name(service.uuid)
+        custom = custom || name is .None
+        ui.line(if name is .Some { ui.paint(gatt_label(service.uuid, name), .Cyan) } else { "${ui.paint(service.uuid, .Cyan)} (custom)" })
+        for c in service.characteristics { show_characteristic(ui, c) }
+    }
+    if custom { ui.note("Custom services found. Characteristics that notify (N) may stream audio; those written to (W, Wn) likely take commands. docs/protocol.md has the Pocket's map.") }
+    ui.emit(Json.object([("services", Json.list([service_json(s) for s in explored]))]))
+}
+
+priv fn show_characteristic(ui: Ui, explored: pocket.Explored) needs { std.sys.Stdio } {
+    let c = explored.characteristic
+    let hint = if c.properties.hint() is .Some(guess) { "  << $guess" } else { "" }
+    ui.line("  ${ui.paint(characteristic_label(c.uuid), .Green)} [${c.properties.short()}]${ui.paint(hint, .Yellow)}")
+    match explored.value {
+        .Some(.Ok(value)) => ui.line("      value: ${gatt_value_text(c.uuid, value)}")
+        .Some(.Err(_)) => ui.line("      value: (read failed)")
+        .None => {}
+    }
+    for descriptor in c.descriptors { ui.line(ui.paint("      $descriptor (descriptor)", .Dim)) }
+}
+
+priv fn service_json(service: pocket.ExploredService) -> Json {
+    Json.object([
+        ("uuid", Json.text(service.uuid))
+        ("name", Json.text_or_null(pocket.service_name(service.uuid)))
+        ("characteristics", Json.list([characteristic_json(c) for c in service.characteristics]))
+    ])
+}
+
+priv fn characteristic_json(explored: pocket.Explored) -> Json {
+    let c = explored.characteristic
+    Json.object([
+        ("uuid", Json.text(c.uuid))
+        ("name", Json.text_or_null(pocket.characteristic_name(c.uuid)))
+        ("properties", Json.texts(c.properties.names()))
+        ("descriptors", Json.texts(c.descriptors))
+        ("value", match explored.value {
+            .Some(.Ok(value)) => Json.text(hex_text(value))
+            .Some(.Err(error)) => Json.object([("error", Json.text(error))])
+            .None => JSON_NULL.clone()
+        })
+    ])
+}
+
+pub fn run_sniff(ctx: Ctx) needs { CommandServices } fails { Failure, pocket.Error } {
+    let turn = ctx.take_turn("sniff")?
+    defer turn.end()
+    let link = open_gatt(ctx)?
+    let ui = ctx.ui
+    let seconds = ctx.args.whole("duration") ?? 0
+    let skip: Vec<str> = if ctx.args.flag("uart") { [] } else { [pocket.UUID_UART_RX.clone()] }
+    ui.line(ui.paint("Listening for ${seconds}s (Ctrl-C stops early)...", .Bold))
+    let seen: Vec<str> = []
+    let sniffed = pocket.sniff(link, seconds.saturating_mul(pocket.SECOND), skip, { => Interrupts.pending() }, { n => {
+        if !seen.contains(n.characteristic) {
+            seen.push(n.characteristic.clone())
+            ui.note("  first data on ${pocket.short_uuid(n.characteristic)}: ${pocket.describe_bytes(n.data, 16)}")
+        }
+    } })
+    // A stopped wait looks like a lost connection.
+    if Interrupts.pending() { sniffed.disconnected = false }
+    close_gatt(link)
+    report_sniffed(ctx, sniffed)?
+}
+
+priv fn report_sniffed(ctx: Ctx, sniffed: pocket.Sniffed) needs { std.sys.Stdio, std.sys.Fs } fails { Failure } {
+    let ui = ctx.ui
+    for uuid in sniffed.subscribed { ui.note("Subscribed: ${characteristic_label(uuid)}") }
+    for (uuid, why) in sniffed.refused { ui.warn("could not subscribe to $uuid: $why") }
+    if sniffed.disconnected { ui.warn("the device dropped the connection") }
+    let seconds = sniffed.elapsed.to_f64() / pocket.SECOND.to_f64()
+    ui.line(ui.paint("\nSummary (${std.text.fmt_f64_fixed(seconds, 0)}s):", .Bold))
+    let streams = sniffed.streams.clone()
+    streams.sort_by { a, b => b.data.len().cmp(a.data.len()) }
+    if streams.len() == 0 { ui.line("No data from any characteristic. The device may need a command first: try probe, or start a recording on the device and sniff again.") }
+    for stream in streams { ui.line(stream_line(ui, stream, seconds)) }
+    let dumped = if ctx.args.text("dump") is .Some(path) && sniffed.busiest() is .Some(stream) { dump_stream(ui, ctx.vars.expand(path), stream)? } else { JSON_NULL.clone() }
+    ui.emit(Json.object([
+        ("seconds", Json.decimal(seconds))
+        ("subscribed", Json.texts(sniffed.subscribed))
+        ("refused", Json.list([Json.object([("uuid", Json.text(uuid)), ("error", Json.text(why))]) for (uuid, why) in sniffed.refused]))
+        ("disconnected", Json.bool(sniffed.disconnected))
+        ("streams", Json.list([Json.object([("uuid", Json.text(s.characteristic)), ("packets", Json.number(s.packets)), ("bytes", Json.number(s.data.len()))]) for s in streams]))
+        ("dump", dumped)
+    ]))
+}
+
+/// What came from one characteristic in `seconds`.
+pub fn stream_line(ui: Ui, stream: pocket.SniffedStream, seconds: f64) -> str {
+    let rate = if seconds > 0.0 { stream.data.len().to_f64() / seconds } else { 0.0 }
+    let line = "  ${characteristic_label(stream.characteristic)}: ${pocket.group_thousands(stream.data.len())} bytes, ${stream.packets} packets, ${std.text.fmt_f64_fixed(rate, 0)} B/s, last ${pocket.describe_bytes(stream.last, 16)}"
+    if stream.data.len() > HIGH_VOLUME { ui.paint("$line  << high volume (likely audio)", .Green) } else { line }
+}
+
+/// Saves what `stream` carried to `path`; answers the path.
+priv fn dump_stream(ui: Ui, path: str, stream: pocket.SniffedStream) -> Json needs { std.sys.Stdio, std.sys.Fs } fails { Failure } {
+    let (data, kind): (Vec<u8>, str) = match pocket.mp3_from(stream.data) { .Some(audio) => (audio, "MP3 audio"), .None => (stream.data.clone(), "raw data") }
+    std.sys.Fs.write(path, data) catch { e => fail io_failure("could not write $path", e) }
+    ui.success("Saved the busiest stream ($kind, ${pocket.group_thousands(data.len())} bytes) to $path")
+    Json.text(path)
+}
+
+/// `text`, or the bytes of `0x…` hex.
+pub fn probe_payload(text: str) -> Vec<u8> fails { Failure } {
+    if !text.starts_with("0x") && !text.starts_with("0X") { return std.bytes.of_str(text) }
+    let kept: Vec<u8> = []
+    for i in 2..text.len() { if !is_space(text.byte(i)) { kept.push(text.byte(i)) } }
+    let digits = std.text.from_utf8_lossy(kept)
+    let bytes: Vec<u8> = []
+    if hex_problem(digits) is .Some(why) { fail failure("--data $text: not hex (two digits per byte): $why") }
+    let _ = bytes.push_hex_decoded(digits) catch { _ => fail failure("--data $text: not hex (two digits per byte)") }
+    bytes
+}
+
+priv fn hex_problem(digits: str) -> Option<str> {
+    if digits.len() % 2 == 1 { return .Some("Odd number of digits") }
+    let at: u64 = 0
+    while at < digits.len() {
+        let digit = first_character(digits[at..])
+        if digit.len() > 1 || !"0123456789abcdefABCDEF".contains(digit) { return .Some("Invalid character '$digit' at position $at") }
+        at += digit.len()
+    }
+    .None
+}
+
+priv fn is_space(b: u8) -> bool { b == ' ' || b >= 9 && b <= 13 }
+
+priv fn hex_text(bytes: [u8]) -> str {
+    let digits: Vec<u8> = []
+    for b in bytes { digits.push_hex(b.to_u64(), 2, .Lower) }
+    std.text.from_utf8_lossy(digits)
+}
+
+/// The writable characteristic `text` names: a full UUID or its short form.
+pub fn find_characteristic(writable: Vec<pocket.Characteristic>, text: str) -> pocket.Characteristic fails { Failure } {
+    let full = pocket.parse_uuid(text)
+    for c in writable { if full == .Some(c.uuid.clone()) || pocket.same_address(pocket.short_uuid(c.uuid), text) { return c.clone() } }
+    fail failure("no writable characteristic $text; the device has: ${std.text.join([pocket.short_uuid(c.uuid) for c in writable], ", ")}")
+}
+
+/// Sends the session key, so the command characteristic answers.
+priv fn authenticate(ui: Ui, link: pocket.LinkId, writable: Vec<pocket.Characteristic>, key: pocket.SessionKey) needs { pocket.Gatt, std.sys.Clock, std.sys.Stdio, Interrupts } fails { Failure, pocket.Error } {
+    for c in writable {
+        if c.uuid != pocket.UUID_COMMAND { continue }
+        let sent = pocket.Command.Key { key: key.clone() }.encode()
+        let answers = pocket.probe(link, c, std.bytes.of_str(sent), KEY_WAIT)?
+        check_not_interrupted()?
+        for answer in answers {
+            if std.text.from_utf8_lossy(answer.notification.data).contains("MCU&SK&OK") {
+                ui.note("Authenticated.")
+                return
+            }
+        }
+        fail failure("the device did not accept the session key; pass --no-auth to probe anyway")
+    }
+    fail failure("the device has no command characteristic; pass --no-auth")
+}
+
+/// One write, and what came back.
+priv struct ProbeRow { priv written: str, priv sent: Vec<u8>, priv answers: Vec<pocket.ProbeResponse>, priv error: Option<str> }
+
+priv fn show_probe(ui: Ui, row: ProbeRow) needs { std.sys.Stdio } {
+    ui.line("${pocket.short_uuid(row.written)} << ${ui.paint(pocket.describe_bytes(row.sent, 32), .Yellow)}")
+    if row.error is .Some(why) { ui.line(ui.paint("    write failed: $why", .Red)) } else if row.answers.len() == 0 { ui.line(ui.paint("    ... silence", .Dim)) }
+    for r in row.answers { ui.line("    ${ui.paint(pocket.short_uuid(r.notification.characteristic), .Green)} >> ${pocket.describe_bytes(r.notification.data, 32)} (${std.text.fmt_f64_fixed(seconds_of(r), 3)}s)") }
+}
+
+priv fn seconds_of(r: pocket.ProbeResponse) -> f64 { r.after.to_f64() / pocket.SECOND.to_f64() }
+
+/// What `probe` is to do.
+priv struct ProbePlan { priv payloads: Vec<Vec<u8>>, priv wait: u64, priv key: Option<pocket.SessionKey> }
+
+/// The writable characteristics, asked for over a connection of its own.
+priv fn writable_over(ctx: Ctx) -> Vec<pocket.Characteristic> needs { CommandServices } fails { Failure, pocket.Error } {
+    let link = open_gatt(ctx)?
+    let writable = pocket.writable_characteristics(link)
+    close_gatt(link)
+    check_not_interrupted()?
+    writable
+}
+
+/// One connection: authenticates, subscribes, and writes each payload to `target`.
+priv fn probe_over(ctx: Ctx, target: str, plan: ProbePlan, mut rows: Vec<ProbeRow>) needs { CommandServices } fails { Failure, pocket.Error } {
+    let link = open_gatt(ctx)?
+    defer close_gatt(link)
+    let writable = pocket.writable_characteristics(link)
+    let _ = pocket.subscribe_all(link, [pocket.UUID_UART_RX.clone()])
+    if plan.key is .Some(key) { authenticate(ctx.ui, link, writable, key)? }
+    let characteristic = find_characteristic(writable, target)?
+    for payload in plan.payloads {
+        let row = ProbeRow { written: characteristic.uuid.clone(), sent: payload.clone(), answers: [], error: .None }
+        try { row.answers = pocket.probe(link, characteristic, payload, plan.wait)? } catch { e => row.error = .Some("$e") }
+        check_not_interrupted()?
+        show_probe(ctx.ui, row)
+        rows.push(move row)
+    }
+}
+
+priv fn probe_plan(ctx: Ctx) -> ProbePlan needs { std.sys.Stdio } fails { Failure } {
+    let wait = ctx.args.seconds("wait")
+    if !(wait.is_finite() && wait >= 0.0) { fail failure("--wait must be a number of seconds") }
+    let payloads: Vec<Vec<u8>> = if ctx.args.text("data") is .Some(data) { [probe_payload(data)?] } else if ctx.args.flag("sweep") { pocket.default_probes() } else { [std.bytes.of_str(pocket.Command.Battery.encode())] }
+    let key: Option<pocket.SessionKey> = .None
+    if !ctx.args.flag("no_auth") { if ctx.settings.has_key() { key = .Some(ctx.settings.require_key()?) } else { ctx.ui.warn("no session key configured; probing without authenticating") } }
+    ProbePlan { payloads, wait: nanoseconds(wait), key }
+}
+
+pub fn run_probe(ctx: Ctx) needs { CommandServices } fails { Failure, pocket.Error } {
+    let ui = ctx.ui
+    let plan = probe_plan(ctx)?
+    let turn = ctx.take_turn("probe")?
+    defer turn.end()
+
+    let targets: Vec<str> = [ctx.args.text("characteristic") ?? pocket.UUID_COMMAND]
+    if ctx.args.flag("sweep") && ctx.args.text("characteristic") is .None {
+        targets = [c.uuid.clone() for c in writable_over(ctx)?]
+        ui.note("Probing ${targets.len()} writable characteristic(s) with ${plan.payloads.len()} payload(s), reconnecting for each")
+    }
+    let rows: Vec<ProbeRow> = []
+    for i in 0..targets.len() {
+        if i > 0 { pocket.pause(pocket.SECOND) }
+        probe_over(ctx, targets[i], plan, mut rows) catch {
+            Failure.Message { text } => if targets.len() > 1 { ui.error("probing ${targets[i]}: $text") } else { fail failure(text) }
+            pocket.Error.Interrupted => fail Failure.Interrupted
+            e => fail e
+        }
+    }
+
+    let answered: u64 = 0
+    for row in rows { if row.answers.len() > 0 { answered += 1 } }
+    ui.line(ui.paint("\n$answered of ${rows.len()} write(s) got an answer.", .Bold))
+    if answered == 0 && rows.len() > 0 { ui.note("Nothing answered. Press the device's button to start or stop a recording and probe again, or capture what the vendor app writes (docs/protocol.md).") }
+    ui.emit(Json.object([("writes", Json.list([probe_json(row) for row in rows]))]))
+}
+
+priv fn probe_json(row: ProbeRow) -> Json {
+    Json.object([
+        ("characteristic", Json.text(row.written))
+        ("sent", Json.text(hex_text(row.sent)))
+        ("error", Json.text_or_null(row.error))
+        ("responses", Json.list([response_json(r) for r in row.answers]))
+    ])
+}
+
+priv fn response_json(r: pocket.ProbeResponse) -> Json {
+    Json.object([
+        ("characteristic", Json.text(r.notification.characteristic))
+        ("data", Json.text(hex_text(r.notification.data)))
+        ("text", Json.text_or_null(pocket.as_text(r.notification.data)))
+        ("after_s", Json.decimal(seconds_of(r)))
+    ])
+}

@@ -1,0 +1,215 @@
+/// What the agent does with the device: syncing, and what its front end asks for.
+namespace pocket
+
+priv bundle SharedServices = { Radio, AgentDesk, std.sys.Fs, std.sys.Clock, std.Log }
+
+/// The parts of the hub a session works with.
+priv struct Task {
+    credentials: Credentials
+    store: Store
+    live_dir: str
+    fetch: FetchOptions
+    cleanup: CleanupOptions
+    timing: Timing
+}
+
+priv fn Hub.task(h: Hub) -> Task {
+    let config = h.config
+    Task { credentials: h.credentials.clone(), store: config.store.clone(), live_dir: config.live_dir.clone(), fetch: config.fetch.clone(), cleanup: config.cleanup.clone(), timing: config.timing }
+}
+
+priv fn Task.list(t: Task) -> Vec<Recording> needs { Radio, std.sys.Clock, std.Log } fails { Error } { list_recordings(t.credentials.address, t.credentials.key, t.timing)? }
+
+pub fn Hub.show_work(mut h: Hub, move work: Work) needs { AgentDesk } {
+    h.status.work = move work
+    h.changed = true
+    h.publish()
+}
+
+pub fn show_work(hub: std.sync.Shared<std.sync.Mutex<Hub>>, work: Work) needs { AgentDesk } { std.sync.Shared.with_mutex<Hub, ()>(hub, { (mut h: Hub) -> () => h.show_work(work.clone()) }) }
+
+/// Syncs, unless the connection ends first: then nothing is said of it.
+pub fn sync_device(hub: std.sync.Shared<std.sync.Mutex<Hub>>) needs { SharedServices } {
+    std.sync.Shared.with_mutex<Hub, ()>(hub, { (mut h: Hub) -> () => h.sync_begins() })
+    let summary = sync_all(hub) catch { e => SyncSummary { at: moment_now(), error: .Some("$e") } }
+    std.sync.Shared.with_mutex<Hub, ()>(hub, { (mut h: Hub) -> () => if !h.is_over() { h.sync_ended(move summary) } })
+}
+
+/// Downloads what is not downloaded yet, deletes what was if asked, and lists what is left, all
+/// through the hub.
+priv fn sync_all(hub: std.sync.Shared<std.sync.Mutex<Hub>>) -> SyncSummary needs { SharedServices } fails { Error } {
+    let task = std.sync.Shared.with_mutex<Hub, Task>(hub, { (mut h: Hub) -> Task => h.task() })
+    let Credentials { address, key } = task.credentials
+    show_work(hub, .Listing)
+    let recordings = task.list()?
+    show_listed(hub, task.store, recordings)
+    let plan = plan_downloads(task.store, recordings, Selection {})
+    let report = download_each(address, key, task.store, plan.todo, task.fetch) { event => on_sync(hub, event) }?
+    let deleted: u64 = 0
+    if AgentDesk.deletes_after() && report.failed.is_empty() {
+        show_work(hub, .Deleting)
+        let candidates = find_downloaded(address, key, task.store, task.cleanup)?
+        if !candidates.deletable.is_empty() { deleted = delete_recordings(address, key, candidates.deletable, task.timing) { _, _ => {} }?.deleted() }
+    }
+    show_work(hub, .Listing)
+    let left = task.list()?
+    let storage = free_space(task)?
+    show_listed(hub, task.store, left)
+    if storage is .Some(space) {
+        let now = moment_now()
+        std.sync.Shared.with_mutex<Hub, ()>(hub, { (mut h: Hub) -> () => h.note_device(now) { mut d =>
+            d.free_mb = .Some(space.free_mb)
+            d.total_mb = .Some(space.total_mb)
+        } })
+    }
+    SyncSummary { at: moment_now(), saved: report.saved.len(), failed: report.failed.len(), deleted }
+}
+
+/// A session of its own.
+priv fn Task.pocket(t: Task) -> Pocket needs { Radio, std.sys.Clock, std.Log } fails { Error } { Pocket.connect(t.credentials.address, t.credentials.key, t.timing)? }
+
+priv fn free_space(task: Task) -> Option<Storage> needs { Radio, std.sys.Clock, std.Log } fails { Error } {
+    let pocket = task.pocket()?
+    defer Pocket.close(move pocket)
+    try { .Some(pocket.storage()?) } catch { _ => .None }
+}
+
+priv fn show_listed(hub: std.sync.Shared<std.sync.Mutex<Hub>>, store: Store, recordings: Vec<Recording>) needs { AgentDesk, std.sys.Fs, std.Log } {
+    let on_device: Vec<OnDevice> = [OnDevice { downloaded: !store.needs_download(recording.id), recording: recording.clone() } for recording in recordings]
+    std.sync.Shared.with_mutex<Hub, ()>(hub, { (mut h: Hub) -> () =>
+        h.status.on_device = .Some(on_device.clone())
+        h.changed = true
+        h.publish()
+    })
+}
+
+priv fn on_sync(hub: std.sync.Shared<std.sync.Mutex<Hub>>, event: SyncEvent) needs { SharedServices } {
+    match event {
+        .Started { index, total, recording } => {
+            run_errands(hub)
+            show_work(hub, .Downloading { index, total, name: recording.id.name.clone(), received: 0, size: .None })
+        }
+        .Fetch { event: .Progress { progress } } => {
+            let now = std.sys.Clock.now()
+            std.sync.Shared.with_mutex<Hub, ()>(hub, { (mut h: Hub) -> () => h.show_progress(progress, now) })
+        }
+        .Fetch { .. } => {}
+        .Saved { saved } => std.sync.Shared.with_mutex<Hub, ()>(hub, { (mut h: Hub) -> () => h.saved(saved) })
+        .Failed { recording, error } => std.sync.Shared.with_mutex<Hub, ()>(hub, { (mut h: Hub) -> () => if !h.is_over() { h.download_failed(recording, error) } })
+    }
+}
+
+pub fn Hub.show_progress(mut h: Hub, progress: TransferProgress, now: u64) needs { AgentDesk } {
+    let began = progress.received > 0 && h.status.work is .Downloading { received: 0, .. } | .DownloadingOverWifi { received: 0, .. }
+    if !began && !h.is_progress_due(now) { return }
+    let shown: Work = match h.status.work {
+        .Downloading { index, total, name, .. } => .Downloading { index, total, name: name.clone(), received: progress.received, size: progress.total }
+        .DownloadingOverWifi { index, total, name, .. } => .DownloadingOverWifi { index, total, name: name.clone(), received: progress.received, size: progress.total }
+        _ => return
+    }
+    h.show_work(move shown)
+}
+
+/// Tells of a saved recording at once: it is not found new again if the sync ends early.
+pub fn Hub.saved(mut h: Hub, saved: Saved) needs { AgentDesk, std.sys.Fs, std.Log } {
+    let name = file_stem(saved.path)
+    if saved.sidecar.verified {
+        remove_live_copy(h.config.live_dir, name)
+        if std.Option.take(mut h.status.on_device) is .Some(listed) {
+            let marked: Vec<OnDevice> = [OnDevice { downloaded: one.downloaded || one.recording.id.name == name, recording: one.recording.clone() } for one in listed]
+            h.status.on_device = .Some(move marked)
+        }
+        h.changed = true
+        h.publish()
+    }
+    AgentDesk.tell(.Saved { name, path: saved.path.clone(), duration_s: saved.sidecar.duration_s, verified: saved.sidecar.verified })
+}
+
+priv fn Hub.download_failed(mut h: Hub, recording: Recording, error: Error) needs { AgentDesk, std.sys.Fs } {
+    let kept = live_path(h.config.live_dir, recording.id.name)
+    let note = if file_exists(kept) { "; its live copy is kept at $kept" } else { "" }
+    AgentDesk.tell(.Problem { text: "downloading ${recording.id} failed: $error$note" })
+}
+
+/// What a front end is told when `control` could not be done.
+pub fn failure_of(control: Control) -> str {
+    match control {
+        .Record { action } => match action { .Start => "Could not start recording", .Pause => "Could not pause", .Resume => "Could not resume", .Stop => "Could not stop recording" }
+        .SetUsb { on } => "Could not switch USB storage ${if on { "on" } else { "off" }}"
+        .SetClock => "Could not set the clock"
+        .Download { recording } => "Could not download ${recording.id.name}"
+        .Delete { recording } => "Could not delete ${recording.id.name}"
+        _ => "Could not download over WiFi"
+    }
+}
+
+/// Does what the front end asked for, one after another, each with a session of its own.
+pub fn run_errands(hub: std.sync.Shared<std.sync.Mutex<Hub>>) needs { SharedServices } {
+    while true {
+        let next: Option<Control> = std.sync.Shared.with_mutex<Hub, Option<Control>>(hub, { (mut h: Hub) -> Option<Control> => h.next_errand() })
+        let .Some(control) = next else { return }
+        let task = std.sync.Shared.with_mutex<Hub, Task>(hub, { (mut h: Hub) -> Task => h.task() })
+        run_errand(hub, task, control) catch { e => AgentDesk.tell(.Failed { what: failure_of(control), why: "$e" }) }
+    }
+}
+
+/// The next errand that needs a session, if the connection is there for one.
+priv fn Hub.next_errand(mut h: Hub) -> Option<Control> {
+    if h.is_over() || h.errands.is_empty() { return .None }
+    h.errands.try_remove(0)
+}
+
+priv fn run_errand(hub: std.sync.Shared<std.sync.Mutex<Hub>>, task: Task, control: Control) needs { SharedServices } fails { Error } {
+    let Credentials { address, key } = task.credentials
+    match control {
+        .Record { .. } => change_device(task, control)?
+        .SetUsb { .. } | .SetClock => {
+            change_device(task, control)?
+            std.sync.Shared.with_mutex<Hub, ()>(hub, { (mut h: Hub) -> () => h.ask_soon() })
+        }
+        .Download { recording } => {
+            let report = download_each(address, key, task.store, [recording.clone()], FetchOptions {}) { event => note_saved(hub, event) }?
+            if report.failed.len() > 0 { fail report.failed[0].error.clone() }
+            std.sync.Shared.with_mutex<Hub, ()>(hub, { (mut h: Hub) -> () => h.want_sync() })
+        }
+        .Delete { recording } => {
+            let report = delete_recordings(address, key, [recording.clone()], Timing {}) { _, _ => {} }?
+            if report.deleted() == 0 { fail link_error("the Pocket still lists it") }
+            std.sync.Shared.with_mutex<Hub, ()>(hub, { (mut h: Hub) -> () => h.want_sync() })
+        }
+        _ => {}
+    }
+}
+
+priv fn note_saved(hub: std.sync.Shared<std.sync.Mutex<Hub>>, event: SyncEvent) needs { AgentDesk, std.sys.Fs, std.Log } {
+    if event is .Saved { saved } { std.sync.Shared.with_mutex<Hub, ()>(hub, { (mut h: Hub) -> () => h.saved(saved) }) }
+}
+
+priv fn change_device(task: Task, control: Control) needs { Radio, std.sys.Clock, std.Log } fails { Error } {
+    let pocket = task.pocket()?
+    defer Pocket.close(move pocket)
+    match control {
+        .Record { action } => match action {
+            .Start => { let _ = pocket.start_recording()? }
+            .Pause => pocket.pause_recording()?
+            .Resume => pocket.resume_recording()?
+            .Stop => { let _ = pocket.stop_recording()? }
+        }
+        .SetUsb { on } => { let _ = pocket.set_usb(on)? }
+        .SetClock => pocket.set_time(std.sys.Clock.wall())?
+        _ => {}
+    }
+}
+
+/// Tells of errands that cannot be done, there being no connection.
+pub fn Hub.fail_errands(mut h: Hub) needs { AgentDesk } {
+    let left: Vec<Control> = []
+    for control in h.errands {
+        match control {
+            .DownloadOverWifi => left.push(control.clone())
+            .StopWifi => {}
+            _ => AgentDesk.tell(.Failed { what: failure_of(control), why: "the Pocket is not connected" })
+        }
+    }
+    h.errands = move left
+}

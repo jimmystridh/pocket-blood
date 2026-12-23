@@ -1,0 +1,22 @@
+/// Showing how a download goes.
+namespace pocket_cli
+
+/// Reports one download's events.
+pub struct FetchView { priv ui: Ui, priv bar: Progress }
+
+pub fn FetchView.of(ui: Ui) -> FetchView { FetchView { ui, bar: Progress.of(ui) } }
+
+pub fn FetchView.start(mut v: FetchView, label: str) needs { std.sys.Stdio, std.sys.Clock } { v.bar.start(label) }
+
+pub fn FetchView.on(mut v: FetchView, event: pocket.FetchEvent) needs { std.sys.Stdio, std.sys.Clock } {
+    match event {
+        .Attempt { attempt, of } => if attempt > 1 { v.ui.note("    attempt $attempt of $of") }
+        .Progress { progress } => v.bar.update(progress.received, progress.total)
+        .Rejected { attempt, reason } => {
+            v.finish()
+            v.ui.warn("attempt $attempt: $reason")
+        }
+    }
+}
+
+pub fn FetchView.finish(mut v: FetchView) needs { std.sys.Stdio } { v.bar.clear() }

@@ -1,0 +1,42 @@
+/// An agent that does only what it is told, for tests and for trying the app without a device.
+namespace pocket_tray
+
+pub shareable service FakeAgent {
+    fn set_status(status: pocket.AgentStatus);
+    fn tell(event: pocket.AgentEvent);
+    /// What the front end asked for, in order.
+    fn asked() -> Vec<pocket.Control>;
+}
+
+priv struct FakeState { priv status: pocket.AgentStatus, priv version: u64 = 1, priv events: Vec<pocket.AgentEvent> = [], priv asked: Vec<pocket.Control> = [] }
+
+priv fn fake_state(status: pocket.AgentStatus) -> std.sync.Shared<std.sync.Mutex<FakeState>> { std.sync.Shared.new_mutex<FakeState>(FakeState { status: status.clone() }) }
+
+/// Does at once what can be told from the control alone.
+priv fn FakeState.obey(mut s: FakeState, control: pocket.Control) {
+    match control {
+        .DeleteAfter { on } => s.status.delete_after = on
+        .Release => s.status.link = .Released
+        _ => {}
+    }
+    s.asked.push(control.clone())
+    s.version += 1
+}
+
+priv fn FakeState.events_since(s: FakeState, mark: u64) -> (Vec<pocket.AgentEvent>, u64) {
+    let from = std.num.min<u64>(mark, s.events.len())
+    (s.events.slice(from, s.events.len()), s.events.len())
+}
+
+pub layer FakeAgent.Scripted(status: pocket.AgentStatus): pocket.AgentWatch, FakeAgent {
+    let state: std.sync.Shared<std.sync.Mutex<FakeState>> = fake_state(status)
+
+    fn status() -> pocket.AgentStatus { std.sync.Shared.with_mutex<FakeState, pocket.AgentStatus>(state, { (mut s: FakeState) -> pocket.AgentStatus => s.status.clone() }) }
+    fn version() -> u64 { std.sync.Shared.with_mutex<FakeState, u64>(state, { (mut s: FakeState) -> u64 => s.version }) }
+    fn events_from(mark: u64) -> (Vec<pocket.AgentEvent>, u64) { std.sync.Shared.with_mutex<FakeState, (Vec<pocket.AgentEvent>, u64)>(state, { (mut s: FakeState) -> (Vec<pocket.AgentEvent>, u64) => s.events_since(mark) }) }
+    fn ask(control: pocket.Control) { std.sync.Shared.with_mutex<FakeState, ()>(state, { (mut s: FakeState) -> () => s.obey(control) }) }
+
+    fn set_status(status: pocket.AgentStatus) { std.sync.Shared.with_mutex<FakeState, ()>(state, { (mut s: FakeState) -> () => s.status = status.clone(); s.version += 1 }) }
+    fn tell(event: pocket.AgentEvent) { std.sync.Shared.with_mutex<FakeState, ()>(state, { (mut s: FakeState) -> () => s.events.push(event.clone()); s.version += 1 }) }
+    fn asked() -> Vec<pocket.Control> { std.sync.Shared.with_mutex<FakeState, Vec<pocket.Control>>(state, { (mut s: FakeState) -> Vec<pocket.Control> => s.asked.clone() }) }
+}

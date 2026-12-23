@@ -1,0 +1,67 @@
+/// A progress bar for a download, drawn on the terminal and nowhere else.
+namespace pocket_cli
+
+priv const WIDEST_BAR: u64 = 30
+priv const REDRAW_EVERY: u64 = 100_000_000
+pub const ERASE_LINE: str = "\r\x1b[2K"
+
+pub struct Progress {
+    priv ui: Ui
+    priv label: str = ""
+    priv started: Option<u64> = .None
+    priv drawn: Option<u64> = .None
+}
+
+/// A bar that is not shown until it is started.
+pub fn Progress.of(ui: Ui) -> Progress { Progress { ui } }
+
+pub fn Progress.start(mut p: Progress, label: str) needs { std.sys.Clock, std.sys.Stdio } {
+    p.clear()
+    p.label = label.clone()
+    p.started = .Some(std.sys.Clock.now())
+}
+
+pub fn Progress.update(mut p: Progress, received: u64, total: Option<u64>) needs { std.sys.Stdio, std.sys.Clock } {
+    let .Some(started) = p.started else { return }
+    if !p.ui.progress { return }
+    let now = std.sys.Clock.now()
+    if p.drawn is .Some(at) && now < at + REDRAW_EVERY && total != .Some(received) { return }
+    p.drawn = .Some(now)
+    write_err("$ERASE_LINE${progress_line(p.ui, p.label, received, total, now - started)}")
+}
+
+pub fn Progress.clear(mut p: Progress) needs { std.sys.Stdio } {
+    if p.drawn is .Some { write_err(ERASE_LINE) }
+    p.drawn = .None
+}
+
+/// `  label ████▌        1.20 KiB/4.00 KiB 512 B/s 5s`.
+pub fn progress_line(ui: Ui, label: str, received: u64, total: Option<u64>, elapsed: u64) -> str {
+    let speed: u64 = if elapsed > 0 { (received.to_f64() * 1e9 / elapsed.to_f64()).to_u64() } else { 0 }
+    let left: str = match total {
+        .Some(size) if speed > 0 && size > received => " ${(size - received) / speed}s"
+        _ => ""
+    }
+    let of: str = if total is .Some(size) { "/${binary_size(size)}" } else { "" }
+    let before = "  $label "
+    let after = " ${binary_size(received)}$of ${binary_size(speed)}/s$left"
+    let taken = char_count(before) + char_count(after) + 1
+    let width = if ui.width > taken { std.num.min<u64>(ui.width - taken, WIDEST_BAR) } else { 0 }
+    let filled: u64 = match total {
+        .Some(size) if size > 0 => std.num.min<u64>(received * width / size, width)
+        _ => 0
+    }
+    "$before${ui.paint(std.text.repeat("█", filled), .Cyan)}${ui.paint(std.text.repeat("░", width - filled), .Blue)}$after"
+}
+
+/// `512 B`, `1.50 KiB`, `12.00 MiB`.
+pub fn binary_size(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    let size = bytes.to_f64() / 1024.0
+    let unit: str = "KiB"
+    if size >= 1024.0 {
+        size /= 1024.0
+        unit = "MiB"
+    }
+    "${std.text.fmt_f64_fixed(size, 2)} $unit"
+}

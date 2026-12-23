@@ -1,0 +1,499 @@
+/// What is known of the adapter, the devices seen and the open connections: everything the
+/// Bluetooth layer decides, without touching CoreBluetooth. [[Central.absorb]] takes the
+/// delegate's events in; the rest asks what they amount to.
+namespace pocket_ble
+
+/// Whether the adapter can be used, from `CBManagerState`.
+@derive(Eq, Show)
+pub enum Adapter {
+    On
+    /// Not known yet, or about to change.
+    Settling
+    Unusable { reason: str }
+}
+
+pub fn adapter_of(state: i64) -> Adapter {
+    match state {
+        2 => .Unusable { reason: "no Bluetooth adapter found" }
+        3 => .Unusable { reason: PERMISSION_DENIED }
+        4 => .Unusable { reason: "Bluetooth is off" }
+        5 => .On
+        _ => .Settling
+    }
+}
+
+pub const PERMISSION_DENIED: str = "Permission denied"
+
+/// Whether `CBManagerAuthorization` lets this program use Bluetooth, or may once the user has been
+/// asked.
+pub fn is_authorized(authorization: i64) -> bool { authorization == 0 || authorization == 3 }
+
+/// The signal strength in dBm; CoreBluetooth says 127 when it has none.
+pub fn rssi_of(raw: i32) -> Option<i16> { if raw == 127 || raw < 0 - 32_768 || raw > 32_767 { .None } else { .Some(raw.to_i16()) } }
+
+/// The flags of `CBCharacteristicProperties`.
+pub fn properties_of(flags: u64) -> pocket.GattProperties {
+    pocket.GattProperties {
+        broadcast: flags & 0x01 != 0,
+        read: flags & 0x02 != 0,
+        write_without_response: flags & 0x04 != 0,
+        write: flags & 0x08 != 0,
+        notify: flags & 0x10 != 0,
+        indicate: flags & 0x20 != 0,
+    }
+}
+
+/// `ns` as Rust prints a duration: `20s`, `1.5s`, `200ms`.
+pub fn duration_text(ns: u64) -> str {
+    let (unit, digits, name): (u64, u64, str) = if ns >= 1_000_000_000 { (1_000_000_000, 9, "s") }
+        else if ns >= 1_000_000 { (1_000_000, 6, "ms") }
+        else if ns >= 1000 { (1000, 3, "µs") }
+        else { (1, 0, "ns") }
+    let fraction = "${ns % unit}"
+    while fraction.len() < digits { fraction = "0$fraction" }
+    while digits > 0 && fraction.ends_with("0") { fraction = fraction[0..fraction.len() - 1].clone() }
+    if ns % unit == 0 { "${ns / unit}$name" } else { "${ns / unit}.$fraction$name" }
+}
+
+/// A device that advertised, with its newest `CBPeripheral`.
+pub struct Sighting { pub device: u64, pub address: str, pub name: Option<str>, pub rssi: Option<i16>, pub at: u64 }
+
+pub fn Sighting.advertisement(s: Sighting) -> pocket.Advertisement { pocket.Advertisement { address: s.address.clone(), name: s.name.clone(), rssi: s.rssi } }
+
+/// Something CoreBluetooth was asked for and answers through the delegate.
+@derive(Eq, Show)
+pub enum Request {
+    Services
+    Characteristics { service: str }
+    Descriptors { place: Place }
+    Notify { place: Place }
+    Read { place: Place }
+    Write { place: Place }
+}
+
+/// A request without an answer yet, or with one nobody has taken. CoreBluetooth's answers do not
+/// say which request they are for, so they go to the oldest one of their kind, given up on or not.
+pub struct Pending { pub ticket: u64, pub request: Request, pub given_up: bool = false, pub answer: Option<Result<Vec<u8>, str>> = .None }
+
+/// How far a connection has come.
+@derive(Eq, Show)
+pub enum Phase {
+    Connecting
+    Failed { message: str }
+    Up
+    /// It ended. What arrived before can still be taken.
+    Ended
+    /// Closed on this side; the system has not confirmed it yet.
+    Leaving
+}
+
+/// A characteristic of a connected device, with its `CBCharacteristic`.
+pub struct Part { pub place: Place, pub properties: pocket.GattProperties, pub object: u64 }
+
+/// A notification that has not been taken.
+pub struct Notice { pub at: u64, pub characteristic: str, pub data: Vec<u8> }
+
+/// One connection.
+pub struct BleLink {
+    pub id: u64
+    pub address: str
+    /// Its `CBPeripheral`.
+    pub device: u64
+    pub phase: Phase = .Connecting
+    pub services: Vec<pocket.GattService> = []
+    pub parts: Vec<Part> = []
+    pub pending: Vec<Pending> = []
+    pub notices: std.VecDeque<Notice> = std.VecDeque.new()
+    pub audio_subscribed: bool = false
+    /// The end has been told.
+    pub end_taken: bool = false
+}
+
+pub const DEVICE_DISCONNECTED: str = "Device disconnected"
+
+/// What a wait for an event finds.
+pub enum EventLook { Arrived { arrival: pocket.Arrival }, Interrupted }
+
+/// What became of something asked of CoreBluetooth.
+@derive(Eq, Show)
+pub enum Reply { Done { data: Vec<u8> }, Failed { message: str }, GivenUp }
+
+/// What is to be asked of the system once the adapter is back.
+@derive(Copy, Eq)
+pub enum Upkeep {
+    Nothing
+    /// [[System.renew]].
+    Renewal
+    /// The scan under way ended with the adapter.
+    Scan
+}
+
+pub struct Central {
+    /// The last `CBManagerState`; `None` before the first.
+    pub power: Option<i64> = .None
+    /// The adapter went after it was on, so the system may hold connections nobody here knows of.
+    priv is_stale: bool = false
+    priv upkeep: Upkeep = .Nothing
+    /// Scans under way.
+    pub scans: u64 = 0
+    pub sightings: Vec<Sighting> = []
+    pub links: Vec<BleLink> = []
+    /// Objective-C objects this no longer needs, to be released.
+    pub unneeded: Vec<u64> = []
+    /// The wait for an event under way, or the next one, is to end.
+    pub interrupted: bool = false
+    /// How many times the searches and connections under way were told to end.
+    pub give_ups: u64 = 0
+    priv give_ups_taken: u64 = 0
+    priv last_id: u64 = 0
+}
+
+pub fn Central.fresh_id(mut c: Central) -> u64 {
+    c.last_id += 1
+    c.last_id
+}
+
+pub fn Central.link_at(c: Central, id: u64) -> Option<u64> {
+    for i in 0..c.links.len() { if c.links[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The connection an event of `address` is about. One being closed comes first: the system deals
+/// with it before a newer one.
+priv fn Central.link_for(c: Central, address: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..c.links.len() {
+        if c.links[i].address == address {
+            if c.links[i].phase is .Leaving { return .Some(i) }
+            if c.links[i].phase is .Connecting | .Up { found = .Some(i) }
+        }
+    }
+    found
+}
+
+/// Whether a connection to `address` is still being closed.
+pub fn Central.is_leaving(c: Central, address: str) -> bool { if c.link_for(address) is .Some(i) { c.links[i].phase is .Leaving } else { false } }
+
+/// Takes one event in.
+pub fn Central.absorb(mut c: Central, move posted: Posted) {
+    let Posted { at, event } = move posted
+    match move event {
+        .PowerChanged { state } => c.power_changed(state)
+        .Discovered { device, address, name, rssi } => c.sighted(Sighting { device, address: move address, name: move name, rssi: rssi_of(rssi), at })
+        .Connected { address } => c.connected(address)
+        .ConnectFailed { address, error } => c.went_away(address, error ?? "Connection failed")
+        .Disconnected { address } => c.went_away(address, DEVICE_DISCONNECTED)
+        .ServicesFound { address, error } => c.settle(address, .Services, outcome([], error))
+        .CharacteristicsFound { address, service } => c.settle(address, .Characteristics { service: move service }, .Ok([]))
+        .DescriptorsFound { address, place } => c.settle(address, .Descriptors { place: move place }, .Ok([]))
+        .NotifyChanged { address, place, error } => c.settle(address, .Notify { place: move place }, outcome([], error))
+        .Value { address, place, data, error } => c.value_arrived(address, move place, move data, error, at)
+        .Written { address, place, error } => c.settle(address, .Write { place: move place }, outcome([], error))
+        .WriteReady { .. } => {}
+        .ServicesGone { address, services } => if c.link_for(address) is .Some(i) { c.lose_services(i, services) }
+    }
+}
+
+priv fn outcome(move data: Vec<u8>, error: Option<str>) -> Result<Vec<u8>, str> { if error is .Some(message) { .Err(message.clone()) } else { .Ok(move data) } }
+
+/// CoreBluetooth forgets every connection when the adapter goes, without saying so for each. When it
+/// goes because the Mac sleeps, the system keeps the connections all the same. A device held like that
+/// does not advertise, so it cannot be found again until the session that made the connection ends.
+priv fn Central.power_changed(mut c: Central, state: i64) {
+    let was_on = c.adapter() is .On
+    c.power = .Some(state)
+    if adapter_of(state) is .On {
+        if c.is_stale { c.upkeep = .Renewal } else if !was_on && c.scans > 0 && c.upkeep != .Renewal { c.upkeep = .Scan }
+        c.is_stale = false
+        return
+    }
+    if was_on { c.is_stale = true }
+    let i = c.links.len()
+    while i > 0 {
+        i -= 1
+        c.end_link(i, DEVICE_DISCONNECTED)
+    }
+}
+
+priv fn Central.sighted(mut c: Central, move sighting: Sighting) {
+    // Reports of a scan that has been stopped can still come in.
+    if c.scans == 0 {
+        c.unneeded.push(sighting.device)
+        return
+    }
+    for i in 0..c.sightings.len() {
+        if c.sightings[i].address == sighting.address {
+            c.unneeded.push(c.sightings[i].device)
+            if sighting.name is .None { sighting.name = c.sightings[i].name.clone() }
+            if sighting.rssi is .None { sighting.rssi = c.sightings[i].rssi }
+            c.sightings[i] = move sighting
+            return
+        }
+    }
+    c.sightings.push(move sighting)
+}
+
+priv fn Central.connected(mut c: Central, address: str) {
+    let .Some(i) = c.link_for(address) else { return }
+    if c.links[i].phase is .Connecting { c.links[i].phase = .Up }
+}
+
+priv fn Central.went_away(mut c: Central, address: str, message: str) { if c.link_for(address) is .Some(i) { c.end_link(i, message) } }
+
+/// Ends a connection, with `message` to whoever waits for something of it.
+priv fn Central.end_link(mut c: Central, i: u64, message: str) {
+    if c.links[i].phase is .Leaving {
+        c.drop_link(c.links[i].id)
+        return
+    }
+    if c.links[i].phase is .Connecting { c.links[i].phase = .Failed { message: message.clone() } }
+    else if c.links[i].phase is .Up { c.links[i].phase = .Ended }
+    for n in 0..c.links[i].pending.len() { c.links[i].pending[n].fail(message) }
+}
+
+priv fn Pending.fail(mut p: Pending, message: str) { if p.answer is .None { p.answer = .Some(.Err(message.clone())) } }
+
+/// Forgets a connection and lets its objects go.
+pub fn Central.drop_link(mut c: Central, id: u64) {
+    let .Some(i) = c.link_at(id) else { return }
+    if c.links.try_remove(i) is .Some(link) {
+        c.unneeded.push(link.device)
+        for part in link.parts { c.unneeded.push(part.object) }
+    }
+}
+
+priv fn BleLink.awaiting(l: BleLink, request: Request) -> Option<u64> {
+    for n in 0..l.pending.len() { if l.pending[n].answer is .None && l.pending[n].request == request { return .Some(n) } }
+    .None
+}
+
+priv fn Central.settle(mut c: Central, address: str, move request: Request, move answer: Result<Vec<u8>, str>) {
+    let .Some(i) = c.link_for(address) else { return }
+    let .Some(n) = c.links[i].awaiting(request) else { return }
+    if c.links[i].pending[n].given_up { let _ = c.links[i].pending.try_remove(n) }
+    else { c.links[i].pending[n].answer = .Some(move answer) }
+}
+
+priv fn Central.value_arrived(mut c: Central, address: str, move place: Place, move data: Vec<u8>, error: Option<str>, at: u64) {
+    let .Some(i) = c.link_for(address) else { return }
+    let read: Request = .Read { place: place.clone() }
+    if c.links[i].awaiting(read) is .Some(_) { c.settle(address, move read, outcome(move data, error)) }
+    else if error is .None { c.links[i].notices.push_back(Notice { at, characteristic: place.characteristic.clone(), data: move data }) }
+}
+
+priv fn Request.service(r: Request) -> str {
+    match r {
+        .Services => ""
+        .Characteristics { service } => service.clone()
+        .Descriptors { place } | .Notify { place } | .Read { place } | .Write { place } => place.service.clone()
+    }
+}
+
+/// The device changed its services: what was found of these can no longer be used.
+priv fn Central.lose_services(mut c: Central, i: u64, services: Vec<str>) {
+    for n in 0..c.links[i].pending.len() {
+        if services.contains(c.links[i].pending[n].request.service()) { c.links[i].pending[n].fail("Service invalidated; rediscovery required") }
+    }
+    let n = c.links[i].parts.len()
+    while n > 0 {
+        n -= 1
+        if services.contains(c.links[i].parts[n].place.service) { if c.links[i].parts.try_remove(n) is .Some(part) { c.unneeded.push(part.object) } }
+    }
+}
+
+/// Starts keeping what is seen, from an empty list if no other scan is under way.
+pub fn Central.begin_scan(mut c: Central) { c.scans += 1 }
+
+pub fn Central.end_scan(mut c: Central) {
+    c.scans = c.scans.saturating_sub(1)
+    if c.scans == 0 { while c.sightings.try_pop() is .Some(sighting) { c.unneeded.push(sighting.device) } }
+}
+
+/// Weaker than any signal there is.
+priv const NO_SIGNAL: i16 = -32768
+
+/// What advertised at `since` or later, the strongest signal first.
+pub fn Central.seen_since(c: Central, since: u64) -> Vec<pocket.Advertisement> {
+    let found: Vec<pocket.Advertisement> = [s.advertisement() for s in c.sightings if s.at >= since]
+    found.sort_by(|a, b| (b.rssi ?? NO_SIGNAL).cmp(a.rssi ?? NO_SIGNAL))
+    found
+}
+
+/// Takes the device with `address` once it has advertised at `since` or later.
+pub fn Central.take_sighting(mut c: Central, address: str, since: u64) -> Option<Sighting> {
+    for i in 0..c.sightings.len() { if c.sightings[i].at >= since && pocket.same_address(c.sightings[i].address, address) { return c.sightings.try_remove(i) } }
+    .None
+}
+
+/// What the adapter is, `Settling` before it has said so.
+pub fn Central.adapter(c: Central) -> Adapter { if c.power is .Some(state) { adapter_of(state) } else { .Settling } }
+
+/// Starts a connection to the device seen.
+pub fn Central.add_link(mut c: Central, move seen: Sighting) -> u64 {
+    let id = c.fresh_id()
+    let Sighting { device, address, .. } = move seen
+    c.links.push(BleLink { id, address: move address, device })
+    id
+}
+
+/// How connecting went, once it is known.
+pub fn Central.connecting(c: Central, id: u64, give_ups: u64) -> Option<Reply> {
+    if c.give_ups != give_ups { return .Some(.GivenUp) }
+    let .Some(i) = c.link_at(id) else { return .Some(.Failed { message: DEVICE_DISCONNECTED }) }
+    match c.links[i].phase {
+        .Connecting => .None
+        .Up => .Some(.Done { data: [] })
+        .Failed { message } => .Some(.Failed { message: message.clone() })
+        .Ended | .Leaving => .Some(.Failed { message: DEVICE_DISCONNECTED })
+    }
+}
+
+/// A characteristic to use, with the device it is on.
+@derive(Eq, Show)
+pub struct Target { pub device: u64, pub object: u64, pub place: Place, pub without_response: bool }
+
+/// The characteristic of an open connection, or why it cannot be used.
+pub fn Central.target(c: Central, id: u64, characteristic: str) -> Result<Target, str> {
+    let .Some(i) = c.link_at(id) else { return .Err("Peripheral no longer available") }
+    if !(c.links[i].phase is .Up) { return .Err("Peripheral no longer available") }
+    for part in c.links[i].parts {
+        if part.place.characteristic == characteristic {
+            return .Ok(Target { device: c.links[i].device, object: part.object, place: part.place.clone(), without_response: part.properties.write_without_response })
+        }
+    }
+    .Err("Service no longer available")
+}
+
+/// Keeps a characteristic found on a device, or lets it go when the connection is no more.
+pub fn Central.keep_part(mut c: Central, id: u64, move part: Part) { if c.link_at(id) is .Some(i) { c.links[i].parts.push(move part) } else { c.unneeded.push(part.object) } }
+
+/// Keeps the description of everything found on a device.
+pub fn Central.learn(mut c: Central, id: u64, move services: Vec<pocket.GattService>) { if c.link_at(id) is .Some(i) { c.links[i].services = move services } }
+
+/// Marks a connection as being closed and gives its device, or forgets it when it has ended.
+pub fn Central.leave(mut c: Central, id: u64) -> Option<u64> {
+    let .Some(i) = c.link_at(id) else { return .None }
+    if c.links[i].phase is .Up | .Connecting | .Leaving {
+        c.links[i].phase = .Leaving
+        return .Some(c.links[i].device)
+    }
+    c.drop_link(id)
+    .None
+}
+
+pub fn Central.interrupt(mut c: Central, give_up: bool) {
+    c.interrupted = true
+    if give_up { c.give_ups += 1 }
+}
+
+pub fn Central.is_up(c: Central, id: u64) -> bool { if c.link_at(id) is .Some(i) { c.links[i].phase is .Up } else { false } }
+
+pub fn Central.is_audio_subscribed(c: Central, id: u64) -> bool { if c.link_at(id) is .Some(i) { c.links[i].audio_subscribed } else { false } }
+
+pub fn Central.note_audio(mut c: Central, id: u64, subscribed: bool) { if c.link_at(id) is .Some(i) { c.links[i].audio_subscribed = subscribed } }
+
+pub fn Central.services_found(c: Central, id: u64) -> Vec<pocket.GattService> { if c.link_at(id) is .Some(i) { c.links[i].services.clone() } else { [] } }
+
+/// What is to be asked of the system now. A new session has yet to say what the adapter is, and does
+/// not know the devices the old one saw.
+pub fn Central.take_upkeep(mut c: Central) -> Upkeep {
+    let due = c.upkeep
+    c.upkeep = .Nothing
+    if due == .Renewal {
+        c.power = .None
+        while c.sightings.try_pop() is .Some(sighting) { c.unneeded.push(sighting.device) }
+    }
+    due
+}
+
+/// What is to be released now.
+pub fn Central.take_unneeded(mut c: Central) -> Vec<u64> {
+    let objects: Vec<u64> = []
+    while c.unneeded.try_pop() is .Some(object) { objects.push(object) }
+    objects
+}
+
+/// Whether the device has `characteristic`, as found when the connection was opened.
+pub fn Central.has_characteristic(c: Central, id: u64, characteristic: str) -> bool {
+    let .Some(i) = c.link_at(id) else { return false }
+    for service in c.links[i].services { for found in service.characteristics { if found.uuid == characteristic { return true } } }
+    false
+}
+
+/// Notes a request about to be made of CoreBluetooth and gives the ticket for its answer, or
+/// `None` when the device is not connected.
+pub fn Central.ask(mut c: Central, id: u64, move request: Request) -> Option<u64> {
+    let .Some(i) = c.link_at(id) else { return .None }
+    if !(c.links[i].phase is .Up) { return .None }
+    let ticket = c.fresh_id()
+    c.links[i].pending.push(Pending { ticket, request: move request })
+    .Some(ticket)
+}
+
+/// The answer to a request, once there is one. `give_ups` is for a connection being opened.
+pub fn Central.answer(mut c: Central, id: u64, ticket: u64, give_ups: Option<u64>) -> Option<Reply> {
+    if give_ups is .Some(count) { if c.give_ups != count { return .Some(.GivenUp) } }
+    let .Some(i) = c.link_at(id) else { return .Some(.Failed { message: DEVICE_DISCONNECTED }) }
+    for n in 0..c.links[i].pending.len() {
+        if c.links[i].pending[n].ticket == ticket {
+            let answer = std.Option.take(mut c.links[i].pending[n].answer)
+            if answer is .None { return .None }
+            let _ = c.links[i].pending.try_remove(n)
+            return match move answer { .Some(.Ok(data)) => .Some(.Done { data: move data }), .Some(.Err(message)) => .Some(.Failed { message: move message }), .None => .None }
+        }
+    }
+    .Some(.Failed { message: DEVICE_DISCONNECTED })
+}
+
+/// Stops waiting for a request's answer. When it comes after all, it is for nobody.
+pub fn Central.give_up_on(mut c: Central, id: u64, ticket: u64) {
+    let .Some(i) = c.link_at(id) else { return }
+    for n in 0..c.links[i].pending.len() { if c.links[i].pending[n].ticket == ticket { c.links[i].pending[n].given_up = true } }
+}
+
+/// What a client of a connection gets for a notification: replies and audio, nothing else.
+priv fn event_of(move notice: Notice) -> Option<pocket.LinkEvent> {
+    if notice.characteristic == pocket.UUID_COMMAND { .Some(.Reply { text: std.text.from_utf8_lossy(notice.data) }) }
+    else if notice.characteristic == pocket.UUID_AUDIO { .Some(.Audio { bytes: notice.data.clone() }) }
+    else { .None }
+}
+
+/// The next event of a connection, in the order they arrived; then its end, once.
+pub fn Central.next_event(mut c: Central, id: u64, now: u64) -> Option<EventLook> {
+    if c.link_at(id) is .Some(i) {
+        while c.links[i].notices.pop_front() is .Some(notice) {
+            let at = notice.at
+            if event_of(move notice) is .Some(event) { return .Some(.Arrived { arrival: pocket.Arrival { at, event: move event } }) }
+        }
+        if c.links[i].phase is .Ended && !c.links[i].end_taken {
+            c.links[i].end_taken = true
+            return .Some(.Arrived { arrival: pocket.Arrival { at: now, event: .Disconnected } })
+        }
+    }
+    if c.interrupted {
+        c.interrupted = false
+        return .Some(.Interrupted)
+    }
+    .None
+}
+
+/// The next notification of a connection, of any characteristic; after the last, that it ended.
+pub fn Central.next_notification(mut c: Central, id: u64) -> Option<pocket.GattWait> {
+    let .Some(i) = c.link_at(id) else { return .Some(.Disconnected) }
+    if c.links[i].notices.pop_front() is .Some(notice) {
+        let Notice { at, characteristic, data } = move notice
+        return .Some(.Arrived { at, notification: pocket.GattNotification { characteristic: move characteristic, data: move data } })
+    }
+    if !(c.links[i].phase is .Up) { return .Some(.Disconnected) }
+    if c.interrupted {
+        c.interrupted = false
+        return .Some(.Nothing)
+    }
+    .None
+}
+
+pub fn Central.take_give_ups(mut c: Central) -> u64 {
+    let before = c.give_ups_taken
+    c.give_ups_taken = c.give_ups
+    before
+}

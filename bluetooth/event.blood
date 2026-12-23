@@ -1,0 +1,66 @@
+/// What CoreBluetooth's delegate reports, and the bytes it crosses threads as.
+///
+/// The delegate runs on the thread of its dispatch queue and shares no Blood state with the rest,
+/// so an event is packed into the [[Inbox]] there and unpacked by whoever waits.
+namespace pocket_ble
+
+/// One characteristic of a device. UUIDs are as [[pocket.parse_uuid]] gives them.
+@derive(Eq, Show, bind.Pack)
+pub struct Place { pub service: str, pub characteristic: str }
+
+/// One call of the delegate. `address` is the peripheral's UUID, in capitals.
+@derive(Eq, Show, bind.Pack)
+pub enum CentralEvent {
+    /// `state` is a `CBManagerState`.
+    PowerChanged { state: i64 }
+    /// `device` is the `CBPeripheral`, retained for whoever takes the event.
+    Discovered { device: u64, address: str, name: Option<str>, rssi: i32 }
+    Connected { address: str }
+    ConnectFailed { address: str, error: Option<str> }
+    Disconnected { address: str }
+    ServicesFound { address: str, error: Option<str> }
+    CharacteristicsFound { address: str, service: str }
+    DescriptorsFound { address: str, place: Place }
+    NotifyChanged { address: str, place: Place, error: Option<str> }
+    /// A notification, or the answer to a read: CoreBluetooth reports both alike.
+    Value { address: str, place: Place, data: Vec<u8>, error: Option<str> }
+    Written { address: str, place: Place, error: Option<str> }
+    /// The system takes writes without a response again.
+    WriteReady { address: str }
+    ServicesGone { address: str, services: Vec<str> }
+}
+
+/// An event and when the delegate got it.
+@derive(Eq, Show, bind.Pack)
+pub struct Posted { pub at: u64, pub event: CentralEvent }
+
+/// The bytes of one event: their length in four bytes, then the event.
+pub fn Posted.frame(p: Posted) -> Vec<u8> {
+    let frame: Vec<u8> = [0, 0, 0, 0]
+    bind.Pack.pack(p, mut frame.items)
+    let size: u32 = (frame.len() - 4).to_u32()
+    std.bytes.store_u32_le(mut frame.items, 0, size)
+    frame
+}
+
+/// The events of any number of frames, in order. One that cannot be read is left out.
+pub fn read_frames(bytes: [u8]) -> Vec<Posted> {
+    let events: Vec<Posted> = []
+    let at: u64 = 0
+    while at + 4 <= bytes.len() {
+        let from = at + 4
+        let to = from + std.bytes.load_u32_le(bytes, at).to_u64()
+        if to > bytes.len() { break }
+        if read_event(bytes[from..to]) is .Some(posted) { events.push(move posted) }
+        at = to
+    }
+    events
+}
+
+priv fn read_event(body: [u8]) -> Option<Posted> {
+    try {
+        let reader = bind.reader(body)?
+        let posted: Posted = bind.Pack.unpack(body, mut reader)?
+        .Some(move posted)
+    } catch { bind.TooLarge { .. } | std.Malformed { .. } => .None }
+}

@@ -1,0 +1,162 @@
+/// Drawing a [[Display]] in the menu bar: the icon, the text beside it, and the menu, updated in place
+/// so that it can be open meanwhile.
+namespace pocket_tray
+
+/// `NSVariableStatusItemLength`.
+priv const VARIABLE_LENGTH: f64 = 0.0 - 1.0
+/// `NSImageLeft`.
+priv const IMAGE_LEFT: u64 = 2
+/// `kCGImageAlphaLast`.
+priv const ALPHA_LAST: u32 = 3
+
+pub fn Obj.draw(controller: Obj, display: Display) needs { Kit, std.Unsafe, objc.ClassRuntime } {
+    let item = controller.status_item()
+    if Kit.button(item) is .Some(button) {
+        let ink: Ink = if display.face.is_template() { .Dark } else { ink_for(button) }
+        let drawn = icon_code(display.face, ink)
+        if controller.word(IVAR_DRAWN) != drawn {
+            Kit.set_image(button, icon_image(display.face, ink))
+            controller.set_word(IVAR_DRAWN, drawn)
+        }
+        set_title_of(button, display.title ?? "")
+        Kit.set_tooltip(button, ns(display.tooltip))
+    }
+    if Kit.menu_of(item) is .Some(menu) { update_menu(menu, display.menu, controller) }
+}
+
+/// The menu bar item, added the first time it is asked for.
+pub fn Obj.status_item(controller: Obj) -> Obj needs { Kit, std.Unsafe, objc.ClassRuntime } {
+    if controller.object(IVAR_STATUS_ITEM) is .Some(item) { return item }
+    let item = Kit.retain(Kit.new_status_item(Kit.system_status_bar(Kit.status_bar_cls()), VARIABLE_LENGTH))
+    if Kit.button(item) is .Some(button) {
+        Kit.set_image_position(button, IMAGE_LEFT)
+        // The recording's time should not jiggle as its digits change.
+        Kit.set_font(button, Kit.digit_font(Kit.font_cls(), Kit.system_font_size(Kit.font_cls()), 0.0))
+    }
+    Kit.set_menu(item, new_menu())
+    controller.set_word(IVAR_STATUS_ITEM, item.raw)
+    item
+}
+
+priv fn new_menu() -> Obj needs { Kit } {
+    let menu = new_object(Kit.menu_cls())
+    Kit.set_autoenables(menu, false)
+    menu
+}
+
+/// The menu bar's appearance, which a coloured icon's card must suit.
+priv fn ink_for(button: Obj) -> Ink needs { Kit } {
+    let names = Kit.array_with(Kit.array_of(Kit.array_cls(), ns("NSAppearanceNameAqua")), ns("NSAppearanceNameDarkAqua"))
+    if read_ns(Kit.best_match(Kit.appearance_of(button), names)) == "NSAppearanceNameDarkAqua" { .Light } else { .Dark }
+}
+
+/// A number for each icon there is, never 0.
+priv fn icon_code(face: Face, ink: Ink) -> u64 {
+    let look: u64 = match face.look { .Idle => 0, .Recording => 1, .Paused => 2, .Offline => 3 }
+    let level: u64 = match face.level { .Some(percent) => percent.to_u64(), .None => 256 }
+    1 + (if ink is .Light { 1 } else { 0 }) + look * 2 + level * 8
+}
+
+priv fn icon_image(face: Face, ink: Ink) -> Obj needs { Kit } {
+    let pixels = draw_icon(face, ink)
+    let data = Kit.new_data(.None, pixels)
+    defer Kit.cf_release(data)
+    let provider = Kit.data_provider(data)
+    defer Kit.cf_release(provider)
+    let space = Kit.color_space(ns("kCGColorSpaceSRGB"))
+    defer Kit.cf_release(space)
+    let picture = Kit.cg_image(ICON_WIDTH, ICON_HEIGHT, 8, 32, ICON_WIDTH * 4, space, ALPHA_LAST, provider, .None, false, 0)
+    defer Kit.cf_release(picture)
+    let size = objc.CgSize.new(ICON_WIDTH.to_f64() / ICON_SCALE, ICON_HEIGHT.to_f64() / ICON_SCALE)
+    let image = Kit.autorelease(Kit.init_image(Kit.alloc(Kit.image_cls()), picture, size))
+    Kit.set_template(image, face.is_template())
+    image
+}
+
+priv fn set_title_of(o: Obj, title: str) needs { Kit } { if read_ns(.Some(Kit.title_of(o))) != title { Kit.set_title(o, ns(title)) } }
+
+priv fn id_at(menu: Obj, at: i64) -> str needs { Kit } { read_ns(Kit.represented(Kit.item_at(menu, at))) }
+
+priv fn has_id(items: Vec<Item>, id: str) -> bool {
+    for item in items { if item.id == id { return true } }
+    false
+}
+
+/// Makes `menu` list `items`: an item stays the same one for as long as its id is listed.
+priv fn update_menu(menu: Obj, items: Vec<Item>, target: Obj) needs { Kit } {
+    let at: i64 = 0
+    for item in items {
+        while at < Kit.item_count(menu) && !has_id(items, id_at(menu, at)) { Kit.remove_item(menu, at) }
+        if at == Kit.item_count(menu) || id_at(menu, at) != item.id { Kit.insert_item(menu, new_menu_item(item, target), at) }
+        update_item(Kit.item_at(menu, at), item, target)
+        at += 1
+    }
+    while Kit.item_count(menu) > at { Kit.remove_item(menu, at) }
+}
+
+priv fn new_menu_item(item: Item, target: Obj) -> Obj needs { Kit } {
+    let made = if item.kind is .Separator { Kit.separator_item(Kit.menu_item_cls()) } else {
+        Kit.autorelease(Kit.init_item(Kit.alloc(Kit.menu_item_cls()), ns(item.title), sel(std.ffi.cstr_static("clicked:")), ns("")))
+    }
+    Kit.set_represented(made, ns(item.id))
+    if !(item.kind is .Separator) { Kit.set_target(made, target) }
+    if item.kind is .Submenu { Kit.set_submenu(made, new_menu()) }
+    made
+}
+
+priv fn update_item(shown: Obj, item: Item, target: Obj) needs { Kit } {
+    if item.kind is .Separator { return }
+    set_title_of(shown, item.title)
+    Kit.set_enabled(shown, item.enabled)
+    Kit.set_state(shown, if item.checked { 1 } else { 0 })
+    if Kit.submenu_of(shown) is .Some(submenu) { update_menu(submenu, item.items, target) }
+}
+
+/// Clicks the item with this identifier, in the menu or a submenu, if it can be clicked.
+pub fn Obj.press(controller: Obj, identifier: str) needs { Kit, std.Unsafe, std.Log, objc.ClassRuntime } {
+    if Kit.menu_of(controller.status_item()) is .Some(menu) { if press_in(menu, identifier) { return } }
+    std.Log.warn("no menu item $identifier can be clicked")
+}
+
+priv fn press_in(menu: Obj, identifier: str) -> bool needs { Kit } {
+    for at in 0..Kit.item_count(menu) {
+        let item = Kit.item_at(menu, at)
+        if id_at(menu, at) == identifier && Kit.is_enabled(item) {
+            Kit.press_item(menu, at)
+            return true
+        }
+        if Kit.submenu_of(item) is .Some(submenu) { if press_in(submenu, identifier) { return true } }
+    }
+    false
+}
+
+/// What AppKit has in the menu bar, read back from its own objects.
+pub fn Obj.description(controller: Obj) -> str needs { Kit, std.Unsafe, objc.ClassRuntime } {
+    let item = controller.status_item()
+    let out = "status item: visible ${Kit.is_visible(item)}"
+    if Kit.button(item) is .Some(button) {
+        out.push(", title \"${read_ns(.Some(Kit.title_of(button)))}\", tooltip \"${read_ns(Kit.tooltip_of(button)).replace("\n", " / ")}\"")
+        if Kit.image_of(button) is .Some(image) {
+            let size = Kit.size_of(image)
+            out.push(", image ${size.width}x${size.height} template ${Kit.is_template(image)}")
+        }
+        if Kit.window_of(button) is .Some(window) {
+            let frame = Kit.frame_of(window)
+            out.push(", at ${frame.origin.x},${frame.origin.y} size ${frame.size.width}x${frame.size.height}")
+        }
+    }
+    if Kit.menu_of(item) is .Some(menu) { out.push("\n${menu_description(menu, "  ")}") }
+    out
+}
+
+priv fn menu_description(menu: Obj, indent: str) -> str needs { Kit } {
+    let out = ""
+    for at in 0..Kit.item_count(menu) {
+        let item = Kit.item_at(menu, at)
+        if Kit.is_separator(item) { out.push("$indent---\n") } else {
+            out.push("$indent${if Kit.state_of(item) == 1 { "x " } else { "" }}${if Kit.is_enabled(item) { "" } else { "- " }}${read_ns(.Some(Kit.title_of(item)))} [${id_at(menu, at)}]\n")
+        }
+        if Kit.submenu_of(item) is .Some(submenu) { out.push(menu_description(submenu, "$indent    ")) }
+    }
+    out
+}

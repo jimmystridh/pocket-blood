@@ -1,0 +1,260 @@
+/// What the agent's tests stand on: an agent on one task and the test on another, taking turns on a
+/// clock that moves only when both wait, so that hours pass in no time and always in the same order.
+namespace pocket
+
+priv struct Sleeper { ticket: u64, until: u64 }
+
+priv struct StageState {
+    now: u64 = 1_000_000_000
+    actors: u64
+    tickets: u64 = 0
+    sleeping: Vec<Sleeper> = []
+}
+
+pub shareable service Stage {
+    /// One actor fewer to wait for.
+    fn leave();
+}
+
+/// Once everyone sleeps, moves the time to where the first one wakes.
+priv fn StageState.advance(mut s: StageState) {
+    if s.sleeping.len() < s.actors || s.sleeping.is_empty() { return }
+    let first: u64 = 0
+    for i in 1..s.sleeping.len() {
+        let (one, best) = (s.sleeping[i], s.sleeping[first])
+        if one.until < best.until || one.until == best.until && one.ticket < best.ticket { first = i }
+    }
+    if s.sleeping.try_remove(first) is .Some(next) { s.now = std.num.max<u64>(s.now, next.until) }
+}
+
+priv fn StageState.is_asleep(s: StageState, ticket: u64) -> bool {
+    for one in s.sleeping { if one.ticket == ticket { return true } }
+    false
+}
+
+priv fn new_stage(actors: u64) -> std.sync.Shared<std.sync.Mutex<StageState>> { std.sync.Shared.new_mutex<StageState>(StageState { actors }) }
+
+/// 2026-12-07T22:34:29Z, when the stage is set.
+pub const STAGE_WALL: i64 = 1_796_682_868_000_000_000
+
+pub layer Stage.Of(actors: u64): std.sys.Clock, Stage needs { std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<StageState>> = new_stage(actors)
+    fn now() -> u64 { std.sync.Shared.with_mutex<StageState, u64>(state, { (mut s: StageState) -> u64 => s.now }) }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: STAGE_WALL + std.sync.Shared.with_mutex<StageState, u64>(state, { (mut s: StageState) -> u64 => s.now }).to_i64() } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) {
+        if d.ns <= 0 { return }
+        let ticket = std.sync.Shared.with_mutex<StageState, u64>(state, { (mut s: StageState) -> u64 =>
+            s.tickets += 1
+            let ticket = s.tickets
+            s.sleeping.push(Sleeper { ticket, until: s.now.saturating_add(d.ns.to_u64()) })
+            s.advance()
+            ticket
+        })
+        let looks: u64 = 0
+        while std.sync.Shared.with_mutex<StageState, bool>(state, { (mut s: StageState) -> bool => s.is_asleep(ticket) }) {
+            looks += 1
+            if looks > 4000 { std.time.sleep(std.time.nanos(20_000)) }
+        }
+    }
+    fn leave() {
+        std.sync.Shared.with_mutex<StageState, ()>(state, { (mut s: StageState) -> () =>
+            s.actors -= 1
+            s.advance()
+        })
+    }
+}
+
+/// How often whoever waits on the stage looks again.
+pub const STEP: u64 = 20_000_000
+
+/// What waits longer than this never comes.
+priv const PATIENCE: u64 = 700_000_000_000
+
+/// What was told last, for a failing test to show.
+pub fn last_events() -> str needs { AgentWatch } {
+    let (events, _) = AgentWatch.events_from(0)
+    let told: Vec<str> = ["$event" for event in events if !(event is .Device { .. })]
+    let last = ""
+    for text in told[told.len().saturating_sub(2)..] { last.push(" $text") }
+    last
+}
+
+pub fn until(what: str, done: AgentStatus -> bool) -> AgentStatus needs { AgentWatch, std.sys.Clock } fails { Error } {
+    let limit = std.sys.Clock.now() + PATIENCE
+    while true {
+        let status = AgentWatch.status()
+        if done(status) { return status }
+        if std.sys.Clock.now() > limit { assert "never $what: ${status.link} ${status.work} ${status.recording} ${last_events()}" == "" }
+        pause(STEP)
+    }
+    AgentWatch.status()
+}
+
+pub fn until_synced() -> AgentStatus needs { AgentWatch, std.sys.Clock } fails { Error } { until("synced") { s => s.last_sync is .Some(_) && s.work == .Idle }? }
+
+/// The next event at or after `mark` that `pick` picks.
+pub fn event_after(mut mark: u64, what: str, pick: AgentEvent -> bool) -> AgentEvent needs { AgentWatch, std.sys.Clock } fails { Error } {
+    let limit = std.sys.Clock.now() + PATIENCE
+    while true {
+        let (events, end) = AgentWatch.events_from(mark)
+        for i in 0..events.len() {
+            if pick(events[i]) {
+                mark = end - events.len() + i + 1
+                return events[i].clone()
+            }
+        }
+        mark = end
+        if std.sys.Clock.now() > limit { assert "no $what: ${AgentWatch.status().link} ${AgentWatch.status().work} ${last_events()}" == "" }
+        pause(STEP)
+    }
+    .Problem { text: "" }
+}
+
+pub fn is_connected_status(s: AgentStatus) -> bool { s.link is .Connected { .. } }
+
+pub fn files_in(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(folder) catch { _ => return [] }
+    let names: Vec<str> = [entry.name.clone() for entry in entries]
+    names.sort_by { a, b => std.text.cmp(a, b) }
+    names
+}
+
+pub fn staged_config(key: str) -> AgentConfig fails { Error } {
+    AgentConfig {
+        credentials: Credentials { address: SIM_ADDRESS, key: SessionKey.parse(key)? }, store: Store { root: "/pocket/rec", layout: .Flat }, live_dir: "/pocket/live",
+        fetch: FetchOptions { retry_delay: 100 * MILLISECOND }, cleanup: CleanupOptions { list_retry_pause: 100 * MILLISECOND },
+    }
+}
+
+/// What a client in this process has been sent and not taken yet.
+priv struct NearState { clients: u64 = 200, posted: Vec<Posted> = [] }
+
+priv fn new_near() -> std.sync.Shared<std.sync.Mutex<NearState>> { std.sync.Shared.new_mutex<NearState>(NearState {}) }
+
+/// The first message for `client`, or the first event with `events`, or the first that is none.
+priv fn NearState.take(mut s: NearState, client: u64, events: bool) -> Option<ToClient> needs { AgentDoor } {
+    s.posted.append_move(AgentDoor.collect())
+    for i in 0..s.posted.len() {
+        if s.posted[i].client == client && (s.posted[i].message is .Event { .. }) == events {
+            if s.posted.try_remove(i) is .Some(posted) {
+                let Posted { message, .. } = move posted
+                return .Some(move message)
+            }
+        }
+    }
+    .None
+}
+
+priv fn near_answer(state: std.sync.Shared<std.sync.Mutex<NearState>>, client: u64) -> ToClient needs { AgentDoor, std.sys.Clock } {
+    while true {
+        let taken: Option<ToClient> = std.sync.Shared.with_mutex<NearState, Option<ToClient>>(state, { (mut s: NearState) -> Option<ToClient> => s.take(client, false) })
+        if taken is .Some(message) { return move message }
+        pause(STEP)
+    }
+    .Opened { error: .None }
+}
+
+priv fn done(answer: ToClient) fails { Error } {
+    let error: Option<str> = match answer { .Opened { error } | .Written { error } | .Turned { error } => error.clone(), .Event { .. } => .None }
+    if error is .Some(why) { fail link_error(why) }
+}
+
+/// The agent's connection, shared with a client in this process.
+pub layer Radio.Near: Radio needs { AgentDoor, std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<NearState>> = new_near()
+    fn scan(_duration: u64) -> Vec<Advertisement> fails { Error } { match AgentDoor.connected_device(.None) { .Some(found) => [found], .None => [] } }
+    fn find(address: str, _timeout: u64) -> Option<Advertisement> fails { Error } { AgentDoor.connected_device(.Some(address.clone())) }
+    fn connect(address: str, timeout: u64) -> LinkId fails { Error } {
+        let deadline = std.sys.Clock.now() + timeout
+        while AgentDoor.connected_device(.Some(address.clone())) is .None {
+            if std.sys.Clock.now() >= deadline { fail .DeviceNotFound { address: address.clone() } }
+            pause(STEP)
+        }
+        let client = std.sync.Shared.with_mutex<NearState, u64>(state, { (mut s: NearState) -> u64 => s.clients += 1; s.clients })
+        AgentDoor.post(.Open { client })
+        done(near_answer(state, client))?
+        LinkId { raw: client }
+    }
+    fn take_turn(link: LinkId) fails { Error } {
+        AgentDoor.post(.Turn { client: link.raw })
+        done(near_answer(state, link.raw))?
+    }
+    fn write_command(link: LinkId, payload: str) fails { Error } {
+        AgentDoor.post(.Write { client: link.raw, payload: payload.clone() })
+        done(near_answer(state, link.raw))?
+    }
+    fn set_audio_subscription(_link: LinkId, _subscribed: bool) fails { Error } {}
+    fn next_event(link: LinkId, deadline: u64) -> Option<Arrival> {
+        while true {
+            let taken: Option<ToClient> = std.sync.Shared.with_mutex<NearState, Option<ToClient>>(state, { (mut s: NearState) -> Option<ToClient> => s.take(link.raw, true) })
+            if taken is .Some(.Event { event }) { return .Some(Arrival { at: std.sys.Clock.now(), event: event.clone() }) }
+            let now = std.sys.Clock.now()
+            if now >= deadline { return .None }
+            pause(std.num.min<u64>(STEP, deadline - now))
+        }
+        .None
+    }
+    fn interrupt(_give_up: bool) {}
+    fn disconnect(link: LinkId) fails { Error } { AgentDoor.post(.Leave { client: link.raw }) }
+}
+
+pub bundle Cast = { Radio, SimDevice, TransferSocket, HostWifi, AgentDesk, AgentWatch, AgentDoor, CredentialSource, std.sys.Fs, std.sys.Clock, std.Log, std.tasks.Tasks, Stage }
+
+pub fn act_out(config: AgentConfig) needs { Cast } {
+    run_agent(config)
+    Stage.leave()
+}
+
+/// Ends the test's part and the agent.
+pub fn finish(move agent: std.tasks.Task<(), std.tasks.NoError>) needs { AgentWatch, Stage, std.tasks.Tasks } {
+    AgentWatch.ask(.Quit)
+    Stage.leave()
+    std.tasks.Task.join_ok(move agent)
+}
+
+pub fn is_downloading(s: AgentStatus) -> bool { if s.work is .Downloading { received, .. } { received > 0 } else { false } }
+
+pub fn is_paused_status(s: AgentStatus) -> bool { if s.recording is .Some(r) { r.paused } else { false } }
+
+pub fn has_recording(s: AgentStatus) -> bool { s.recording is .Some(_) }
+
+pub fn is_saved(event: AgentEvent) -> bool { event is .Saved { .. } }
+
+pub fn is_problem(event: AgentEvent) -> bool { event is .Problem { .. } }
+
+pub fn is_low_battery(event: AgentEvent) -> bool { event is .LowBattery { .. } }
+
+/// Events from `mark` on that `pick` picks.
+pub fn events_since(mark: u64, pick: AgentEvent -> bool) -> u64 needs { AgentWatch } {
+    let (events, _) = AgentWatch.events_from(mark)
+    [1u64 for event in events if pick(event)].len()
+}
+
+pub fn sent(prefix: str) -> u64 needs { SimDevice } { [1u64 for command in SimDevice.commands() if command.starts_with(prefix)].len() }
+
+pub fn file_length(path: str) -> u64 needs { std.sys.Fs } { (std.sys.Fs.read(path) catch { _ => return 0 }).len() }
+
+pub fn expect_release_within(limit: u64) needs { AgentWatch, std.sys.Clock } fails { Error } {
+    let asked = std.sys.Clock.now()
+    AgentWatch.ask(.Release)
+    let _ = until("released") { s => s.link == .Released }?
+    if std.sys.Clock.now() - asked > limit { fail link_error("letting go took ${(std.sys.Clock.now() - asked) / MILLISECOND} ms") }
+}
+
+/// A session of a client's in this process.
+pub fn near_pocket() -> Pocket needs { Radio, std.sys.Clock, std.Log } fails { Error } { Pocket.connect(SIM_ADDRESS, SessionKey.parse(SIM_KEY)?)? }
+
+pub fn is_over_wifi_status(s: AgentStatus) -> bool { s.work is .DownloadingOverWifi { .. } }
+
+/// How each saved recording came, in order of name.
+pub fn transports() -> str needs { std.sys.Fs, std.Log } {
+    let ways = ""
+    for name in files_in("/pocket/rec") { if name.ends_with(".mp3") && read_sidecar("/pocket/rec/$name") is .Some(sidecar) { ways.push("${sidecar.transport} ") } }
+    ways.trim()
+}
+
+pub fn last_host_call() -> str needs { SimDevice } {
+    let calls = SimDevice.host_calls()
+    calls.try_pop() ?? ""
+}

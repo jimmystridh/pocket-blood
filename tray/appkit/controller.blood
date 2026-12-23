@@ -1,0 +1,176 @@
+/// The app's one Objective-C object, `PocketTrayController`. It lives on the main thread, owns the menu
+/// bar item, and is the target of its menu and the delegate of its notifications.
+///
+/// The front end runs on another task. What it wants shown comes in as a [[ShellCommand]] in JSON
+/// through `perform:`, and the identifier of what is clicked goes back through a socket.
+namespace pocket_tray
+
+/// What the front end has the main thread do.
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "do", rename_all: "snake_case")
+pub enum ShellCommand {
+    Show { display: Display }
+    Notify { title: str, body: str, identifier: str }
+    Reveal { path: str }
+    OpenFolder { path: str }
+    /// Asks `question`; `confirmed` is clicked if the answer is yes.
+    Ask { question: Question, confirmed: str }
+    Quit
+    /// Clicks the menu item with this identifier, for trying the app out.
+    Press { identifier: str }
+    /// Writes what the menu bar shows to stderr, for trying the app out.
+    Describe
+}
+
+/// The controller's instance variables, all one word.
+priv const IVAR_CLICKS: str = "_clicks"
+priv const IVAR_STATUS_ITEM: str = "_statusItem"
+priv const IVAR_DRAWN: str = "_drawn"
+priv const IVAR_CENTER: str = "_notificationCenter"
+priv const IVAR_NOTICES: str = "_notices"
+
+pub fn Obj.word(o: Obj, name: str) -> u64 needs { objc.ClassRuntime, std.Unsafe } {
+    let found: u64 = 0
+    objc.with_receiver<()>(o.pointer(), |me: objc.Id<objc.AnyObj>| {
+        let .Some(class) = objc.object_class(me) else { return () }
+        if objc.class_ivar(class, name) is .Some(iv) { found = objc.ivar_get<u64, objc.AnyObj>(me, iv) }
+    })
+    found
+}
+
+pub fn Obj.set_word(o: Obj, name: str, value: u64) needs { objc.ClassRuntime, std.Unsafe } {
+    objc.with_receiver<()>(o.pointer(), |me: objc.Id<objc.AnyObj>| {
+        let .Some(class) = objc.object_class(me) else { return () }
+        if objc.class_ivar(class, name) is .Some(iv) { objc.ivar_set<u64, objc.AnyObj>(me, iv, value) }
+    })
+}
+
+pub fn Obj.pointer(o: Obj) -> std.ffi.Ptr<u8> needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(o.raw) }
+
+pub fn Obj.object(o: Obj, name: str) -> Option<Obj> needs { objc.ClassRuntime, std.Unsafe } {
+    let raw = o.word(name)
+    if raw == 0 { .None } else { .Some(Obj { raw }) }
+}
+
+/// Makes the controller; clicks are written to `clicks`. Without a notification centre, notifications
+/// are only logged.
+priv fn new_controller(clicks: i32, is_notifying: bool) -> Obj needs { Kit, std.Unsafe, std.Log, objc.ClassRuntime, objc.BlockRuntime } {
+    let controller = Kit.init(Kit.alloc(controller_class()))
+    controller.set_word(IVAR_CLICKS, clicks.to_u64())
+    if is_notifying { start_notifications(controller) } else { std.Log.info("notifications are logged instead of shown") }
+    controller
+}
+
+priv fn controller_class() -> objc.ObjcClass needs { Kit, std.Unsafe, objc.ClassRuntime } {
+    let .Ok(b) = objc.allocate_class(Kit.object_cls(), "PocketTrayController") else { return Kit.class_named(std.ffi.cstr_static("PocketTrayController")) ?? Kit.object_cls() }
+    for name in [IVAR_CLICKS, IVAR_STATUS_ITEM, IVAR_DRAWN, IVAR_CENTER, IVAR_NOTICES] { let _ = objc.add_ivar(mut b, name, 8, 8, objc.ENC_U64) }
+    if objc.Imp.from_c_fn(Kit.perform_cb()) is .Some(imp) { let _ = objc.add_method(mut b, sel(std.ffi.cstr_static("perform:")), imp, "v@:@") }
+    if objc.Imp.from_c_fn(Kit.clicked_cb()) is .Some(imp) { let _ = objc.add_method(mut b, sel(std.ffi.cstr_static("clicked:")), imp, "v@:@") }
+    if objc.Imp.from_c_fn(Kit.ask_cb()) is .Some(imp) { let _ = objc.add_method(mut b, sel(std.ffi.cstr_static("ask:")), imp, "v@:@") }
+    if objc.Imp.from_c_fn(Kit.notice_clicked_cb()) is .Some(imp) {
+        let _ = objc.add_method(mut b, sel(std.ffi.cstr_static("userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:")), imp, "v@:@@@?")
+    }
+    if objc.Imp.from_c_fn(Kit.notice_presented_cb()) is .Some(imp) {
+        let _ = objc.add_method(mut b, sel(std.ffi.cstr_static("userNotificationCenter:willPresentNotification:withCompletionHandler:")), imp, "v@:@@@?")
+    }
+    if objc.protocol("UNUserNotificationCenterDelegate") is .Some(delegate) { let _ = objc.add_protocol(mut b, delegate) }
+    objc.register_class(move b)
+}
+
+/// Sends `command` to the controller from any thread; its turn comes while a menu is open too.
+priv fn send_command(controller: Obj, command: ShellCommand) needs { Kit } {
+    let json = owned_text(std.json.encode<ShellCommand>(command))
+    defer Kit.release(json)
+    Kit.on_main(controller, sel(std.ffi.cstr_static("perform:")), json, false)
+}
+
+/// Hands the front end a click: its identifier, ended by a NUL.
+priv fn post_click(controller: Obj, identifier: str) needs { Kit, objc.ClassRuntime, std.Unsafe } {
+    let bytes = std.bytes.of_str(identifier)
+    bytes.push(0)
+    let _ = Kit.write(controller.word(IVAR_CLICKS).to_i32(), bytes)
+}
+
+@c_fn("pocket_tray_perform")
+pub fn on_perform(this: std.ffi.Ptr<u8>, _cmd: objc.ObjcSel, json: Obj) {
+    provide { Kit, std.Unsafe, std.sys.Host, objc.ClassRuntime } {
+        provide { StderrLog(chosen_log_level()) } {
+            in_pool<()>() { Obj { raw: this.raw() }.perform_json(json) }
+        }
+    }
+}
+
+pub fn chosen_log_level() -> std.log.Level needs { std.sys.Env } { log_level(std.sys.Env.var("POCKET_LOG")) }
+
+pub fn Obj.perform_json(controller: Obj, json: Obj) needs { Kit, std.Unsafe, std.Log, std.sys.Stdio, objc.ClassRuntime } {
+    try { controller.perform(std.json.decode<ShellCommand>(read_ns(.Some(json)))?, json) } catch { std.json.Bad { .. } => std.Log.error("a command for the menu bar cannot be read") }
+}
+
+pub fn Obj.perform(controller: Obj, command: ShellCommand, json: Obj) needs { Kit, std.Unsafe, std.Log, std.sys.Stdio, objc.ClassRuntime } {
+    match command {
+        .Show { display } => controller.draw(display)
+        .Notify { title, body, identifier } => controller.post_notice(title, body, identifier)
+        .Reveal { path } => Kit.select_in_finder(Kit.workspace(Kit.workspace_cls()), Kit.array_of(Kit.array_cls(), file_url(path)))
+        .OpenFolder { path } => if !Kit.open_url(Kit.workspace(Kit.workspace_cls()), file_url(path)) { std.Log.warn("could not open $path") }
+        // The question runs an event loop of its own, so it is asked after this turn is over: nothing
+        // else could be performed while it is open.
+        .Ask { .. } => Kit.later(controller, sel(std.ffi.cstr_static("ask:")), json, 0.0)
+        .Quit => controller.stop_app(json)
+        .Press { identifier } => controller.press(identifier)
+        .Describe => std.sys.Stdio.eprintln(controller.description())
+    }
+}
+
+priv fn file_url(path: str) -> Obj needs { Kit } { Kit.file_url(Kit.url_cls(), ns(path)) }
+
+/// A menu item was clicked.
+@c_fn("pocket_tray_clicked")
+pub fn on_clicked(this: std.ffi.Ptr<u8>, _cmd: objc.ObjcSel, item: Obj) {
+    provide { Kit, std.Unsafe, objc.ClassRuntime } { post_click(Obj { raw: this.raw() }, read_ns(Kit.represented(item))) }
+}
+
+@c_fn("pocket_tray_ask")
+pub fn on_ask(this: std.ffi.Ptr<u8>, _cmd: objc.ObjcSel, json: Obj) {
+    provide { Kit, std.Unsafe, objc.ClassRuntime } {
+        let asked: Option<ShellCommand> = try { .Some(std.json.decode<ShellCommand>(read_ns(.Some(json)))?) } catch { std.json.Bad { .. } => .None }
+        let .Some(command) = asked else { return () }
+        if command is .Ask { question, confirmed } {
+            let alert = question_alert(question)
+            // A menu bar app is not active, and the question would open behind other windows.
+            Kit.activate(Kit.shared_app(Kit.app_cls()), true)
+            if Kit.run_modal(alert) == SECOND_BUTTON { post_click(Obj { raw: this.raw() }, confirmed) }
+        }
+    }
+}
+
+/// `NSAlertSecondButtonReturn`.
+priv const SECOND_BUTTON: i64 = 1001
+/// `NSAlertStyleWarning`.
+priv const WARNING: u64 = 0
+
+priv fn question_alert(question: Question) -> Obj needs { Kit } {
+    let alert = new_object(Kit.alert_cls())
+    Kit.set_alert_style(alert, WARNING)
+    Kit.set_message(alert, ns(question.text))
+    Kit.set_details(alert, ns(question.cost))
+    // The first button is the default, which Return presses.
+    let _ = Kit.add_button(alert, ns("Keep"))
+    Kit.set_destructive(Kit.add_button(alert, ns("Delete")), true)
+    alert
+}
+
+/// `NSEventTypeApplicationDefined`.
+priv const APP_EVENT: u64 = 15
+
+/// Takes the icon away and ends the event loop, which looks up only once an event has come.
+pub fn Obj.stop_app(controller: Obj, json: Obj) needs { Kit, std.Unsafe, objc.ClassRuntime } {
+    if controller.object(IVAR_STATUS_ITEM) is .Some(item) {
+        Kit.remove_status_item(Kit.system_status_bar(Kit.status_bar_cls()), item)
+        controller.set_word(IVAR_STATUS_ITEM, 0)
+    }
+    let app = Kit.shared_app(Kit.app_cls())
+    // While a question is open, stopping ends only that: stop again once it is gone.
+    if Kit.modal_window(app) is .Some(_) { Kit.later(controller, sel(std.ffi.cstr_static("perform:")), json, 0.0) }
+    Kit.stop(app, .None)
+    Kit.post_event(app, Kit.other_event(Kit.event_cls(), APP_EVENT, objc.CgPoint.zero(), 0, 0.0, 0, .None, 0, 0, 0), true)
+}

@@ -1,0 +1,70 @@
+/// Where the delegate leaves its events, on the thread of its dispatch queue, and where whoever waits
+/// for them takes them.
+///
+/// It lives in memory of its own, for as long as the process: a lock, a condition to wait on, a count
+/// of what was reported, and an `NSMutableData` with the [[Posted.frame]]s. It has no limit, so the
+/// delegate never waits for a reader.
+namespace pocket_ble
+
+@derive(Copy)
+pub struct Inbox { pub block: Address }
+
+/// `pthread_mutex_t` takes the first 64 bytes, `pthread_cond_t` the next 48.
+priv const COND_AT: u64 = 64
+priv const COUNT_AT: u64 = 112
+priv const DATA_AT: u64 = 120
+priv const BLOCK_BYTES: u64 = 128
+
+pub fn new_inbox() -> Inbox needs { Native } {
+    let inbox = Inbox { block: Native.calloc(1, BLOCK_BYTES) }
+    let _ = Native.mutex_init(inbox.block, .None)
+    let _ = Native.cond_init(inbox.part(COND_AT), .None)
+    set_word(inbox.part(DATA_AT), Native.new(Native.mutable_data_class()).address())
+    inbox
+}
+
+priv fn Inbox.part(i: Inbox, at: u64) -> Address { Address.at(i.block.number() + at) }
+
+priv fn Inbox.data(i: Inbox) -> Object needs { Native } { Object.at(word_at(i.part(DATA_AT))) }
+
+priv fn Inbox.count(i: Inbox) -> u64 needs { Native } { word_at(i.part(COUNT_AT)) }
+
+/// Counts something new and wakes everyone who waits. The lock must be held.
+priv fn Inbox.announce(i: Inbox) needs { Native } {
+    set_word(i.part(COUNT_AT), i.count() + 1)
+    let _ = Native.broadcast(i.part(COND_AT))
+}
+
+/// Adds the frame of an event.
+pub fn Inbox.post(i: Inbox, frame: Vec<u8>) needs { Native } {
+    let _ = Native.lock(i.block)
+    Native.append_bytes(i.data(), frame, frame.len())
+    i.announce()
+    let _ = Native.unlock(i.block)
+}
+
+/// Takes every event there is.
+pub fn Inbox.take(i: Inbox) -> Taken needs { Native } {
+    let _ = Native.lock(i.block)
+    let bytes = bytes_of(i.data())
+    if !bytes.is_empty() { Native.set_length(i.data(), 0) }
+    let seen = i.count()
+    let _ = Native.unlock(i.block)
+    Taken { events: read_frames(bytes), seen }
+}
+
+/// Sleeps until something is new since `seen`, for at most `limit` nanoseconds. It may wake early.
+pub fn Inbox.wait(i: Inbox, seen: u64, limit: u64) needs { Native } {
+    let _ = Native.lock(i.block)
+    if i.count() == seen {
+        let _ = Native.wait_for(i.part(COND_AT), i.block, Timespec { seconds: (limit / pocket.SECOND).to_i64(), nanoseconds: (limit % pocket.SECOND).to_i64() })
+    }
+    let _ = Native.unlock(i.block)
+}
+
+/// Wakes everyone who waits.
+pub fn Inbox.wake(i: Inbox) needs { Native } {
+    let _ = Native.lock(i.block)
+    i.announce()
+    let _ = Native.unlock(i.block)
+}

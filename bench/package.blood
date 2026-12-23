@@ -1,0 +1,7 @@
+/// Runs one of the library's workloads, for comparing with the Rust version.
+Package {
+    name: "pocket_bench"
+    entry: "pocket_bench.main"
+    deps: [Dep { name: "pocket", allow_ffi: true }]
+    ffi: Ffi {}
+}

@@ -1,0 +1,30 @@
+namespace pocket_tray
+
+priv fn save(store: pocket.Store, date: str, name: str, seconds: u32) -> str needs { std.sys.Fs, std.sys.Clock } fails { pocket.Error } {
+    store.save(pocket.Recording { id: pocket.RecordingId.parse(date, name)?, duration_s: seconds }, std.bytes.of_str("audio"), true, .Ble)?.path.clone()
+}
+
+test "names carry the time in UTC" {
+    assert recorded_at("20261207171015") == .Some(at("2026-12-07T17:10:15Z")?)
+    assert recorded_at("PH261207142707") == .Some(at("2026-12-07T14:27:07Z")?)
+    for other in ["PH2612", "notes", "20261399999999"] { assert recorded_at(other) == .None }
+}
+
+test "newest first from both layouts, including handed-off copies" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.Log.Null } {
+        let dated = pocket.Store { root: "/rec" }
+        let flat = pocket.Store { root: "/rec", layout: .Flat }
+        let _ = save(dated, "2026-12-01", "20261201090000", 30)?
+        let taken = save(flat, "2026-12-03", "20261203090000", 45)?
+        let _ = save(flat, "2026-12-02", "PH261202090000", 5)?
+        std.sys.Fs.remove(taken)?
+        std.sys.Fs.write("/rec/notes.txt", std.bytes.of_str("not a recording"))?
+        std.sys.Fs.write("/rec/20261204090000.mp3.json", std.bytes.of_str("{ not a sidecar"))?
+
+        let entries = recent_downloads("/rec", 10)
+        assert [e.name.clone() for e in entries] == ["20261203090000", "PH261202090000", "20261201090000"]
+        assert entries[0].duration_s == 45 && entries[0].path == taken
+        assert recent_downloads("/rec", 1).len() == 1
+        assert recent_downloads("/nonexistent/pocket", 10) == []
+    }
+}

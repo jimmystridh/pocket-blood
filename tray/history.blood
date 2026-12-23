@@ -1,0 +1,53 @@
+/// What came in recently, from the sidecars in the recordings folder.
+///
+/// The sidecars stay when another tool takes the recordings away, so the history still shows what was
+/// handed off.
+namespace pocket_tray
+
+/// One downloaded recording.
+@derive(Eq, Show)
+pub struct Entry {
+    pub name: str
+    /// Where it was saved; it may have been taken away since.
+    pub path: str
+    /// When it was recorded, from its name.
+    pub recorded_at: Option<pocket.Moment>
+    pub duration_s: u32
+    pub downloaded_at: pocket.Moment
+}
+
+/// When it was recorded, or downloaded if its name does not say.
+pub fn Entry.made_at(e: Entry) -> pocket.Moment { e.recorded_at ?? e.downloaded_at }
+
+priv const SIDECAR_SUFFIX: str = ".mp3.json"
+
+/// The `limit` most recently recorded downloads in `root` and its date folders.
+pub fn recent_downloads(root: str, limit: u64) -> Vec<Entry> needs { std.sys.Fs, std.Log } {
+    let entries: Vec<Entry> = []
+    collect_downloads(root, mut entries)
+    for child in entries_of(root) { if child.kind is .Dir { collect_downloads(std.path.join(root, child.name), mut entries) } }
+    entries.sort_by { a, b => b.made_at().ns.cmp(a.made_at().ns) }
+    if entries.len() > limit { entries.truncate(limit) }
+    entries
+}
+
+priv fn entries_of(folder: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } { std.sys.Fs.list(folder) catch { _ => [] } }
+
+priv fn collect_downloads(folder: str, mut entries: Vec<Entry>) needs { std.sys.Fs, std.Log } {
+    for file in entries_of(folder) {
+        if !file.name.ends_with(SIDECAR_SUFFIX) { continue }
+        let name = file.name[0..file.name.len() - SIDECAR_SUFFIX.len()].clone()
+        let path = std.path.join(folder, "$name.mp3")
+        let .Some(sidecar) = pocket.read_sidecar(path) else { continue }
+        let downloaded = std.time.parse_rfc3339(sidecar.downloaded_at) catch { Malformed { .. } => continue }
+        entries.push(Entry { name, path, recorded_at: recorded_at(file.name[0..file.name.len() - SIDECAR_SUFFIX.len()]), duration_s: sidecar.duration_s, downloaded_at: pocket.Moment { ns: downloaded.ns } })
+    }
+}
+
+/// When a recording named by the device was made: `YYYYMMDDHHMMSS` or `PHYYMMDDHHMMSS`, both in UTC.
+pub fn recorded_at(name: str) -> Option<pocket.Moment> {
+    match pocket.name_started_at(name) {
+        .Some(at) => .Some(pocket.Moment { ns: at.ns })
+        .None => .None
+    }
+}

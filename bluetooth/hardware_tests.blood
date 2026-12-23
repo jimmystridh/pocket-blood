@@ -1,0 +1,109 @@
+/// Against a real Pocket. They do nothing unless asked to, and only read from the device. None sends a
+/// key other than the configured one: a device fresh from a reset would take it.
+///
+/// ```sh
+/// export POCKET_ADDRESS=… POCKET_SESSION_KEY=…
+/// POCKET_HW=1 BLOOD_JOBS=1 BLOOD_NO_VERDICT_CACHE=1 blood test --show-output bluetooth/hardware_tests.blood
+/// ```
+///
+/// Only one program can hold the device: quit the menu bar app first. One job runs the tests in turn.
+namespace pocket_ble
+
+priv struct Device { priv address: str, priv key: pocket.SessionKey }
+
+/// The device under test, or `None` without `POCKET_HW=1`: the test then passes without having looked.
+priv fn device_under_test() -> Option<Device> needs { std.sys.Env } fails { pocket.Error } {
+    if std.sys.Env.var("POCKET_HW") != .Some("1") { return .None }
+    assert std.sys.Env.var("POCKET_ADDRESS") is .Some(_)
+    assert std.sys.Env.var("POCKET_SESSION_KEY") is .Some(_)
+    .Some(Device { address: std.sys.Env.var("POCKET_ADDRESS") ?? "", key: pocket.SessionKey.parse(std.sys.Env.var("POCKET_SESSION_KEY") ?? "")? })
+}
+
+priv fn told(what: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("hardware: $what") }
+
+/// `error`, once told: a failed test names only the kind of error.
+priv fn telling(move error: pocket.Error) -> pocket.Error needs { std.sys.Stdio } {
+    told("failed: $error")
+    error
+}
+
+@timeout(ms: 60000)
+test "the device advertises" {
+    provide { std.sys.Host, std.Log.Null, Native, Darwin, CoreBluetooth } {
+        if device_under_test()? is .Some(device) {
+            let found = pocket.Radio.find(device.address, 15 * pocket.SECOND) catch { e => fail telling(move e) }
+            assert found is .Some(_)
+            if found is .Some(seen) {
+                // The address is a secret of this machine's setup: tell the rest only.
+                told("found ${seen.name ?? "it without a name"}, signal ${seen.rssi ?? 0} dBm")
+                assert seen.is_likely_pocket()
+            }
+        }
+    }
+}
+
+/// What is done after the Mac has slept, which a test cannot have it do.
+@timeout(ms: 90000)
+test "a renewed session lets go of a connection nobody ended" {
+    provide { std.sys.Host, std.Log.Null, Native, Darwin, CoreBluetooth } {
+        if device_under_test()? is .Some(device) {
+            let _ = pocket.Radio.connect(device.address, 20 * pocket.SECOND) catch { e => fail telling(move e) }
+            let while_held = pocket.Radio.find(device.address, 6 * pocket.SECOND) catch { e => fail telling(move e) }
+            told("found while connected: ${while_held is .Some(_)}")
+            assert while_held is .None
+
+            System.renew()
+            pocket.pause(pocket.SECOND)
+            let found = pocket.Radio.find(device.address, 15 * pocket.SECOND) catch { e => fail telling(move e) }
+            told("found after the renewal: ${found is .Some(_)}")
+            assert found is .Some(_)
+        }
+    }
+}
+
+@timeout(ms: 120000)
+test "status and listing" {
+    provide { std.sys.Host, std.Log.Null, Native, Darwin, CoreBluetooth } {
+        if device_under_test()? is .Some(device) {
+            let (status, recordings) = look_over(device) catch { e => fail telling(move e) }
+            told("battery ${status.battery}%, firmware ${status.firmware.is_some()}, storage ${status.storage.is_some()}, ${status.state}")
+            told("${recordings.len()} recording(s)")
+            for recording in recordings { told("  $recording") }
+            assert (status.battery ?? 101) <= 100
+            assert status.firmware is .Some(_)
+            assert (status.storage.get()?).total_mb > 0
+        }
+    }
+}
+
+priv fn look_over(device: Device) -> (pocket.DeviceStatus, Vec<pocket.Recording>) needs { pocket.Radio, std.sys.Clock, std.Log } fails { pocket.Error } {
+    let connected = pocket.Pocket.connect(device.address, device.key)?
+    defer pocket.Pocket.close(move connected)
+    let status = connected.status()?
+    (status, connected.recordings()?)
+}
+
+@timeout(ms: 600000)
+test "the shortest recording downloads verified" {
+    provide { std.sys.Host, std.Log.Null, Native, Darwin, CoreBluetooth } {
+        if device_under_test()? is .Some(device) {
+            let (_, recordings) = look_over(device) catch { e => fail telling(move e) }
+            let shortest: Option<pocket.Recording> = .None
+            for recording in recordings {
+                let is_shorter = if shortest is .Some(best) { recording.duration_s < best.duration_s } else { true }
+                if recording.duration_s > 0 && is_shorter { shortest = .Some(recording.clone()) }
+            }
+            match shortest {
+                .None => told("no recordings on the device; nothing to download")
+                .Some(recording) => {
+                    // Give the device a moment to advertise again after the listing connection.
+                    pocket.pause(2 * pocket.SECOND)
+                    let fetched = pocket.fetch(device.address, device.key, recording, pocket.FetchOptions {}) { _ => {} } catch { e => fail telling(move e) }
+                    told("$recording: ${fetched.data.len()} bytes in ${fetched.attempts} attempt(s), verified: ${fetched.verified}, SHA-256 ${pocket.sha256_hex(fetched.data)}")
+                    assert fetched.verified
+                    assert fetched.data[..2] == [0xff, 0xf3]
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,40 @@
+namespace pocket_tray
+
+test "clicks come off the socket one at a time, whole" {
+    let bytes = std.bytes.of_str("sync-now\u{0}saved:/å.mp3\u{0}qu")
+    assert take_identifier(mut bytes) == .Some("sync-now")
+    assert take_identifier(mut bytes) == .Some("saved:/å.mp3")
+    assert take_identifier(mut bytes) == .None
+    bytes.push_bytes(std.bytes.of_str("it\u{0}"))
+    assert take_identifier(mut bytes) == .Some("quit") && bytes.len() == 0
+}
+
+test "commands reach the main thread as they were sent" {
+    provide { std.sys.Clock.Test } {
+        let s = waiting_snapshot([60])?
+        s.status.recording = .Some(test_recording(true)?)
+        let commands: Vec<ShellCommand> = [
+            .Show { display: display_of(s, at("2026-12-07T18:00:00Z")?, .East { seconds: 3600 }) },
+            .Notify { title: "Pocket", body: "\"a\"\n\u{275a}", identifier: "note:1:2" },
+            .Ask { question: Question { text: "Delete?", cost: "Gone." }, confirmed: "delete-confirmed:2026-12-07/x" },
+            .Quit,
+        ]
+        for command in commands { assert std.json.decode<ShellCommand>(std.json.encode<ShellCommand>(command))? == command }
+    }
+}
+
+test "every icon has a code of its own" {
+    let codes = Set.new<u64>()
+    for look in [Look.Idle, .Recording, .Paused, .Offline] {
+        for ink in [Ink.Dark, .Light] {
+            assert codes.insert(icon_code(Face { level: .None, look }, ink))
+            for level in 0..256 { assert codes.insert(icon_code(Face { level: .Some(level.to_u8()), look }, ink)) }
+        }
+    }
+    assert !codes.contains(0)
+}
+
+test "the log shows info unless told otherwise" {
+    assert log_level(.None) == .Info && log_level(.Some("nonsense")) == .Info
+    assert log_level(.Some("DEBUG")) == .Debug && log_level(.Some("warn")) == .Warn
+}

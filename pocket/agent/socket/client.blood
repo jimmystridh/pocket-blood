@@ -1,0 +1,236 @@
+/// The agent at a socket, as a [[Radio]] and as something to ask.
+///
+/// The connections of [[Radio.Agent]] are seats at the agent's connection, so a `pocket` command runs
+/// unchanged while the agent holds the device.
+namespace pocket
+
+pub bundle SocketServices = { UnixSockets, std.sys.Net, std.sys.Poll }
+
+priv const AGENT_GONE: str = "the agent went away"
+
+/// One end of a connection to the agent.
+pub linear struct AgentPipe {
+    fd: std.os.Fd
+    poller: std.sys.Poller
+    input: FrameBuffer = FrameBuffer {}
+    /// What the device sent while something else was waited for.
+    events: std.VecDeque<Arrival> = std.VecDeque.new()
+    /// The agent is gone, or the device it shared.
+    pub ended: bool = false
+}
+
+pub fn open_pipe(path: str) -> AgentPipe needs { SocketServices } fails { Error } {
+    let fd = UnixSockets.dial(path) catch { e => fail socket_error("connect to", path, e) }
+    let poller: Result<std.sys.Poller, std.sys.IoError> = try {
+        let poller = std.sys.Poll.open()?
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, .of(.Readable))?
+        .Ok(poller)
+    } catch { e => .Err(e) }
+    match poller {
+        .Ok(opened) => AgentPipe { fd: move fd, poller: opened }
+        .Err(e) => {
+            close_socket(move fd)
+            fail socket_error("connect to", path, e)
+        }
+    }
+}
+
+pub fn AgentPipe.close(move p: AgentPipe) needs { std.sys.Net, std.sys.Poll } {
+    let AgentPipe { fd, poller, .. } = move p
+    std.sys.Poll.close(mut poller) catch { _ => {} }
+    close_socket(move fd)
+}
+
+pub fn AgentPipe.send(p: AgentPipe, kind: FrameKind, payload: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let frame = std.bytes.Bytes.new()
+    push_frame_of(mut frame, kind, payload)
+    std.sys.Net.send(p.fd, frame.view_of())?
+}
+
+/// The next frame, waiting for it until `deadline`; `None` if none comes by then or the agent is gone.
+pub fn AgentPipe.next(mut p: AgentPipe, deadline: Option<u64>) -> Option<Frame> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let ready: Vec<std.sys.PollEvent> = []
+    while !p.ended {
+        let frame = p.input.next()?
+        if frame is .Some(_) { return move frame }
+        let timeout: Option<u64> = if deadline is .Some(at) { .Some(at.saturating_sub(std.sys.Clock.now())) } else { .None }
+        try {
+            if std.sys.Poll.wait(mut p.poller, mut ready, timeout)? > 0 {
+                if std.sys.Net.recv_upto(p.fd, mut p.input.bytes, 64 * 1024)? == 0 { p.ended = true }
+            } else if deadline is .Some(at) { if std.sys.Clock.now() >= at { return .None } }
+        } catch { e => {
+            p.ended = true
+            fail socket_error("read from", "", e)
+        } }
+    }
+    .None
+}
+
+/// Notes what the device sent. False if `frame` is something else.
+priv fn AgentPipe.note_event(mut p: AgentPipe, frame: Frame) -> bool needs { std.sys.Clock } {
+    let event: LinkEvent = match frame.kind {
+        .Reply => .Reply { text: std.text.from_utf8_lossy(frame.payload) }
+        .Audio => .Audio { bytes: frame.payload.clone() }
+        .Disconnected => .Disconnected
+        _ => return false
+    }
+    if event is .Disconnected { p.ended = true }
+    p.events.push_back(Arrival { at: std.sys.Clock.now(), event })
+    true
+}
+
+/// Sends a frame and waits for the agent to answer it with one of `kind`.
+pub fn AgentPipe.ask(mut p: AgentPipe, sent: FrameKind, payload: [u8], kind: FrameKind, deadline: Option<u64>) -> Frame needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if p.ended { fail link_error(AGENT_GONE) }
+    p.send(sent, payload) catch { e => fail link_error("writing to the agent: ${io_message(e)}") }
+    while true {
+        let .Some(frame) = p.next(deadline)? else { break }
+        if frame.kind == kind { return frame }
+        let _ = p.note_event(frame)
+    }
+    fail link_error(AGENT_GONE)
+}
+
+priv fn AgentPipe.ask_agent(mut p: AgentPipe, request: Request, deadline: Option<u64>) -> Answer needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let frame = p.ask(.Request, std.bytes.of_str(std.json.encode<Request>(request)), .Answer, deadline)?
+    std.json.decode<Answer>(frame.text()) catch { e => fail .Invalid { what: "answer from the agent", value: "$e" } }
+}
+
+/// Asks the agent at `path` something, waiting for its answer until `deadline`.
+pub fn ask_agent_at(path: str, request: Request, deadline: Option<u64>) -> Answer needs { SocketServices, std.sys.Clock } fails { Error } {
+    let pipe = open_pipe(path)?
+    defer AgentPipe.close(move pipe)
+    pipe.ask_agent(request, deadline)?
+}
+
+/// Whether an agent answers at `path` within `timeout`.
+pub fn agent_answers(path: str, timeout: u64) -> bool needs { SocketServices, std.sys.Clock } {
+    let answer: Option<Answer> = try { .Some(ask_agent_at(path, .Status, .Some(std.sys.Clock.now() + timeout))?) } catch { _ => .None }
+    answer is .Some(.Status(_))
+}
+
+/// Keeps the agent away from the device while held.
+pub linear struct AgentLease { priv pipe: AgentPipe }
+
+/// Asks the agent at `path` to let go of the device until the lease is released.
+pub fn lease_from_agent(path: str) -> AgentLease needs { SocketServices, std.sys.Clock } fails { Error } {
+    let pipe = open_pipe(path)?
+    let answer: Result<Answer, Error> = try { .Ok(pipe.ask_agent(.Lease, .None)?) } catch { e => .Err(e) }
+    match answer {
+        .Ok(.Done) => AgentLease { pipe: move pipe }
+        .Ok(other) => {
+            pipe.close()
+            fail .Invalid { what: "answer to a lease", value: "$other" }
+        }
+        .Err(e) => {
+            pipe.close()
+            fail e.clone()
+        }
+    }
+}
+
+pub fn AgentLease.release(move l: AgentLease) needs { std.sys.Net, std.sys.Poll } {
+    let AgentLease { pipe } = move l
+    pipe.close()
+}
+
+priv linear struct AgentPipes {
+    next_id: u64 = 1
+    ids: Vec<u64> = []
+    pipes: Vec<AgentPipe>
+}
+
+priv fn new_pipes() -> std.sync.Shared<std.sync.Mutex<AgentPipes>> { std.sync.Shared.new_mutex<AgentPipes>(AgentPipes { pipes: Vec.new_linear<AgentPipe>() }) }
+
+priv fn AgentPipes.index(p: AgentPipes, link: LinkId) -> u64 fails { Error } {
+    for i in 0..p.ids.len() { if p.ids[i] == link.raw { return i } }
+    fail link_error(NOT_CONNECTED)
+}
+
+priv fn AgentPipes.open(mut p: AgentPipes, path: str, address: str, timeout: u64) -> LinkId needs { SocketServices, std.sys.Clock } fails { Error } {
+    let pipe = open_pipe(path)?
+    let request = std.json.encode<ConnectRequest>(ConnectRequest { address: address.clone(), timeout_ms: timeout / MILLISECOND })
+    let refused: Option<Error> = try {
+        let frame = pipe.ask(.Connect, std.bytes.of_str(request), .Connected, .None)?
+        let outcome = std.json.decode<Outcome>(frame.text()) catch { _ => fail .Disconnected }
+        if outcome.error is .Some(_) { .Some(.DeviceNotFound { address: address.clone() }) } else { .None }
+    } catch { _ => .Some(.Disconnected) }
+    if refused is .Some(error) {
+        pipe.close()
+        fail error
+    }
+    let id = p.next_id
+    p.next_id += 1
+    p.ids.push(id)
+    p.pipes.push(move pipe)
+    LinkId { raw: id }
+}
+
+priv fn AgentPipes.write(mut p: AgentPipes, link: LinkId, payload: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let at = p.index(link)?
+    let frame = p.pipes[at].ask(.Write, std.bytes.of_str(payload), .Ack, .None)?
+    let outcome = std.json.decode<Outcome>(frame.text()) catch { e => fail link_error("reading the agent's answer: $e") }
+    if outcome.error is .Some(error) { fail link_error(error) }
+}
+
+priv fn AgentPipes.take_turn(mut p: AgentPipes, link: LinkId) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.Log } fails { Error } {
+    let at = p.index(link)?
+    // An agent from before this request refuses it, and waits when written to instead.
+    if p.pipes[at].ask_agent(.Turn, .None)? is .Failed(reason) { std.Log.debug("the agent gave no turn: $reason") }
+}
+
+priv fn AgentPipes.next_event(mut p: AgentPipes, link: LinkId, deadline: u64) -> Option<Arrival> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let gone: Arrival = Arrival { at: std.sys.Clock.now(), event: .Disconnected }
+    let at = p.index(link) catch { _ => return .Some(move gone) }
+    while true {
+        let waiting = p.pipes[at].events.pop_front()
+        if waiting is .Some(_) { return move waiting }
+        let next: Option<Frame> = p.pipes[at].next(.Some(deadline)) catch { _ => .None }
+        if next is .Some(frame) { let _ = p.pipes[at].note_event(frame) } else { return if p.pipes[at].ended { .Some(move gone) } else { .None } }
+    }
+    .None
+}
+
+priv fn AgentPipes.end(mut p: AgentPipes, link: LinkId) needs { std.sys.Net, std.sys.Poll } {
+    let at = p.index(link) catch { _ => return }
+    let _ = p.ids.try_remove(at)
+    let pipe = p.pipes.remove(at) catch { _ => return }
+    pipe.send(.End, []) catch { _ => {} }
+    pipe.close()
+}
+
+priv fn close_pipes(move state: std.sync.Shared<std.sync.Mutex<AgentPipes>>) needs { std.sys.Net, std.sys.Poll } {
+    std.sync.Shared.release_mutex_with(move state) { move p =>
+        let AgentPipes { pipes, .. } = move p
+        pipes.drain_with { move pipe => pipe.close() }
+    }
+}
+
+priv fn found_or_failed(answer: Answer, what: str) -> Option<Advertisement> fails { Error } {
+    match answer {
+        .Found(found) => found.clone()
+        .Failed(error) => fail link_error(error)
+        other => fail .Invalid { what: "answer to a $what", value: "$other" }
+    }
+}
+
+/// The agent at `path`, whether or not one is there. It sees only the agent's device.
+pub layer Radio.Agent(path: str): Radio needs { SocketServices, std.sys.Clock, std.Log } {
+    let state: std.sync.Shared<std.sync.Mutex<AgentPipes>> = new_pipes()
+    defer close_pipes(move state)
+
+    fn scan(_duration: u64) -> Vec<Advertisement> fails { Error } {
+        match found_or_failed(ask_agent_at(path, .Scan, .None)?, "scan")? { .Some(found) => [found], .None => [] }
+    }
+    fn find(address: str, timeout: u64) -> Option<Advertisement> fails { Error } {
+        found_or_failed(ask_agent_at(path, .Find { address: address.clone(), timeout_ms: timeout / MILLISECOND }, .None)?, "find")?
+    }
+    fn connect(address: str, timeout: u64) -> LinkId fails { Error } { std.sync.Shared.with_mutex<AgentPipes, LinkId>(state, { (mut p: AgentPipes) -> LinkId => p.open(path, address, timeout)? }) }
+    fn take_turn(link: LinkId) fails { Error } { std.sync.Shared.with_mutex<AgentPipes, ()>(state, { (mut p: AgentPipes) -> () => p.take_turn(link)? }) }
+    fn write_command(link: LinkId, payload: str) fails { Error } { std.sync.Shared.with_mutex<AgentPipes, ()>(state, { (mut p: AgentPipes) -> () => p.write(link, payload)? }) }
+    /// The agent keeps audio subscribed.
+    fn set_audio_subscription(_link: LinkId, _subscribed: bool) fails { Error } {}
+    fn next_event(link: LinkId, deadline: u64) -> Option<Arrival> { std.sync.Shared.with_mutex<AgentPipes, Option<Arrival>>(state, { (mut p: AgentPipes) -> Option<Arrival> => p.next_event(link, deadline) }) }
+    fn interrupt(_give_up: bool) {}
+    fn disconnect(link: LinkId) fails { Error } { std.sync.Shared.with_mutex<AgentPipes, ()>(state, { (mut p: AgentPipes) -> () => p.end(link) }) }
+}

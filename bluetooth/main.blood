@@ -1,0 +1,14 @@
+/// Scans for five seconds and says how many devices it saw. It connects to nothing.
+namespace pocket_ble
+
+priv const SCAN: u64 = 5 * pocket.SECOND
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Native, Darwin, CoreBluetooth } {
+        let seen = pocket.Radio.scan(SCAN) catch { e => { std.sys.Stdio.eprintln("$e"); return 1 } }
+        let named = [device.address.clone() for device in seen if device.name is .Some(_)]
+        let line = "saw ${seen.len()} devices in ${SCAN / pocket.SECOND} seconds, ${named.len()} with a name\n"
+        std.sys.Stdio.write_out(std.bytes.of_str(line)) catch { std.sys.IoError { .. } => return 1 }
+        0
+    }
+}

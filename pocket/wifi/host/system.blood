@@ -1,0 +1,155 @@
+/// What moving this machine's WiFi needs from the operating system: running programs and asking the
+/// routing table. Tests substitute a scripted one.
+namespace pocket
+
+/// The device's address on its own access point: [[TRANSFER_HOST]].
+pub const TRANSFER_ADDRESS: std.sys.Ipv4Addr = std.sys.Ipv4Addr { addr: 0xc0a8_c801 }
+
+/// What a program printed and how it exited.
+@derive(Eq, Show)
+pub struct CommandOutput {
+    /// The exit code: 127 if it could not be started, 124 if it timed out, -1 if a signal ended it.
+    pub code: i32 = 0
+    pub stdout: str = ""
+    pub stderr: str = ""
+}
+
+/// A successful run that printed `stdout`.
+pub fn CommandOutput.ok(stdout: str) -> CommandOutput { CommandOutput { stdout: stdout.clone() } }
+
+/// A failed run that printed `stderr`.
+pub fn CommandOutput.failed(code: i32, stderr: str) -> CommandOutput { CommandOutput { code, stderr: stderr.clone() } }
+
+pub fn CommandOutput.success(o: CommandOutput) -> bool { o.code == 0 }
+
+/// Everything it printed, for messages.
+pub fn CommandOutput.text(o: CommandOutput) -> str {
+    let out = o.stdout.trim()
+    let err = o.stderr.trim()
+    if out.len() == 0 { err } else if err.len() == 0 { out } else { "$out\n$err" }
+}
+
+/// The last line it printed, or the exit code.
+pub fn CommandOutput.summary(o: CommandOutput) -> str {
+    let lines = o.text().lines()
+    if lines.len() == 0 { "exit code ${o.code}" } else { lines[lines.len() - 1].clone() }
+}
+
+/// Runs one program at a time in the background, so that a long one can be waited for in turns with
+/// other work.
+pub shareable service HostSystem {
+    /// Starts `program` with `args`, ending the one started before if it still runs. Never fails: see
+    /// [[CommandOutput.code]].
+    fn start(program: str, args: Vec<str>, timeout: u64);
+    /// What the program started last gave, once, waiting for its end until `deadline`; `None` while it
+    /// still runs.
+    fn finished(deadline: u64) -> Option<CommandOutput>;
+    /// Ends the program started last, if it still runs.
+    fn abandon();
+    /// The address this machine would use to reach `host`; `None` when there is no route. Nothing is
+    /// sent.
+    fn local_address_for(host: std.sys.Ipv4Addr) -> Option<std.sys.Ipv4Addr>;
+}
+
+/// Runs `program` with `args` to its end; never fails, see [[CommandOutput.code]].
+pub fn run_program(program: str, args: Vec<str>, timeout: u64) -> CommandOutput needs { HostSystem } {
+    HostSystem.start(program, args, timeout)
+    HostSystem.finished(std.u64.MAX) ?? CommandOutput.failed(1, "$program: nothing was started")
+}
+
+/// This machine's address in the /24 of `host`, if it has one. Being able to route to the host is not
+/// enough: behind double NAT, `192.168.200.1` may well be someone's router.
+priv fn address_beside(host: std.sys.Ipv4Addr) -> Option<std.sys.Ipv4Addr> needs { HostSystem } {
+    let address = HostSystem.local_address_for(host)
+    if address is .Some(found) { if same_subnet24(found, host) { return address } }
+    .None
+}
+
+/// Waits until `deadline` for an address beside `host`.
+pub fn wait_for_address(host: std.sys.Ipv4Addr, deadline: u64) -> Option<std.sys.Ipv4Addr> needs { HostSystem, std.sys.Clock } {
+    loop {
+        let address = address_beside(host)
+        let now = std.sys.Clock.now()
+        if address.is_some() || now >= deadline { return address }
+        pause(std.num.min<u64>(500 * MILLISECOND, deadline - now))
+    }
+}
+
+/// The program [[HostSystem.Live]] runs.
+priv enum ProgramRun {
+    Nothing
+    Running { program: str, child: std.sys.IoChild, timeout: u64, ends_at: u64 }
+    Ended { output: CommandOutput }
+}
+
+priv fn start_program(program: str, args: Vec<str>, timeout: u64) -> ProgramRun needs { std.sys.Process, std.sys.Clock, std.Log } {
+    // The other arguments can include the WiFi password.
+    std.Log.debug("run $program ${if args.len() > 0 { args[0].clone() } else { "" }}")
+    let command = std.sys.command(program)
+    command.args = args.clone()
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    try {
+        ProgramRun.Running { program: program.clone(), child: std.sys.spawn_io(command, options)?, timeout, ends_at: std.sys.Clock.now().saturating_add(timeout) }
+    } catch { e => ProgramRun.Ended { output: .failed(127, "$program: ${io_message(e)}") } }
+}
+
+priv fn ProgramRun.stop(move run: ProgramRun) needs { std.sys.Process } { match move run { .Running { child, .. } => std.sys.IoChild.abort(move child), .Nothing | .Ended { .. } => {} } }
+
+priv fn ProgramRun.look(mut run: ProgramRun, deadline: u64) -> Option<CommandOutput> needs { std.sys.Process, std.sys.Clock } {
+    match std.mem.replace<ProgramRun>(mut run, ProgramRun.Nothing) {
+        .Nothing => .None
+        .Ended { output } => .Some(move output)
+        .Running { program, child, timeout, ends_at } => {
+            let wait = std.num.min<u64>(deadline, ends_at).saturating_sub(std.sys.Clock.now())
+            let exited = try { child.wait_within(wait)?.is_some() } catch { e => {
+                std.sys.IoChild.abort(move child)
+                return .Some(.failed(1, "$program: ${io_message(e)}"))
+            } }
+            if exited { return .Some(collect_output(program, move child)) }
+            if std.sys.Clock.now() >= ends_at {
+                std.sys.IoChild.abort(move child)
+                return .Some(.failed(124, "$program: timed out after ${timeout / SECOND}s"))
+            }
+            ProgramRun.stop(std.mem.replace<ProgramRun>(mut run, ProgramRun.Running { program: move program, child: move child, timeout, ends_at }))
+            .None
+        }
+    }
+}
+
+priv fn collect_output(program: str, move child: std.sys.IoChild) -> CommandOutput needs { std.sys.Process } {
+    let output = std.sys.IoChild.close(move child) catch { e => return .failed(1, "$program: ${io_message(e)}") }
+    let code: i32 = match output.status { .Code { code } => code.to_i32(), .Signal { .. } | .Unknown => -1 }
+    CommandOutput { code, stdout: output.stdout.clone(), stderr: output.stderr.clone() }
+}
+
+priv fn drop_program(move run: std.sync.Shared<std.sync.Mutex<ProgramRun>>) needs { std.sys.Process } {
+    std.sync.Shared.release_mutex_with<ProgramRun>(move run, { move last => ProgramRun.stop(move last) })
+}
+
+/// Asks the routing table with a UDP socket that is connected but never written to: that binds it to
+/// the address the route starts from, which is then the only one its port is taken on.
+priv fn routed_address(host: std.sys.Ipv4Addr) -> Option<std.sys.Ipv4Addr> needs { std.sys.Net } {
+    let routed = std.sys.dial_udp(std.sys.SocketAddr.v4(host, 9)) catch { _ => return .None }
+    defer std.sys.Net.close_quiet(move routed)
+    let port = std.sys.Net.local_port(routed) catch { _ => return .None }
+    let addresses = std.sys.Net.local_addrs() catch { _ => return .None }
+    for address in addresses { if is_port_taken(address, port) { return .Some(address) } }
+    .None
+}
+
+priv fn is_port_taken(address: std.sys.Ipv4Addr, port: u16) -> bool needs { std.sys.Net } {
+    let free = std.sys.bind_udp(std.sys.SocketAddr.v4(address, port)) catch { e => return e.kind == .Other { code: std.os.EADDRINUSE } }
+    std.sys.Net.close_quiet(move free)
+    false
+}
+
+/// The real operating system.
+pub layer HostSystem.Live: HostSystem needs { std.sys.Process, std.sys.Net, std.sys.Clock, std.Log } {
+    let run: std.sync.Shared<std.sync.Mutex<ProgramRun>> = std.sync.Shared.new_mutex<ProgramRun>(ProgramRun.Nothing)
+    defer drop_program(move run)
+
+    fn start(program: str, args: Vec<str>, timeout: u64) { std.sync.Shared.with_mutex<ProgramRun, ()>(run, { (mut r: ProgramRun) -> () => ProgramRun.stop(std.mem.replace<ProgramRun>(mut r, start_program(program, args, timeout))) }) }
+    fn finished(deadline: u64) -> Option<CommandOutput> { std.sync.Shared.with_mutex<ProgramRun, Option<CommandOutput>>(run, { (mut r: ProgramRun) -> Option<CommandOutput> => r.look(deadline) }) }
+    fn abandon() { std.sync.Shared.with_mutex<ProgramRun, ()>(run, { (mut r: ProgramRun) -> () => ProgramRun.stop(std.mem.replace<ProgramRun>(mut r, ProgramRun.Nothing)) }) }
+    fn local_address_for(host: std.sys.Ipv4Addr) -> Option<std.sys.Ipv4Addr> { routed_address(host) }
+}

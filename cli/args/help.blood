@@ -1,0 +1,115 @@
+/// The help pages.
+namespace pocket_cli
+
+/// The widest a help page gets.
+pub const HELP_WIDTH: u64 = 100
+priv const INDENT: str = "  "
+priv const DEEP_INDENT: str = "          "
+
+/// `cmd`'s help page: the summary `-h` shows, or everything (`--help`) where there is more to say.
+pub fn help_page(cmd: CommandSpec, everything: bool, width: u64) -> str {
+    let long = everything && cmd.long_about.len() > 0
+    let about = if long { cmd.long_about } else { cmd.about }
+    let sections: Vec<str> = []
+    if cmd.commands.len() > 0 { sections.push("Commands:\n${command_rows(cmd, width)}") }
+    let positionals = cmd.positionals()
+    if positionals.len() > 0 { sections.push("Arguments:\n${arg_rows(positionals, long, width)}") }
+    let options = in_help_order(cmd.args.filter { a => !a.is_positional() })
+    if options.len() > 0 { sections.push("Options:\n${arg_rows(options, long, width)}") }
+    "${wrapped(about, width, "")}\n\nUsage: ${usage_of(cmd, [], required_ids(cmd))}\n\n${std.text.join(sections, "\n\n")}\n"
+}
+
+/// By place in the table, options every command takes among the command's own.
+priv fn in_help_order(move options: Vec<ArgSpec>) -> Vec<ArgSpec> {
+    options.sort_by { a, b => if a.order != b.order { a.order.cmp(b.order) } else { std.text.cmp(sort_name(a), sort_name(b)) } }
+    options
+}
+
+priv fn sort_name(a: ArgSpec) -> str { if a.short.len() == 0 { a.long.clone() } else { "${pocket.ascii_lower(a.short)}${if a.short.byte(0) >= 'a' { "0" } else { "1" }}" } }
+
+/// Whether help starts on a line of its own: where the names take much of the width and some help
+/// would not fit beside them.
+priv fn is_crowded(widest_help: u64, names: u64, width: u64) -> bool {
+    let taken = names + 4
+    width >= taken && taken * 5 > width * 2 && widest_help > width - taken
+}
+
+priv fn command_rows(cmd: CommandSpec, width: u64) -> str {
+    let names: u64 = 2
+    let widest: u64 = 0
+    for sub in cmd.commands {
+        names = std.num.max<u64>(names, sub.name.len())
+        widest = std.num.max<u64>(widest, sub.about.len() + alias_note(sub).len())
+    }
+    let crowded = is_crowded(widest, names, width)
+    let rows: Vec<str> = []
+    for sub in cmd.commands {
+        let note = alias_note(sub)
+        let help = if note.len() > 0 { "${sub.about} $note" } else { sub.about }
+        rows.push(row("$INDENT${sub.name}", names - sub.name.len() + 2, help, crowded, names, width))
+    }
+    std.text.join(rows, "\n")
+}
+
+priv fn alias_note(cmd: CommandSpec) -> str { if cmd.alias.len() > 0 { "[alias: ${cmd.alias}]" } else { "" } }
+
+priv fn row(name: str, gap: u64, help: str, below: bool, names: u64, width: u64) -> str {
+    if below { return "$name\n$DEEP_INDENT${wrapped(help, saturating_minus(width, DEEP_INDENT.len()), DEEP_INDENT)}" }
+    let indent = names + 4
+    "$name${spaces(gap)}${wrapped(help, saturating_minus(width, indent), spaces(indent))}"
+}
+
+priv fn arg_rows(args: Vec<ArgSpec>, long: bool, width: u64) -> str {
+    let names: u64 = 2
+    let widest: u64 = 0
+    for a in args {
+        names = std.num.max<u64>(names, name_width(a))
+        widest = std.num.max<u64>(widest, a.help.len() + notes_of(a, " ").len())
+    }
+    let below = long || is_crowded(widest, names, width)
+    let rows: Vec<str> = []
+    for a in args {
+        let name = INDENT.clone()
+        if !a.is_positional() { name.push(if a.short.len() > 0 { "-${a.short}, --${a.long}" } else { "    --${a.long}" }) }
+        name.push(a.suffix())
+        let notes = notes_of(a, if long { "\n" } else { " " })
+        let own_help = if long && a.takes is .Help { "Print help (see a summary with '-h')" } else { a.help.clone() }
+        let help = if long || notes.len() == 0 { own_help } else { "$own_help $notes" }
+        let text = row(name, names - name_width(a) + 2, help, below, names, width)
+        if long && notes.len() > 0 { text.push("\n$DEEP_INDENT\n$DEEP_INDENT${wrapped(notes, saturating_minus(width, DEEP_INDENT.len()), DEEP_INDENT)}") }
+        rows.push(text)
+    }
+    std.text.join(rows, if long { "\n\n" } else { "\n" })
+}
+
+priv fn name_width(a: ArgSpec) -> u64 { if a.is_positional() { a.shown().len() } else { a.shown().len() + 4 } }
+
+priv fn notes_of(a: ArgSpec, separator: str) -> str {
+    let notes: Vec<str> = []
+    if a.default.len() > 0 { notes.push("[default: ${a.default}]") }
+    let values = a.possible_values()
+    if values.len() > 0 { notes.push("[possible values: ${std.text.join(values, ", ")}]") }
+    std.text.join(notes, separator)
+}
+
+pub fn spaces(n: u64) -> str { std.text.repeat(" ", n) }
+
+priv fn saturating_minus(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+/// `text` broken at spaces to fit `width`, every line after the first behind `indent`.
+pub fn wrapped(text: str, width: u64, indent: str) -> str {
+    let lines: Vec<str> = []
+    for paragraph in text.split("\n") {
+        let line = ""
+        for word in paragraph.split(" ") {
+            if line.len() > 0 && line.len() + 1 + word.len() > width {
+                lines.push(line.clone())
+                line = word.clone()
+            } else if line.len() > 0 { line.push(" $word") } else { line = word.clone() }
+        }
+        lines.push(line)
+    }
+    let out = lines[0].clone()
+    for i in 1..lines.len() { out.push(if lines[i].len() > 0 { "\n$indent${lines[i]}" } else { "\n" }) }
+    out
+}

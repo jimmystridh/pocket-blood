@@ -1,0 +1,140 @@
+namespace pocket_tray
+
+/// Each item as a line: its check, its text, `-` if it cannot be clicked, and its submenu indented.
+priv fn outline(items: Vec<Item>, indent: str) -> str {
+    let out = ""
+    for item in items {
+        if item.kind is .Separator { out.push("$indent---\n") } else {
+            out.push("$indent${if item.checked { "x " } else { "" }}${if item.enabled { "" } else { "- " }}${item.title}\n")
+        }
+        out.push(outline(item.items, "$indent    "))
+    }
+    out
+}
+
+priv fn ids_of(items: Vec<Item>) -> Vec<str> { [item.id.clone() for item in items] }
+
+test "the menu before anything is known" {
+    provide { std.sys.Clock.Test } {
+        assert outline(menu_items(Snapshot { has_folder: false }, at("2026-12-07T18:00:00Z")?, .Machine), "") ==
+"- Pocket: connecting...
+- Battery unknown
+- 
+- Never seen
+---
+- Start recording
+- Stop recording
+---
+- Not synced yet
+Recent recordings
+    - None yet
+- Recordings on the Pocket
+    - None
+- Sync now
+- Download over WiFi
+---
+- Set the Pocket's clock now
+- USB storage
+- Delete from the Pocket after download
+---
+- Open recordings folder
+- Reconnect
+---
+- Open at login (needs the app bundle)
+Quit Pocket Tray
+"
+    }
+}
+
+test "the menu of a connected Pocket" {
+    provide { std.sys.Clock.Test } {
+        let s = waiting_snapshot([18_000, 60])?
+        let now = at("2026-12-07T18:00:00Z")?
+        s.status.delete_after = true
+        s.login = .On
+        s.history = [Entry { name: "PH261207171015", path: "/r/PH261207171015.mp3", recorded_at: .Some(at("2026-12-07T17:10:15Z")?), duration_s: 58, downloaded_at: now }]
+        assert outline(menu_items(s, now, .Machine), "") ==
+"- Pocket: connected
+- Battery 82%, 58.2 GB free of 59.6 GB
+- Call mode, USB storage off, firmware 1.8.9
+- Connected for 1 h 0 min
+---
+Start recording
+- Stop recording
+---
+- Not synced yet
+Recent recordings
+    Today 17:10, 0:58
+Recordings on the Pocket
+    Today 09:00, 1:00
+        Download
+        Delete from the Pocket
+    Today 09:00, 5:00:00
+        Download
+        Delete from the Pocket
+Sync now
+Download 2 over WiFi (about 2 min offline)
+---
+Set the Pocket's clock now
+USB storage
+x Delete from the Pocket after download
+---
+Open recordings folder
+Disconnect, so the phone app can connect
+---
+x Open at login
+Quit Pocket Tray
+"
+        let items = menu_items(s, now, .Machine)
+        assert ids_of(items[9].items) == ["saved:/r/PH261207171015.mp3"]
+        assert ids_of(items[10].items[0].items) == ["download:2026-12-07/20261207090001", "delete:2026-12-07/20261207090001"]
+    }
+}
+
+test "a recording adds its lines and what can be done with it" {
+    provide { std.sys.Clock.Test } {
+        let s = connected_snapshot()?
+        s.status.recording = .Some(test_recording(false)?)
+        s.status.on_device = .Some([])
+        let items = menu_items(s, at("2026-12-07T17:47:00Z")?, .Machine)
+        assert [item.title.clone() for item in items[0..9]] == ["Recording 2:00", "PH261207174500, call", "Live copy: 1.5 MB", "Battery 82%, 58.2 GB free of 59.6 GB", "Call mode, USB storage off, firmware 1.8.9", "Connected for 47 min", "", "Pause recording", "Stop recording"]
+        assert items[7].enabled && items[8].enabled && items[7].id == "primary"
+        assert items[12].enabled && outline(items[12].items, "") == "- None\n"
+        s.status.recording = .Some(test_recording(true)?)
+        assert menu_items(s, at("2026-12-07T17:47:00Z")?, .Machine)[7].title == "Resume recording"
+    }
+}
+
+test "without an agent nothing is offered that needs one" {
+    provide { std.sys.Clock.Test } {
+        let s = Snapshot { problem: .Some("no device configured; run `pocket setup`"), delete_after: true, status: pocket.AgentStatus { link: .Released } }
+        let shown = outline(menu_items(s, at("2026-12-07T18:00:00Z")?, .Machine), "")
+        assert shown.contains("\n- Reconnect\n") && shown.contains("\nx Delete from the Pocket after download\n")
+        s.problem = .None
+        s.status.work = .JoiningWifi
+        assert outline(menu_items(s, at("2026-12-07T18:00:00Z")?, .Machine), "").contains("\n- Reconnect\n")
+        s.status.work = .Idle
+        assert outline(menu_items(s, at("2026-12-07T18:00:00Z")?, .Machine), "").contains("\nReconnect\n")
+    }
+}
+
+test "ids are unique within each menu, and the menu survives as JSON" {
+    provide { std.sys.Clock.Test } {
+        let s = waiting_snapshot([18_000, 60])?
+        s.status.recording = .Some(test_recording(false)?)
+        let shown = display_of(s, at("2026-12-07T18:00:00Z")?, .Machine)
+        let ids = Set.new<str>()
+        for item in shown.menu { assert ids.insert(item.id.clone()) }
+        assert std.json.decode<Display>(std.json.encode<Display>(shown))? == shown
+    }
+}
+
+test "a click is told from its identifier" {
+    let id = pocket.RecordingId.parse("2026-12-07", "PH261207171015")?
+    let clicks: Vec<Click> = [
+        .Primary, .StopRecording, .SyncNow, .DownloadOverWifi, .SetClock, .Usb, .DeleteAfter, .OpenAtLogin, .Connection, .OpenFolder, .Quit,
+        .Reveal { path: "/Users/me/rec: a/PH261207223429.mp3" }, .ShowSaved { path: "/r/x.mp3" }, .Download { id: id.clone() }, .Delete { id: id.clone() }, .DeleteConfirmed { id: id.clone() },
+    ]
+    for click in clicks { assert click_of(click.identifier()) == click }
+    for other in ["", "headline", "note:7:2", "on-device:2026-12-07/PH261207171015", "download:nothing", "delete:../../x"] { assert click_of(other) == .Nothing }
+}

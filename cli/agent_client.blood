@@ -1,0 +1,60 @@
+/// The agent that may run on this machine: the menu bar app, or `pocket agent run`. It holds the
+/// connection to the device and shares it.
+namespace pocket_cli
+
+/// How long an agent has to answer before it counts as not there.
+priv const ANSWER_WAIT: u64 = 10_000_000_000
+
+/// How long a command waits for the agent to let go of the device.
+priv const STEP_ASIDE_WAIT: u64 = 15_000_000_000
+
+pub shareable service RunningAgent {
+    /// What it answers; `None` if no agent runs.
+    fn ask(request: pocket.Request) -> Option<pocket.Answer> fails { pocket.Error };
+}
+
+pub layer RunningAgent.At(path: str): RunningAgent needs { pocket.SocketServices, std.sys.Clock } {
+    fn ask(request: pocket.Request) -> Option<pocket.Answer> fails { pocket.Error } {
+        if !pocket.agent_answers(path, ANSWER_WAIT) { return .None }
+        .Some(pocket.ask_agent_at(path, request, .None)?)
+    }
+}
+
+pub layer RunningAgent.Absent: RunningAgent { fn ask(_request: pocket.Request) -> Option<pocket.Answer> fails { pocket.Error } { .None } }
+
+/// What a running agent knows.
+pub fn agent_status() -> Option<pocket.AgentStatus> needs { RunningAgent } fails { Failure, pocket.Error } {
+    match RunningAgent.ask(.Status)? {
+        .Some(.Status(status)) => .Some(status.clone())
+        .Some(other) => fail failure("the agent answered $other")
+        .None => .None
+    }
+}
+
+pub fn agent_runs() -> bool needs { RunningAgent } { (agent_status() catch { _ => .None }) is .Some }
+
+/// For a command that needs this machine's Bluetooth itself: the agent at `path` lets go of the
+/// device until the lease is released.
+pub fn step_aside(ui: Ui, path: str) -> pocket.AgentLease needs { pocket.SocketServices, RunningAgent, std.sys.Clock, std.sys.Stdio } fails { pocket.Error } {
+    ui.note("Asking the agent to let go of the Pocket...")
+    let lease = pocket.lease_from_agent(path)?
+    let deadline = std.sys.Clock.now() + STEP_ASIDE_WAIT
+    while !has_let_go() && std.sys.Clock.now() < deadline { pocket.pause(100 * pocket.MILLISECOND) }
+    lease
+}
+
+priv fn has_let_go() -> bool needs { RunningAgent } {
+    let status: Option<pocket.AgentStatus> = agent_status() catch { _ => .None }
+    if status is .Some(known) { known.link is .Released } else { false }
+}
+
+/// The address and key as they are configured by then, with the flags given over them, so that an
+/// agent follows a new pairing.
+pub layer CredentialSource.Configured(path: str, vars: Vars, address: Option<str>, key: Option<str>): pocket.CredentialSource needs { std.sys.Fs } {
+    fn credentials() -> Option<pocket.Credentials> {
+        try {
+            let settings = resolve_settings(load_config(path)?, vars, address, key)?
+            .Some(pocket.Credentials { address: settings.require_address()?, key: settings.require_key()? })
+        } catch { _ => .None }
+    }
+}

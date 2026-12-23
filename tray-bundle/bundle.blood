@@ -1,0 +1,90 @@
+/// Wraps the tray app in `Pocket Tray.app`.
+///
+/// macOS asks for Bluetooth on behalf of an app bundle, and only shows the request when the bundle says
+/// why it wants it; `LSUIElement` keeps the app out of the Dock.
+///
+/// Its icon is drawn in `tray/assets/icon.svg`. After a change there, render it at 16, 32, 128, 256 and
+/// 512 points, each at 1x and 2x, into an `AppIcon.iconset` folder (with `rsvg-convert`, say), and make
+/// `tray/assets/AppIcon.icns` of that with `iconutil -c icns`.
+namespace pocket_tray_bundle
+
+pub const NAME: str = "Pocket Tray"
+/// Not the Rust version's, so that both can be on one machine, each with its own permissions.
+pub const IDENTIFIER: str = "io.github.jimmystridh.pocket-tray.blood"
+pub const EXECUTABLE: str = "pocket-tray"
+pub const VERSION: str = "0.2.0"
+priv const ICON: str = "AppIcon"
+/// The oldest macOS the app runs on; the linker is told too.
+pub const OLDEST_MACOS: str = "11.0"
+
+@derive(Eq, Show)
+pub enum BundleError {
+    /// `folder` is where installed apps live.
+    Installed { folder: str }
+    /// An app that is not this one is in the way.
+    InTheWay { path: str }
+    /// A program failed.
+    Failed { program: str }
+    Io { source: std.sys.IoError }
+}
+
+pub fn BundleError.message(e: BundleError) -> str {
+    match e {
+        .Installed { folder } => "not writing into $folder: copy the app there yourself to install it"
+        .InTheWay { path } => "$path is another app; move it away first"
+        .Failed { program } => "$program failed"
+        .Io { source } => "$source"
+    }
+}
+
+/// Whether installed apps live in `folder` or above it.
+pub fn is_applications(folder: str) -> bool {
+    for part in folder.split("/") { if std.text.ascii_lower_str(part) == "applications" { return true } }
+    false
+}
+
+/// Where `binary` goes in a new bundle in `folder`. An earlier build of this app is replaced.
+pub fn start_bundle(folder: str) -> str needs { std.sys.Fs } fails { BundleError } {
+    std.sys.Fs.make_dir_all(folder) catch { e => fail .Io { source: e } }
+    let whole = std.sys.Fs.resolve(folder) catch { e => fail .Io { source: e } }
+    if is_applications(whole) { fail .Installed { folder: whole } }
+    let bundle = "$whole/$NAME.app"
+    let is_there = std.sys.Fs.exists(bundle) catch { e => fail .Io { source: e } }
+    if is_there {
+        let plist = std.sys.Fs.read_text("$bundle/Contents/Info.plist") catch { _ => fail .InTheWay { path: bundle } }
+        if !plist.contains("<string>$IDENTIFIER</string>") { fail .InTheWay { path: bundle } }
+        std.sys.Fs.remove_tree(bundle) catch { e => fail .Io { source: e } }
+    }
+    std.sys.Fs.make_dir_all("$bundle/Contents/MacOS") catch { e => fail .Io { source: e } }
+    std.sys.Fs.make_dir_all("$bundle/Contents/Resources") catch { e => fail .Io { source: e } }
+    bundle
+}
+
+/// Adds everything but the program, which is in place, and signs: ad hoc, so that the Bluetooth
+/// permission sticks to the bundle.
+pub fn finish_bundle(bundle: str, icon: str) needs { std.sys.Fs, std.sys.Process } fails { BundleError } {
+    let _ = std.sys.Fs.copy_file(icon, "$bundle/Contents/Resources/$ICON.icns") catch { e => fail .Io { source: e } }
+    std.sys.Fs.write("$bundle/Contents/Info.plist", std.bytes.of_str(info_plist())) catch { e => fail .Io { source: e } }
+    run_program("/usr/bin/codesign", ["--force", "--sign", "-", "--identifier", IDENTIFIER, bundle.clone()])?
+}
+
+pub fn run_program(program: str, args: Vec<str>) needs { std.sys.Process } fails { BundleError } {
+    let command = std.sys.command(program)
+    command.args = args.clone()
+    command.stdout = .Inherit
+    command.stderr = .Inherit
+    let ended = std.sys.Process.run_status(command) catch { e => fail .Io { source: e } }
+    if !(ended.status is .Code { code: 0 }) { fail .Failed { program: program.clone() } }
+}
+
+priv fn info_plist() -> str {
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n"
+    let texts: Vec<(str, str)> = [
+        ("CFBundleName", NAME), ("CFBundleDisplayName", NAME), ("CFBundleIdentifier", IDENTIFIER), ("CFBundleExecutable", EXECUTABLE), ("CFBundleIconFile", ICON),
+        ("CFBundlePackageType", "APPL"), ("CFBundleVersion", VERSION), ("CFBundleShortVersionString", VERSION), ("LSMinimumSystemVersion", OLDEST_MACOS),
+        ("NSBluetoothAlwaysUsageDescription", "Pocket Tray talks to your Pocket recorder over Bluetooth to download recordings and read its battery."),
+    ]
+    for (key, text) in texts { out.push("    <key>$key</key>\n    <string>$text</string>\n") }
+    out.push("    <key>LSUIElement</key>\n    <true/>\n</dict>\n</plist>\n")
+    out
+}

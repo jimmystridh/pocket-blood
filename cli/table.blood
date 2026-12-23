@@ -1,0 +1,260 @@
+/// The `pocket` command line, as data.
+namespace pocket_cli
+
+priv fn global_options() -> Vec<ArgSpec> {
+    [
+        ArgSpec { id: "config", long: "config", takes: .Path, value_name: "PATH", global: true, help: "The config file [env: POCKET_CONFIG] [default: $$XDG_CONFIG_HOME/pocket-voice-recorder/config.toml]" }
+        ArgSpec { id: "address", long: "address", value_name: "ADDRESS", global: true, help: "The device's Bluetooth address, a UUID on macOS [env: POCKET_ADDRESS]" }
+        ArgSpec { id: "key", long: "key", value_name: "KEY", global: true, help: "The session key [env: POCKET_SESSION_KEY]. Prefer the config file or the environment: a key on the command line shows in the process list" }
+        ArgSpec { id: "json", long: "json", takes: .Switch, global: true, help: "Print results as JSON on stdout" }
+        ArgSpec { id: "verbose", long: "verbose", short: "v", takes: .Count, global: true, help: "Log more (-v: what happens, -vv: the protocol)" }
+    ]
+}
+
+priv fn yes_option(help: str) -> ArgSpec { ArgSpec { id: "yes", long: "yes", short: "y", takes: .Switch, help: help.clone() } }
+priv fn overwrite_option() -> ArgSpec { ArgSpec { id: "overwrite", long: "overwrite", takes: .Switch, help: "Download recordings that already have a copy again" } }
+priv fn folder_option(help: str, group: str) -> ArgSpec { ArgSpec { id: "output_dir", long: "output-dir", takes: .Path, value_name: "DIR", group: group.clone(), help: help.clone() } }
+priv fn since_option(help: str) -> ArgSpec { ArgSpec { id: "since", long: "since", group: "selection", help: help.clone() } }
+
+priv fn exec_option() -> ArgSpec {
+    ArgSpec { id: "exec", long: "exec", value_name: "COMMAND", group: "exec", help: "Run this shell command after each saved recording, with POCKET_FILE, POCKET_DATE, POCKET_TIMESTAMP, POCKET_DURATION_S, POCKET_SHA256, POCKET_VERIFIED and POCKET_TRANSPORT set. A failure is reported but does not stop the run" }
+}
+
+priv const DOWNLOADS_FOLDER: str = "Where downloads go [default: the configured folder]"
+priv const SINCE: str = "Only recordings from this date folder on (YYYY-MM-DD, the device's UTC date)"
+priv const DELETE_AFTER: str = "Afterwards, delete every recording with a verified local copy from the device"
+
+/// The whole command line.
+pub fn pocket_command() -> CommandSpec {
+    CommandSpec {
+        name: "pocket"
+        about: "Talk to a Pocket AI voice recorder without the vendor app or cloud: pair it, read its status, list, download and delete recordings over Bluetooth LE or its WiFi"
+        needs_command: true
+        args: global_options()
+        commands: [
+            CommandSpec { name: "setup", about: "Set up this machine: find the device, its session key, where recordings go" }
+            config_command()
+            CommandSpec {
+                name: "scan", about: "Look for Bluetooth devices nearby"
+                args: [
+                    ArgSpec { id: "timeout", long: "timeout", takes: .Decimal, default: "10", help: "How long to listen, in seconds" }
+                    ArgSpec { id: "all", long: "all", takes: .Switch, help: "List every device, not only ones that look like a Pocket" }
+                ]
+            }
+            CommandSpec {
+                name: "pair", about: "Pair a freshly reset Pocket with a new session key, without the vendor app"
+                long_about: "Pair a freshly reset Pocket with a new session key, without the vendor app.\n\nAfter a hardware reset the device takes the first session key it is sent and refuses every other one from then on. To reset: triple-click the side button (the LED blinks red), then press and hold it until the red blinking stops; the LED then pulses blue.\n\nThe key is saved to the config before it is sent, and the previous config is backed up next to it. The vendor app pairs the same way, so a device paired here is not reachable from the app (or other tools) until it is reset and paired there."
+                args: [
+                    ArgSpec { id: "new_key", long: "new-key", value_name: "KEY", help: "Pair with this key instead of a new random one (16 letters and digits)" }
+                    yes_option("Replace a configured device without asking")
+                ]
+            }
+            CommandSpec {
+                name: "status", about: "Show battery, firmware, storage, state, the side switch and the recording under way"
+                args: [ArgSpec { id: "sync_time", long: "sync-time", takes: .Switch, help: "Also set the device clock to this machine's (in UTC, as the vendor app does)" }]
+            }
+            record_command()
+            CommandSpec { name: "events", about: "Follow what the device reports until interrupted: recordings started, paused, resumed and stopped (on the device or from here), the side switch, the battery" }
+            agent_command()
+            CommandSpec {
+                name: "time", about: "The device clock", needs_command: true
+                commands: [CommandSpec { name: "sync", about: "Set the device clock to this machine's, in UTC. Recordings are named after it" }]
+            }
+            CommandSpec {
+                name: "usb", about: "Show or switch USB mass storage mode"
+                args: [ArgSpec { id: "mode", takes: .OneOf { values: ["on", "off", "status"] }, default: "status", help: "What to do" }]
+            }
+            CommandSpec {
+                name: "list", about: "List the recordings on the device, and which have a local copy"
+                args: [
+                    ArgSpec { id: "date", long: "date", help: "Only this date (YYYY-MM-DD)" }
+                    folder_option("Where downloads are, to show which have a copy [default: the configured folder]", "")
+                ]
+            }
+            CommandSpec {
+                name: "download", about: "Download one recording over Bluetooth"
+                args: [
+                    ArgSpec { id: "date", long: "date", required: true, help: "The recording's date folder (YYYY-MM-DD)" }
+                    ArgSpec { id: "timestamp", long: "timestamp", required: true, help: "The recording's name, as `list` shows it" }
+                    ArgSpec { id: "output", long: "output", short: "o", takes: .Path, help: "Save here instead of the output folder. The sidecar goes next to it; `delete --downloaded` only looks in the output folder" }
+                    folder_option(DOWNLOADS_FOLDER, "")
+                    exec_option()
+                ]
+            }
+            CommandSpec {
+                name: "download-all", alias: "sync", about: "Download every recording not downloaded yet, over Bluetooth"
+                args: [
+                    since_option(SINCE)
+                    folder_option(DOWNLOADS_FOLDER, "selection")
+                    overwrite_option()
+                    ArgSpec { id: "delete_after", long: "delete-after", takes: .Switch, help: DELETE_AFTER }
+                    exec_option()
+                ]
+            }
+            delete_command()
+            CommandSpec {
+                name: "watch", about: "Wait for the device and download new recordings whenever it is around"
+                long_about: "Wait for the device and download new recordings whenever it is around.\n\nRuns until interrupted. Checks for the device every --interval seconds, and backs off to five minutes while it is away."
+                args: [
+                    ArgSpec { id: "interval", long: "interval", takes: .Decimal, default: "60", help: "Seconds between checks while the device is around" }
+                    since_option(SINCE)
+                    folder_option(DOWNLOADS_FOLDER, "selection")
+                    exec_option()
+                ]
+            }
+            wifi_transfer_command()
+            wifi_discover_command()
+            CommandSpec {
+                name: "repair", about: "Remove firmware 1.8.9's duplicated fragments from recordings saved by other tools"
+                long_about: "Remove firmware 1.8.9's duplicated fragments from recordings saved by other tools.\n\nThose files have a repeated 192-byte fragment about every 4 KB, heard as a tick about once a second. Takes files or folders (every .mp3 below them). Files without the problem are left untouched."
+                args: [
+                    ArgSpec { id: "paths", takes: .Path, required: true, repeated: true, help: "Files or folders" }
+                    ArgSpec { id: "dry_run", long: "dry-run", takes: .Switch, help: "Report what would change; write nothing" }
+                    ArgSpec { id: "no_backup", long: "no-backup", takes: .Switch, help: "Do not keep the original as <name>.mp3.orig" }
+                ]
+            }
+            CommandSpec {
+                name: "doctor", about: "Check the setup and say what to fix"
+                args: [
+                    ArgSpec { id: "no_scan", long: "no-scan", takes: .Switch, help: "Skip the Bluetooth scan for the device" }
+                    ArgSpec { id: "connect", long: "connect", takes: .Switch, help: "Also connect and authenticate, as every device command does" }
+                ]
+            }
+            CommandSpec { name: "explore", about: "List the device's GATT services and characteristics" }
+            CommandSpec {
+                name: "sniff", about: "Print every notification the device sends for a while"
+                args: [
+                    ArgSpec { id: "duration", long: "duration", takes: .Whole { highest: std.u64.MAX }, default: "30", help: "How long to listen, in seconds" }
+                    ArgSpec { id: "uart", long: "uart", takes: .Switch, help: "Also subscribe to the UART RX characteristic (FFD2), which drops the connection on firmware 1.8" }
+                    ArgSpec { id: "dump", long: "dump", takes: .Path, value_name: "PATH", help: "Save the busiest stream here (MP3 audio is trimmed to its first frame)" }
+                ]
+            }
+            probe_command()
+            CommandSpec {
+                name: "completions", about: "Print a shell completion script"
+                args: [ArgSpec { id: "shell", takes: .OneOf { values: ["bash", "elvish", "fish", "powershell", "zsh"] }, required: true, help: "The shell" }]
+            }
+        ]
+    }.finish()
+}
+
+priv fn config_command() -> CommandSpec {
+    CommandSpec {
+        name: "config", about: "Show or edit the configuration"
+        commands: [
+            CommandSpec { name: "show", about: "Show the configuration, secrets hidden (the default)" }
+            CommandSpec { name: "path", about: "Print the config file's path" }
+            CommandSpec { name: "get", about: "Print one value", args: [ArgSpec { id: "key", required: true, help: "The key, e.g. device.address" }] }
+            CommandSpec {
+                name: "set", about: "Set one value"
+                args: [ArgSpec { id: "key", required: true, help: "The key, e.g. output.directory" }, ArgSpec { id: "value", required: true, help: "The value" }]
+            }
+            CommandSpec { name: "unset", about: "Remove one value", args: [ArgSpec { id: "key", required: true, help: "The key" }] }
+        ]
+    }
+}
+
+priv fn record_command() -> CommandSpec {
+    CommandSpec {
+        name: "record", about: "Start, pause, resume or stop a recording, or listen to it as it is made"
+        long_about: "Start, pause, resume or stop a recording, or listen to it as it is made.\n\nThe recording is made in the mode the side switch is in: conversation (named YYYYMMDDHHmmss) or call (named PH + YYMMDDHHmmss)."
+        needs_command: true
+        commands: [
+            CommandSpec { name: "start", about: "Start a recording" }
+            CommandSpec { name: "pause", about: "Pause the recording" }
+            CommandSpec { name: "resume", about: "Resume the paused recording" }
+            CommandSpec { name: "stop", about: "Stop the recording. A running agent downloads it right away" }
+            CommandSpec {
+                name: "listen", about: "Write the recording to stdout or a file as it is made, until it stops"
+                long_about: "Write the recording to stdout or a file as it is made, until it stops.\n\nThe device streams a recording to a connected client as it records it, byte for byte the file it becomes. Waits for a recording to start if none is under way."
+                args: [
+                    ArgSpec { id: "output", long: "output", short: "o", takes: .Path, value_name: "PATH", help: "Write here instead of stdout" }
+                    ArgSpec { id: "from_start", long: "from-start", takes: .Switch, help: "Begin with what a running agent's live copy already holds, so the output is the recording from its start" }
+                ]
+            }
+        ]
+    }
+}
+
+priv fn agent_command() -> CommandSpec {
+    CommandSpec {
+        name: "agent", about: "Keep the device connected, as the vendor app does, and share the connection"
+        long_about: "Keep the device connected, as the vendor app does, and share the connection.\n\nThe agent (also run by the menu bar app) follows the device: it writes each recording to a live copy as it is made, downloads it when it stops, and reconnects when the device comes back in range. While it runs, other `pocket` commands go through it instead of connecting themselves."
+        needs_command: true
+        commands: [
+            CommandSpec {
+                name: "run", about: "Run the agent here until interrupted"
+                long_about: "Run the agent here until interrupted.\n\nLive copies go to the state folder (live/ beside the device lock) and are removed once their verified downloads are saved."
+                args: [
+                    ArgSpec { id: "delete_after", long: "delete-after", takes: .Switch, help: "Delete recordings from the device once their verified copies are saved" }
+                    ArgSpec { id: "output_dir", long: "output-dir", short: "o", takes: .Path, value_name: "DIR", help: "Save here instead of the output folder" }
+                ]
+            }
+            CommandSpec { name: "status", about: "Show what the running agent knows" }
+            CommandSpec { name: "sync", about: "Download what is new now" }
+            CommandSpec { name: "release", about: "Let go of the device, so the phone app can connect, until `pocket agent reconnect`" }
+            CommandSpec { name: "reconnect", about: "Look for the device again now" }
+        ]
+    }
+}
+
+priv fn delete_command() -> CommandSpec {
+    CommandSpec {
+        name: "delete", about: "Delete recordings from the device. This cannot be undone"
+        long_about: "Delete recordings from the device. This cannot be undone.\n\nOne recording with --date and --timestamp, or with --downloaded every recording with a verified local copy; recordings without one are kept."
+        args: [
+            ArgSpec { id: "date", long: "date", needs_also: ["timestamp"], conflicts: ["downloaded"], help: "The recording's date folder, with --timestamp" }
+            ArgSpec { id: "timestamp", long: "timestamp", needs_also: ["date"], help: "The recording's name, with --date" }
+            ArgSpec { id: "downloaded", long: "downloaded", takes: .Switch, required_unless: "date", help: "Every recording with a verified copy in the output folder" }
+            ArgSpec { id: "since", long: "since", conflicts: ["date"], help: "With --downloaded: only recordings from this date folder on" }
+            ArgSpec { id: "output_dir", long: "output-dir", takes: .Path, value_name: "DIR", conflicts: ["date"], help: "With --downloaded: where the copies are [default: the configured folder]" }
+            yes_option("Do not ask for confirmation")
+        ]
+    }
+}
+
+priv fn wifi_transfer_command() -> CommandSpec {
+    CommandSpec {
+        name: "wifi-transfer", about: "Download over the device's WiFi (firmware 1.7 and 1.8), about 1 MB/s"
+        long_about: "Download over the device's WiFi (firmware 1.7 and 1.8), about 1 MB/s.\n\nRaises the device's access point over Bluetooth, moves this machine's WiFi onto it, downloads, and puts this machine's WiFi back, also after errors and Ctrl-C. While it runs, this machine has no internet over WiFi."
+        args: [
+            ArgSpec { id: "date", long: "date", needs_also: ["timestamp"], help: "One recording's date folder, with --timestamp" }
+            ArgSpec { id: "timestamp", long: "timestamp", needs_also: ["date"], help: "One recording's name, with --date" }
+            ArgSpec { id: "output", long: "output", short: "o", takes: .Path, needs_also: ["date"], help: "For one recording: save here instead of the output folder" }
+            since_option(SINCE)
+            folder_option(DOWNLOADS_FOLDER, "selection")
+            overwrite_option()
+            ArgSpec { id: "wifi", long: "wifi", takes: .OneOf { values: ["auto", "networkmanager", "netsh", "networksetup", "manual"] }, help: "How to join the device's network [default: from the config, else by OS]" }
+            ArgSpec { id: "iface", long: "iface", help: "The WiFi interface [default: from the config, else the first one]" }
+            ArgSpec { id: "force", long: "force", takes: .Switch, help: "Run on firmware other than 1.7 and 1.8" }
+            ArgSpec { id: "delete_after", long: "delete-after", takes: .Switch, conflicts: ["date"], help: DELETE_AFTER }
+            exec_option()
+        ]
+    }
+}
+
+priv fn wifi_discover_command() -> CommandSpec {
+    CommandSpec {
+        name: "wifi-discover", about: "Sweep the device's access point for listening sockets (a diagnostic)"
+        long_about: "Sweep the device's access point for listening sockets (a diagnostic).\n\nFor firmware other than 1.7 and 1.8; on those the transfer socket is TCP 8475. Join the device's WiFi first: this does not raise the access point."
+        args: [
+            ArgSpec { id: "host", long: "host", takes: .Ipv4, default: "192.168.200.1", help: "The host to sweep" }
+            ArgSpec { id: "start_port", long: "start-port", takes: .Whole { highest: 65535 }, default: "1", help: "The first port" }
+            ArgSpec { id: "end_port", long: "end-port", takes: .Whole { highest: 65535 }, default: "65535", help: "The last port" }
+            ArgSpec { id: "force", long: "force", takes: .Switch, help: "Sweep even when this machine is not on the host's subnet" }
+        ]
+    }
+}
+
+priv fn probe_command() -> CommandSpec {
+    CommandSpec {
+        name: "probe", about: "Write to a characteristic and print what comes back"
+        args: [
+            ArgSpec { id: "characteristic", long: "char", value_name: "UUID", help: "The characteristic to write: a UUID, or its short form as explore shows it [default: the command characteristic, 001120A3; with --sweep: every writable one]" }
+            ArgSpec { id: "data", long: "data", help: "What to write: text, or hex with a 0x prefix [default: APP&BAT; with --sweep: upstream's list of probe bytes]" }
+            ArgSpec { id: "wait", long: "wait", takes: .Decimal, default: "3", help: "Seconds to wait for notifications after each write" }
+            ArgSpec { id: "sweep", long: "sweep", takes: .Switch, help: "Try every payload on every writable characteristic (or --char), over a fresh connection per characteristic, as upstream's prober does" }
+            ArgSpec { id: "no_auth", long: "no-auth", takes: .Switch, help: "Do not send the session key first. Without it the device answers nothing on the command characteristic" }
+        ]
+    }
+}

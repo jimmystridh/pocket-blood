@@ -1,0 +1,111 @@
+namespace pocket
+
+/// A command the app sends to the device, written as `APP&<command>`.
+///
+/// `Show` gives the command with the session key hidden, for logs; [[Command.encode]] gives
+/// the text to send.
+@derive(Eq)
+pub enum Command {
+    /// `SK&<key>`: authenticate the connection (and pair a freshly reset device).
+    Key { key: SessionKey }
+    /// `BAT`: battery percentage.
+    Battery
+    /// `FW`: firmware version.
+    Firmware
+    /// `WF`: WiFi module firmware version.
+    WifiFirmware
+    /// `SPACE`: free and total storage.
+    Space
+    /// `STE`: device state.
+    State
+    /// `T&YYYYMMDDHHmmss`: set the clock, in UTC as the vendor app does. Recordings are named
+    /// after this clock.
+    SetTime { at: std.time.Timestamp }
+    /// `MAC`: the device's MAC address.
+    Mac
+    /// `GET&USB`: whether USB mass storage is on.
+    GetUsb
+    /// `USB&<0|1>`: switch USB mass storage.
+    SetUsb { on: bool }
+    /// `REC&SECEN`: the side switch's position, answered `REC&CON` or `REC&CALL`.
+    SwitchPosition
+    /// `STA`: start a recording, answered `REC&<position>` and `STA&<name>`.
+    StartRecording
+    /// `PAU`: pause the recording, answered `PAU`.
+    PauseRecording
+    /// `RESU`: resume a paused recording, answered `RESU`.
+    ResumeRecording
+    /// `STO`: stop the recording, answered `STO`; nothing answers it when idle.
+    StopRecording
+    /// `VER`: probed by the vendor app on connect; firmware 1.8 answers `UNKNOWN`.
+    Version
+    /// `FEAT`: probed by the vendor app on connect; firmware 1.8 answers `UNKNOWN`.
+    Features
+    /// `LIST_DIRS`: the dates with recordings.
+    ListDates
+    /// `LIST&<date>`: the recordings of a date.
+    List { date: str }
+    /// `D&<date>&<name>`: delete a recording.
+    Delete { id: RecordingId }
+    /// `U&<date>&<name>`: start a Bluetooth transfer of a recording.
+    Transfer { id: RecordingId }
+    /// `U&WIFI`: switch the running Bluetooth transfer to the WiFi socket. Never send it
+    /// without a transfer connection open: the device hangs and later reports `SHUT`.
+    SwitchToWifi
+    /// `WIFIO`: raise the access point.
+    WifiUp
+    /// `WIFIC`: lower the access point.
+    WifiDown
+    /// `WIFI`: the access point's SSID and password.
+    WifiCredentials
+    /// `WIFIS`: the access point's state.
+    WifiStatus
+    /// `WPING`: heartbeat while the access point is up.
+    WifiPing
+    /// Anything else, sent as `APP&<text>`.
+    Raw { text: str }
+}
+
+/// The text after `APP&`, with the real session key only if `reveal_key`.
+priv fn command_body(c: Command, reveal_key: bool) -> str {
+    match c {
+        .Key { key } => if reveal_key { "SK&${key.expose()}" } else { "SK&****" }
+        .Battery => "BAT"
+        .Firmware => "FW"
+        .WifiFirmware => "WF"
+        .Space => "SPACE"
+        .State => "STE"
+        .SetTime { at } => "T&${compact_utc(at)}"
+        .Mac => "MAC"
+        .GetUsb => "GET&USB"
+        .SetUsb { on } => if on { "USB&1" } else { "USB&0" }
+        .SwitchPosition => "REC&SECEN"
+        .StartRecording => "STA"
+        .PauseRecording => "PAU"
+        .ResumeRecording => "RESU"
+        .StopRecording => "STO"
+        .Version => "VER"
+        .Features => "FEAT"
+        .ListDates => "LIST_DIRS"
+        .List { date } => "LIST&$date"
+        .Delete { id } => "D&${id.date}&${id.name}"
+        .Transfer { id } => "U&${id.date}&${id.name}"
+        .SwitchToWifi => "U&WIFI"
+        .WifiUp => "WIFIO"
+        .WifiDown => "WIFIC"
+        .WifiCredentials => "WIFI"
+        .WifiStatus => "WIFIS"
+        .WifiPing => "WPING"
+        .Raw { text } => text.clone()
+    }
+}
+
+/// `at` as the device writes times: `YYYYMMDDHHmmss`, UTC.
+pub fn compact_utc(at: std.time.Timestamp) -> str { std.time.format_civil(std.time.utc(at), "%Y%m%d%H%M%S") }
+
+/// The text written to the command characteristic.
+pub fn Command.encode(c: Command) -> str { "$COMMAND_PREFIX${command_body(c, true)}" }
+
+impl std.Show for Command {
+    fn show(c: Self, mut s: str) { s.push("$COMMAND_PREFIX${command_body(c, false)}") }
+}

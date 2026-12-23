@@ -1,0 +1,58 @@
+/// What the completion scripts of all shells share.
+namespace pocket_cli
+
+
+
+/// The script that completes `command` in `shell`.
+pub fn completion_script(command: CommandSpec, shell: str) -> str {
+    let whole = with_help_tree(command)
+    match shell {
+        "bash" => bash_script(whole)
+        "elvish" => elvish_script(whole)
+        "fish" => fish_script(whole)
+        "powershell" => powershell_script(whole)
+        _ => zsh_script(whole)
+    }
+}
+
+/// `cmd` with every `help` command holding the commands it can explain.
+priv fn with_help_tree(cmd: CommandSpec) -> CommandSpec {
+    let commands: Vec<CommandSpec> = []
+    for sub in cmd.commands {
+        if sub.name == "help" { commands.push(CommandSpec { args: [], commands: explained(cmd, sub.path), ..sub.clone() }) } else { commands.push(with_help_tree(sub)) }
+    }
+    CommandSpec { commands, ..cmd.clone() }
+}
+
+priv fn explained(cmd: CommandSpec, path: str) -> Vec<CommandSpec> {
+    let topics: Vec<CommandSpec> = []
+    for sub in cmd.commands {
+        let topic_path = "$path ${sub.name}"
+        let below: Vec<CommandSpec> = if sub.name == "help" { [] } else { explained_below(sub, topic_path) }
+        topics.push(CommandSpec { name: sub.name.clone(), about: sub.about.clone(), path: topic_path, commands: below })
+    }
+    topics
+}
+
+priv fn explained_below(cmd: CommandSpec, path: str) -> Vec<CommandSpec> {
+    let topics = explained(cmd, path)
+    topics.retain { t => t.name != "help" }
+    topics
+}
+
+/// Every command below `cmd`, at any depth.
+pub fn all_below(cmd: CommandSpec) -> Vec<CommandSpec> {
+    let found: Vec<CommandSpec> = []
+    for sub in cmd.commands {
+        found.push(sub.clone())
+        found.append_cloned(all_below(sub))
+    }
+    found
+}
+
+/// `template` with each `@name@` replaced.
+pub fn filled(template: str, blanks: Vec<(str, str)>) -> str {
+    let text = template.clone()
+    for (name, value) in blanks { text = text.replace("@$name@", value) }
+    text
+}

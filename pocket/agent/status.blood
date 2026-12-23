@@ -1,0 +1,271 @@
+/// What an agent knows and tells: the same shapes, and the same JSON, as the Rust version's, so that
+/// either version's commands can ask either version's agent.
+namespace pocket
+
+/// A moment of wall-clock time, RFC 3339 in JSON.
+@derive(Copy, Eq, Hash)
+pub struct Moment { pub ns: i64 }
+
+pub fn moment_now() -> Moment needs { std.sys.Clock } { Moment { ns: std.sys.Clock.wall().ns } }
+
+pub fn Moment.timestamp(m: Moment) -> std.time.Timestamp { std.time.Timestamp { ns: m.ns } }
+
+/// The moment `ns` nanoseconds later.
+pub fn Moment.after(m: Moment, ns: u64) -> Moment { Moment { ns: m.ns + ns.to_i64() } }
+
+/// Whole seconds from `earlier` to this one, 0 if it is not later.
+pub fn Moment.seconds_since(m: Moment, earlier: Moment) -> u64 { if m.ns <= earlier.ns { 0 } else { (m.ns - earlier.ns).to_u64() / SECOND } }
+
+impl Show for Moment { fn show(m: Self, mut s: str) { s.push(std.time.format_rfc3339(m.timestamp())) } }
+
+pub fn bad_json(at: u64, expected: str) -> std.json.Bad { std.json.Bad { at, field: .None, expected: expected.clone(), found: .Other } }
+
+impl std.Json for Moment {
+    fn to_json(m: Self, mut out: [u8], mut at: u64) { std.Json.to_json("$m", mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Moment fails { std.json.Bad } {
+        let start = at
+        let text: str = std.Json.from_json(bytes, mut at)?
+        let read = std.time.parse_rfc3339(text) catch { Malformed { .. } => fail bad_json(start, "an RFC 3339 time") }
+        Moment { ns: read.ns }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Moment fails { std.json.Bad } { std.Json.from_json(bytes, mut at)? }
+    fn absent() -> Moment fails { std.json.Bad } { fail bad_json(0, "an RFC 3339 time") }
+}
+
+@derive(std.Json)
+priv struct OtherMode { other: str }
+
+impl std.Json for Mode {
+    fn to_json(m: Self, mut out: [u8], mut at: u64) {
+        match m {
+            .Conversation => std.Json.to_json("conversation", mut out, mut at)
+            .Call => std.Json.to_json("call", mut out, mut at)
+            .Other { code } => std.Json.to_json(OtherMode { other: code.clone() }, mut out, mut at)
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Mode fails { std.json.Bad } {
+        let start = at
+        if at < bytes.len && bytes[at] == '{' {
+            let other: OtherMode = std.Json.from_json(bytes, mut at)?
+            return .Other { code: other.other.clone() }
+        }
+        let name: str = std.Json.from_json(bytes, mut at)?
+        if name == "conversation" { .Conversation } else if name == "call" { .Call } else { fail bad_json(start, "a side-switch position") }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Mode fails { std.json.Bad } { std.Json.from_json(bytes, mut at)? }
+    fn absent() -> Mode fails { std.json.Bad } { fail bad_json(0, "a side-switch position") }
+}
+
+@derive(std.Json)
+priv struct UnknownState { unknown: i64 }
+
+impl std.Json for DeviceState {
+    fn to_json(d: Self, mut out: [u8], mut at: u64) {
+        match d {
+            .Idle => std.Json.to_json("idle", mut out, mut at)
+            .Recording => std.Json.to_json("recording", mut out, mut at)
+            .Paused => std.Json.to_json("paused", mut out, mut at)
+            .Unknown { code } => std.Json.to_json(UnknownState { unknown: code }, mut out, mut at)
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> DeviceState fails { std.json.Bad } {
+        let start = at
+        if at < bytes.len && bytes[at] == '{' {
+            let other: UnknownState = std.Json.from_json(bytes, mut at)?
+            return .Unknown { code: other.unknown }
+        }
+        let name: str = std.Json.from_json(bytes, mut at)?
+        if name == "idle" { .Idle } else if name == "recording" { .Recording } else if name == "paused" { .Paused } else { fail bad_json(start, "a device state") }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> DeviceState fails { std.json.Bad } { std.Json.from_json(bytes, mut at)? }
+    fn absent() -> DeviceState fails { std.json.Bad } { fail bad_json(0, "a device state") }
+}
+
+/// The state of the connection.
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "state", rename_all: "snake_case")
+pub enum LinkStatus {
+    /// About to look for the device.
+    Starting
+    /// Not found; looking again at `next_try_at`.
+    Searching { next_try_at: Moment }
+    /// Found, connecting.
+    Connecting
+    /// Connected and authenticated.
+    Connected { since: Moment }
+    /// Let go on request, until asked to reconnect.
+    Released
+    /// The device refused the session key.
+    KeyRefused
+    /// Another process holds the device lock.
+    Busy { holder: str }
+    /// This machine's Bluetooth cannot be used, e.g. because it is off.
+    Unavailable { reason: str }
+}
+
+/// What the device last reported.
+@derive(Eq, Show, std.Json)
+pub struct DeviceInfo {
+    /// When it was last connected: since this moment, if it is.
+    pub seen_at: Moment
+    /// Battery, percent.
+    pub battery: Option<u8> = .None
+    /// Free and total storage, MB.
+    pub free_mb: Option<u64> = .None
+    pub total_mb: Option<u64> = .None
+    /// Firmware version.
+    pub firmware: Option<str> = .None
+    /// USB mass storage.
+    pub usb: Option<bool> = .None
+    /// The side switch.
+    pub mode: Option<Mode> = .None
+    /// What it is doing.
+    pub state: Option<DeviceState> = .None
+}
+
+/// A recording under way.
+@derive(Eq, Show, std.Json)
+pub struct RecordingStatus {
+    /// The name it will be listed under.
+    pub name: str
+    pub paused: bool
+    /// Seconds recorded at `as_of`.
+    pub elapsed_s: u32
+    /// When `elapsed_s` was taken.
+    pub as_of: Moment
+    /// Bytes of the live copy.
+    pub live_bytes: u64
+    /// The live copy, if one is being written.
+    pub live_path: Option<str>
+    /// The connection came up after the recording started, or dropped during it, so the live copy
+    /// lacks part of it. The download afterwards has it all.
+    pub partial: bool
+}
+
+/// Seconds recorded by `now`.
+pub fn RecordingStatus.elapsed_at(r: RecordingStatus, now: Moment) -> u32 {
+    if r.paused { return r.elapsed_s }
+    std.num.min<u64>(r.elapsed_s.to_u64() + now.seconds_since(r.as_of), std.u32.MAX.to_u64()).to_u32()
+}
+
+/// What the agent is busy with. A download is number `index` of `total`, and has `received` of its
+/// `size` bytes, once that is announced.
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "state", rename_all: "snake_case")
+pub enum Work {
+    Idle
+    /// Listing the device.
+    Listing
+    Downloading { index: u64, total: u64, name: str, received: u64, size: Option<u64> }
+    /// Moving this machine's WiFi onto the device's, for a download over WiFi.
+    JoiningWifi
+    /// Downloading over the device's WiFi; this machine is off its own network.
+    DownloadingOverWifi { index: u64, total: u64, name: str, received: u64, size: Option<u64> }
+    /// Deleting downloaded recordings from the device.
+    Deleting
+}
+
+/// Whether this machine's WiFi is on the device's network for it, or on its way.
+pub fn Work.is_over_wifi(w: Work) -> bool { w is .JoiningWifi | .DownloadingOverWifi { .. } }
+
+/// How the last sync went.
+@derive(Eq, Show, std.Json)
+pub struct SyncSummary {
+    /// When it ended.
+    pub at: Moment
+    /// Recordings saved, failed, and deleted from the device.
+    pub saved: u64 = 0
+    pub failed: u64 = 0
+    pub deleted: u64 = 0
+    /// Why it stopped short, if it did.
+    pub error: Option<str> = .None
+}
+
+/// A recording on the device.
+@derive(Eq, Show, std.Json)
+pub struct OnDevice {
+    /// As listed.
+    pub recording: Recording
+    /// A copy was saved (it may have been handed off since).
+    pub downloaded: bool
+}
+
+/// Everything the agent knows.
+@derive(Eq, Show, std.Json)
+pub struct AgentStatus {
+    /// The connection.
+    pub link: LinkStatus = .Starting
+    /// The device as last seen.
+    pub device: Option<DeviceInfo> = .None
+    /// The recording under way.
+    pub recording: Option<RecordingStatus> = .None
+    /// What the agent is doing.
+    pub work: Work = .Idle
+    /// How the last sync went.
+    pub last_sync: Option<SyncSummary> = .None
+    /// What is on the device, as last listed.
+    pub on_device: Option<Vec<OnDevice>> = .None
+    /// Whether downloaded recordings are deleted from the device.
+    pub delete_after: bool = false
+}
+
+/// Something that happened, to tell the user about.
+@derive(Eq, Show)
+pub enum AgentEvent {
+    /// The device reported something.
+    Device { event: DeviceEvent }
+    /// A recording was downloaded and saved; `verified` against the size the device announced.
+    Saved { name: str, path: str, duration_s: u32, verified: bool }
+    /// Something went wrong that the user should know about.
+    Problem { text: str }
+    /// Something asked for with a [[Control]] could not be done: "Could not pause", and why.
+    Failed { what: str, why: str }
+    /// The battery fell below a warning level.
+    LowBattery { percent: u8 }
+}
+
+/// What the front end of an agent asks of it.
+@derive(Eq, Show)
+pub enum Control {
+    /// Download what is not downloaded yet, now.
+    SyncNow
+    /// Ask the device about itself again (battery, storage, the side switch, USB).
+    Refresh
+    /// Let go of the device, so another app can connect, until `Reconnect`.
+    Release
+    /// Look for the device again now, after a release or between tries.
+    Reconnect
+    /// Delete downloaded recordings from the device, or not.
+    DeleteAfter { on: bool }
+    /// Start, pause, resume or stop a recording. What goes wrong with this and what follows is told
+    /// as `Failed`.
+    Record { action: RecordAction }
+    /// Switch USB mass storage.
+    SetUsb { on: bool }
+    /// Set the device's clock to this machine's.
+    SetClock
+    /// Download one recording, whether or not a copy is there.
+    Download { recording: Recording }
+    /// Delete one recording from the device.
+    Delete { recording: Recording }
+    /// Download everything not downloaded yet over the device's WiFi.
+    DownloadOverWifi
+    /// End that early. This machine's WiFi is still put back.
+    StopWifi
+    /// Stop the agent.
+    Quit
+}
+
+@derive(Copy, Eq, Show)
+pub enum RecordAction { Start, Pause, Resume, Stop }
+
+/// A running agent, as its front end sees it.
+pub shareable service AgentWatch {
+    /// What the agent knows.
+    fn status() -> AgentStatus;
+    /// Changes whenever the status does or something happens.
+    fn version() -> u64;
+    /// What happened from number `mark` on, and the next number.
+    fn events_from(mark: u64) -> (Vec<AgentEvent>, u64);
+    fn ask(control: Control);
+}

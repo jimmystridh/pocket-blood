@@ -1,0 +1,101 @@
+/// Downloading over the device's WiFi, for recordings that take long over Bluetooth.
+///
+/// This machine leaves its own network for the device's meanwhile, so an agent never does it by
+/// itself: a front end offers it, and the user decides. Whatever it does not get, the agent downloads
+/// over Bluetooth once it is back.
+namespace pocket
+
+pub fn Hub.has_wifi_errand(h: Hub) -> bool {
+    for control in h.errands { if control is .DownloadOverWifi { return true } }
+    false
+}
+
+pub fn wants_wifi(hub: std.sync.Shared<std.sync.Mutex<Hub>>) -> bool { std.sync.Shared.with_mutex<Hub, bool>(hub, { (mut h: Hub) -> bool => h.has_wifi_errand() }) }
+
+/// A [[Radio]] that does not end a wait early when the agent is asked something: the session here
+/// looks at the desk by itself, between its waits.
+priv layer Radio.Steady: Radio needs { Radio, std.sys.Clock } {
+    fn next_event(link: LinkId, deadline: u64) -> Option<Arrival> {
+        while true {
+            let next = Radio.next_event(link, deadline)
+            if next is .Some(_) || std.sys.Clock.now() >= deadline { return move next }
+        }
+        .None
+    }
+    ..
+}
+
+/// Downloads everything not downloaded yet over the device's WiFi, with this machine moved onto it,
+/// and puts this machine's WiFi back.
+///
+/// The agent has let go of the device meanwhile, giving up on a Bluetooth download under way, and
+/// connects again afterwards. Each recording saved or failed is an [[AgentEvent]], as when the agent
+/// downloads it; what keeps the whole of it from happening is told as `Failed`.
+pub fn download_over_wifi(hub: std.sync.Shared<std.sync.Mutex<Hub>>) needs { AgentServices, TransferSocket, HostWifi } {
+    std.sync.Shared.with_mutex<Hub, ()>(hub, { (mut h: Hub) -> () =>
+        h.errands.retain { control => !(control is .DownloadOverWifi) }
+        h.set_link(.Released)
+        h.show_work(.JoiningWifi)
+    })
+    provide { Radio.Steady } {
+        take_over(hub) catch { e => if !is_stopped(hub) { AgentDesk.tell(.Failed { what: failure_of(.DownloadOverWifi), why: "$e" }) } }
+    }
+    std.sync.Shared.with_mutex<Hub, ()>(hub, { (mut h: Hub) -> () =>
+        h.errands.retain { control => !(control is .StopWifi) }
+        h.show_work(.Idle)
+        h.set_link(.Starting)
+    })
+}
+
+/// Hears what was asked meanwhile, and whether that ends the download.
+priv fn is_stopped(hub: std.sync.Shared<std.sync.Mutex<Hub>>) -> bool needs { AgentServices } {
+    std.sync.Shared.with_mutex<Hub, bool>(hub, { (mut h: Hub) -> bool =>
+        h.catch_up()
+        while h.has_wifi_errand() {
+            h.errands.retain { control => !(control is .DownloadOverWifi) }
+            let under_way: Error = .Locked { holder: "a WiFi download under way" }
+            AgentDesk.tell(.Failed { what: failure_of(.DownloadOverWifi), why: "$under_way" })
+        }
+        let stopped = h.quit
+        for control in h.errands { if control is .StopWifi { stopped = true } }
+        stopped
+    })
+}
+
+priv fn take_over(hub: std.sync.Shared<std.sync.Mutex<Hub>>) needs { AgentServices, TransferSocket, HostWifi } fails { Error } {
+    let config = std.sync.Shared.with_mutex<Hub, AgentConfig>(hub, { (mut h: Hub) -> AgentConfig => h.config.clone() })
+    let Credentials { address, key } = std.sync.Shared.with_mutex<Hub, Credentials>(hub, { (mut h: Hub) -> Credentials => h.credentials.clone() })
+    let lock = lock_device(config.lock_path, "WiFi download")?
+    defer unlock_device(move lock)
+    // What was asked so far must not end the connection attempt.
+    let _ = Radio.find(address, 0)?
+    let pocket = Pocket.connect(address, key, config.timing)?
+    defer Pocket.close(move pocket)
+    let firmware = pocket.wifi_preflight(false)?
+    let jobs: Vec<WifiJob> = [WifiJob { path: config.store.path_for(recording.id), recording: recording.clone() } for recording in plan_downloads(config.store, pocket.recordings()?, Selection {}).todo]
+    if jobs.is_empty() || is_stopped(hub) { return }
+    let session = WifiSession.new(WifiOptions.for_firmware(firmware))
+    let begun: Option<Error> = .None
+    try {
+        session.begin(mut pocket, { _ => {} }, { => is_stopped(hub) })?
+        let _ = download_each_over_wifi(mut session, mut pocket, jobs, { event => on_wifi(hub, event) }, { => is_stopped(hub) })
+    } catch {
+        WifiStopped {} => {}
+        e => begun = .Some(e)
+    }
+    session.close(mut pocket) catch { e => AgentDesk.tell(.Problem { text: "could not put this machine's WiFi back: $e. Switch back to your usual network by hand." }) }
+    if begun is .Some(error) { fail error }
+}
+
+priv fn on_wifi(hub: std.sync.Shared<std.sync.Mutex<Hub>>, event: WifiBatchEvent) needs { AgentServices } {
+    match event {
+        .Started { index, total, recording } => show_work(hub, .DownloadingOverWifi { index, total, name: recording.id.name.clone(), received: 0, size: .None })
+        .Session { event: .Progress { progress } } => {
+            let now = std.sys.Clock.now()
+            std.sync.Shared.with_mutex<Hub, ()>(hub, { (mut h: Hub) -> () => h.show_progress(progress, now) })
+        }
+        .Session { .. } => {}
+        .Saved { saved, .. } => std.sync.Shared.with_mutex<Hub, ()>(hub, { (mut h: Hub) -> () => h.saved(saved) })
+        .Failed { recording, error } => AgentDesk.tell(.Problem { text: "downloading ${recording.id} over WiFi failed: $error. Bluetooth downloads it instead, which takes longer." })
+    }
+}

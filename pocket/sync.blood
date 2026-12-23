@@ -1,0 +1,97 @@
+/// Downloading everything not yet in a [[Store]].
+namespace pocket
+
+/// Which listed recordings to consider.
+pub struct Selection {
+    /// Only recordings from this date folder on (the device's dates are UTC).
+    pub since: Option<str> = .None
+    /// Download again even if a copy is there.
+    pub overwrite: bool = false
+}
+
+pub fn Selection.covers(s: Selection, recording: Recording) -> bool { since_covers(s.since, recording) }
+
+pub fn since_covers(since: Option<str>, recording: Recording) -> bool { if since is .Some(from) { std.text.cmp(recording.id.date, from) != .Less } else { true } }
+
+/// What to download, out of what the device listed.
+pub struct Plan {
+    /// How many recordings the device listed.
+    pub listed: u64
+    /// Those to download, oldest first.
+    pub todo: Vec<Recording> = []
+    /// Those selected that already have a copy.
+    pub existing: Vec<Recording> = []
+}
+
+/// Splits `recordings` into what `store` still needs and what it has. A copy marked unverified is
+/// downloaded again.
+pub fn plan_downloads(store: Store, recordings: Vec<Recording>, selection: Selection) -> Plan needs { std.sys.Fs, std.Log } {
+    let plan = Plan { listed: recordings.len() }
+    for recording in recordings {
+        if !selection.covers(recording) { continue }
+        if selection.overwrite || store.needs_download(recording.id) { plan.todo.push(recording.clone()) } else { plan.existing.push(recording.clone()) }
+    }
+    plan
+}
+
+/// How many recordings the selection kept.
+pub fn Plan.selected(p: Plan) -> u64 { p.todo.len() + p.existing.len() }
+
+/// What [[download_each]] reports while it works.
+pub enum SyncEvent {
+    /// A recording is next: its position, from 1, and recordings in all.
+    Started { index: u64, total: u64, recording: Recording }
+    /// Progress of the current download.
+    Fetch { event: FetchEvent }
+    /// A recording was saved.
+    Saved { saved: Saved }
+    /// A recording failed; nothing of it was saved.
+    Failed { recording: Recording, error: Error }
+}
+
+pub struct FailedDownload { pub recording: Recording, pub error: Error }
+
+/// What [[download_each]] did.
+pub struct SyncReport {
+    /// Recordings saved.
+    pub saved: Vec<Saved> = []
+    /// Recordings that failed, with why.
+    pub failed: Vec<FailedDownload> = []
+}
+
+/// Lists every recording on the device over a connection of its own.
+pub fn list_recordings(address: str, key: SessionKey, timing: Timing) -> Vec<Recording> needs { Radio, std.sys.Clock, std.Log } fails { Error } {
+    let pocket = Pocket.connect(address, key, timing)?
+    let recordings = pocket.recordings() catch { e => {
+        pocket.close()
+        fail e
+    } }
+    pocket.close()
+    recordings
+}
+
+/// Downloads each of `recordings` over Bluetooth into `store`, each over connections of its own (see
+/// [[fetch]]), so a dropped link costs a retry rather than the run.
+///
+/// A failed download or write is reported and the run goes on; nothing partial is ever saved. A
+/// refused session key ends the run.
+pub fn download_each(address: str, key: SessionKey, store: Store, recordings: Vec<Recording>, options: FetchOptions, on_event: SyncEvent -> ()) -> SyncReport needs { Radio, std.sys.Fs, std.sys.Clock, std.Log } fails { Error } {
+    let report = SyncReport {}
+    for i in 0..recordings.len() {
+        let recording = recordings[i].clone()
+        on_event(.Started { index: i + 1, total: recordings.len(), recording: recording.clone() })
+        try {
+            let fetched = fetch(address, key, recording, options) { event => on_event(.Fetch { event: event.clone() }) }?
+            let saved = store.save(recording, fetched.data, fetched.verified, .Ble)?
+            on_event(.Saved { saved: saved.clone() })
+            report.saved.push(move saved)
+        } catch {
+            Error.KeyRejected => fail .KeyRejected
+            e => {
+                on_event(.Failed { recording: recording.clone(), error: e.clone() })
+                report.failed.push(FailedDownload { recording: move recording, error: e })
+            }
+        }
+    }
+    report
+}

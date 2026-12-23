@@ -1,0 +1,421 @@
+/// [[pocket.Radio]] and [[pocket.Gatt]] over CoreBluetooth.
+///
+/// Addresses are what macOS identifies devices by: a UUID of its own, as it hides MAC addresses.
+namespace pocket_ble
+
+/// How long a write may wait for the system to take it, longer than it takes to notice that a device
+/// is gone. CoreBluetooth sometimes never says it is ready for the next one, though the connection
+/// stays up; only a new connection helps then.
+pub const WRITE_LIMIT: u64 = 10 * pocket.SECOND
+/// How long the device may take to answer a read, a write or a change of subscription.
+pub const ANSWER_LIMIT: u64 = 30 * pocket.SECOND
+/// How long the adapter may take to say whether it is on; the user may be answering a question.
+pub const ADAPTER_LIMIT: u64 = 60 * pocket.SECOND
+/// How long closing a connection waits for the device, and then for the system.
+pub const FAREWELL_LIMIT: u64 = 2 * pocket.SECOND
+
+priv fn new_state() -> std.sync.Shared<std.sync.Mutex<Central>> { std.sync.Shared.new_mutex<Central>(Central {}) }
+
+/// Takes in what was reported, in order, and gives the count to wait from.
+priv fn catch_up(state: std.sync.Shared<std.sync.Mutex<Central>>) -> u64 needs { System } {
+    let unneeded: Vec<u64> = []
+    let seen = std.sync.Shared.with_mutex<Central, u64>(state, { (mut c: Central) -> u64 =>
+        let Taken { events, seen } = System.take_events()
+        for posted in move events { c.absorb(move posted) }
+        match c.take_upkeep() {
+            .Renewal => System.renew()
+            .Scan => System.start_scan()
+            .Nothing => {}
+        }
+        unneeded = c.take_unneeded()
+        seen
+    })
+    release_all(unneeded)
+    seen
+}
+
+priv fn release_all(objects: Vec<u64>) needs { System } { for object in objects { System.release(object) } }
+
+/// Waits until `met` says so of the state, or `deadline` has passed. It is asked at least once, and
+/// no more after it has said yes.
+priv fn watch(state: std.sync.Shared<std.sync.Mutex<Central>>, deadline: u64, met: (mut Central) -> bool) needs { System, std.sys.Clock } {
+    while true {
+        let seen = catch_up(state)
+        if std.sync.Shared.with_mutex<Central, bool>(state, met) { return }
+        let now = std.sys.Clock.now()
+        if now >= deadline { return }
+        System.wait(seen, deadline - now)
+    }
+}
+
+priv fn change(state: std.sync.Shared<std.sync.Mutex<Central>>, edit: (mut Central) -> ()) { std.sync.Shared.with_mutex<Central, ()>(state, edit) }
+
+/// The number of requests to give up that have had their effect: one more than that ends what comes next, even if
+/// it was made before. All made so far count as having had it from now on.
+priv fn take_give_ups(state: std.sync.Shared<std.sync.Mutex<Central>>) -> u64 { std.sync.Shared.with_mutex<Central, u64>(state, { (mut c: Central) -> u64 => c.take_give_ups() }) }
+
+/// Whether the adapter was on by the last report.
+priv fn is_on(state: std.sync.Shared<std.sync.Mutex<Central>>) -> bool needs { System } {
+    let _ = catch_up(state)
+    std.sync.Shared.with_mutex<Central, bool>(state, { (mut c: Central) -> bool => c.adapter() is .On })
+}
+
+/// Waits until the adapter is on. False when told to give up first.
+priv fn await_adapter(state: std.sync.Shared<std.sync.Mutex<Central>>, give_ups: Option<u64>) -> bool needs { System, std.sys.Clock } fails { pocket.Error } {
+    // Asking for the permission takes about 20 ms, enough to miss the first thing a device says after
+    // a connection. An adapter that is on has it: losing it is reported as a change of the adapter.
+    if !is_on(state) && !System.is_permitted() { fail pocket.Error.NoAdapter { reason: PERMISSION_DENIED } }
+    System.start()
+    let given_up = false
+    let adapter: Adapter = .Settling
+    watch(state, std.sys.Clock.now() + ADAPTER_LIMIT, { (mut c: Central) -> bool =>
+        if give_ups is .Some(count) { given_up = c.give_ups != count }
+        adapter = c.adapter()
+        given_up || !(adapter is .Settling)
+    })
+    if given_up { return false }
+    match adapter {
+        .On => true
+        .Unusable { reason } => fail pocket.Error.NoAdapter { reason: reason.clone() }
+        .Settling => fail pocket.Error.NoAdapter { reason: "Bluetooth was not ready within ${duration_text(ADAPTER_LIMIT)}" }
+    }
+}
+
+priv fn begin_scan(state: std.sync.Shared<std.sync.Mutex<Central>>) needs { System } {
+    change(state, { (mut c: Central) -> () =>
+        c.begin_scan()
+        if c.scans == 1 { System.start_scan() }
+    })
+}
+
+priv fn end_scan(state: std.sync.Shared<std.sync.Mutex<Central>>) needs { System } {
+    change(state, { (mut c: Central) -> () =>
+        c.end_scan()
+        if c.scans == 0 { System.stop_scan() }
+    })
+    let _ = catch_up(state)
+}
+
+/// The device with `address`, once it advertises during a scan started now.
+///
+/// CoreBluetooth's handle for a device that just disconnected fails to connect until the device has
+/// advertised again, so one seen before is not enough.
+priv fn locate(state: std.sync.Shared<std.sync.Mutex<Central>>, address: str, timeout: u64, give_ups: u64) -> Option<Sighting> needs { System, std.sys.Clock } fails { pocket.Error } {
+    if !await_adapter(state, .Some(give_ups))? { return .None }
+    let since = std.sys.Clock.now()
+    begin_scan(state)
+    let found: Option<Sighting> = .None
+    watch(state, since + timeout, { (mut c: Central) -> bool =>
+        // One still being closed would get the events of a new connection.
+        if !c.is_leaving(address) { found = c.take_sighting(address, since) }
+        found is .Some(_) || c.give_ups != give_ups
+    })
+    end_scan(state)
+    found
+}
+
+/// The data of an answer, or the failure it stands for.
+priv fn data_of(move reply: Option<Reply>, context: str, limit: u64, address: str) -> Vec<u8> fails { pocket.Error } {
+    match move reply {
+        .Some(.Done { data }) => move data
+        .Some(.Failed { message }) => fail system_error(context, message)
+        .Some(.GivenUp) => fail pocket.Error.DeviceNotFound { address: address.clone() }
+        .None => fail pocket.link_error("$context: Timed out after ${duration_text(limit)}")
+    }
+}
+
+/// A failure CoreBluetooth reported, in the words the user is used to.
+priv fn system_error(context: str, message: str) -> pocket.Error { pocket.link_error("$context: Runtime Error: $message") }
+
+/// Waits for the answer to `ticket`.
+priv fn await_answer(state: std.sync.Shared<std.sync.Mutex<Central>>, id: u64, ticket: Option<u64>, deadline: u64, give_ups: Option<u64>) -> Option<Reply> needs { System, std.sys.Clock } {
+    let .Some(number) = ticket else { return .Some(.Failed { message: DEVICE_DISCONNECTED }) }
+    let reply: Option<Reply> = .None
+    watch(state, deadline, { (mut c: Central) -> bool =>
+        reply = c.answer(id, number, give_ups)
+        reply is .Some(_)
+    })
+    if reply is .None { change(state, { (mut c: Central) -> () => c.give_up_on(id, number) }) }
+    reply
+}
+
+priv fn ask(state: std.sync.Shared<std.sync.Mutex<Central>>, id: u64, request: Request) -> Option<u64> {
+    std.sync.Shared.with_mutex<Central, Option<u64>>(state, { (mut c: Central) -> Option<u64> => c.ask(id, request.clone()) })
+}
+
+/// Ends a connection and waits, for a while, until the system has: an attempt given up on could still
+/// succeed later, and would then hold the device, which takes one connection at a time.
+priv fn close_link(state: std.sync.Shared<std.sync.Mutex<Central>>, id: u64) needs { System, std.sys.Clock } {
+    let device = std.sync.Shared.with_mutex<Central, Option<u64>>(state, { (mut c: Central) -> Option<u64> => c.leave(id) })
+    if device is .Some(leaving) {
+        System.cancel_device(leaving)
+        watch(state, std.sys.Clock.now() + FAREWELL_LIMIT, { (mut c: Central) -> bool => c.link_at(id) is .None })
+        change(state, { (mut c: Central) -> () => c.drop_link(id) })
+    }
+    let _ = catch_up(state)
+}
+
+/// How discovery on a new connection may end.
+@derive(Copy)
+priv struct Patience { priv deadline: u64, priv timeout: u64, priv give_ups: u64 }
+
+priv fn await_found(state: std.sync.Shared<std.sync.Mutex<Central>>, id: u64, ticket: Option<u64>, address: str, patience: Patience) needs { System, std.sys.Clock } fails { pocket.Error } {
+    let _ = data_of(await_answer(state, id, ticket, patience.deadline, .Some(patience.give_ups)), "discovering services", patience.timeout, address)?
+}
+
+/// Finds the characteristics of `service`, which the connection keeps.
+priv fn find_parts(state: std.sync.Shared<std.sync.Mutex<Central>>, id: u64, device: u64, service: Discovered, address: str, patience: Patience) -> Vec<Discovered> needs { System, std.sys.Clock } fails { pocket.Error } {
+    let asked = ask(state, id, .Characteristics { service: service.uuid.clone() })
+    System.discover_characteristics(device, service.object)
+    await_found(state, id, asked, address, patience)?
+
+    let found = System.characteristics_of(service.object)
+    for part in found {
+        change(state, { (mut c: Central) -> () => c.keep_part(id, Part { place: Place { service: service.uuid.clone(), characteristic: part.uuid.clone() }, properties: properties_of(part.flags), object: part.object }) })
+    }
+    found
+}
+
+/// Finds the characteristics of `service` with their descriptors, and describes it.
+priv fn describe(state: std.sync.Shared<std.sync.Mutex<Central>>, id: u64, device: u64, service: Discovered, address: str, patience: Patience) -> pocket.GattService needs { System, std.sys.Clock } fails { pocket.Error } {
+    let found = find_parts(state, id, device, service, address, patience)?
+    let characteristics: Vec<pocket.Characteristic> = []
+    for part in found {
+        let asked_descriptors = ask(state, id, .Descriptors { place: Place { service: service.uuid.clone(), characteristic: part.uuid.clone() } })
+        System.discover_descriptors(device, part.object)
+        await_found(state, id, asked_descriptors, address, patience)?
+        characteristics.push(pocket.Characteristic { uuid: part.uuid.clone(), properties: properties_of(part.flags), descriptors: System.descriptors_of(part.object) })
+    }
+    pocket.GattService { uuid: service.uuid.clone(), characteristics }
+}
+
+/// What to find out about a device just connected to.
+@derive(Copy, Eq)
+priv enum Reach {
+    Everything
+    /// Only what talking to a Pocket takes, which more than halves the time discovery needs. A device
+    /// without the Pocket's service is looked at in full.
+    PocketOnly
+}
+
+/// Finds the characteristics of `service`, which the connection keeps, without their descriptors.
+priv fn describe_briefly(state: std.sync.Shared<std.sync.Mutex<Central>>, id: u64, device: u64, service: Discovered, address: str, patience: Patience) -> pocket.GattService needs { System, std.sys.Clock } fails { pocket.Error } {
+    let characteristics: Vec<pocket.Characteristic> = [
+        pocket.Characteristic { uuid: part.uuid.clone(), properties: properties_of(part.flags), descriptors: [] }
+        for part in find_parts(state, id, device, service, address, patience)?
+    ]
+    pocket.GattService { uuid: service.uuid.clone(), characteristics }
+}
+
+/// Finds out what a device has.
+priv fn discover(state: std.sync.Shared<std.sync.Mutex<Central>>, id: u64, device: u64, address: str, reach: Reach, patience: Patience) needs { System, std.sys.Clock } fails { pocket.Error } {
+    let asked = ask(state, id, .Services)
+    System.discover_services(device)
+    await_found(state, id, asked, address, patience)?
+
+    let services: Vec<pocket.GattService> = []
+    let found = System.services_of(device)
+    let objects: Vec<u64> = [service.object for service in found]
+    defer release_all(objects)
+    let is_brief = reach == .PocketOnly && found.any({ service => service.uuid == pocket.UUID_POCKET_SERVICE })
+    for service in found {
+        if !is_brief { services.push(describe(state, id, device, service, address, patience)?) }
+        else if service.uuid == pocket.UUID_POCKET_SERVICE { services.push(describe_briefly(state, id, device, service, address, patience)?) }
+    }
+    change(state, { (mut c: Central) -> () => c.learn(id, services.clone()) })
+}
+
+/// Connects to the device with `address` and finds out what it has.
+priv fn open_device(state: std.sync.Shared<std.sync.Mutex<Central>>, address: str, timeout: u64, reach: Reach, give_ups: u64) -> u64 needs { System, std.sys.Clock } fails { pocket.Error } {
+    let .Some(sighting) = locate(state, address, timeout, give_ups)? else { fail pocket.Error.DeviceNotFound { address: address.clone() } }
+    let device = sighting.device
+    let seen: Option<Sighting> = .Some(move sighting)
+    let id: u64 = 0
+    change(state, { (mut c: Central) -> () => if std.Option.take(mut seen) is .Some(found) { id = c.add_link(move found) } })
+    try {
+        let deadline = std.sys.Clock.now() + timeout
+        System.connect_device(device)
+        let connected: Option<Reply> = .None
+        watch(state, deadline, { (mut c: Central) -> bool =>
+            connected = c.connecting(id, give_ups)
+            connected is .Some(_)
+        })
+        if connected is .None { fail pocket.link_error("connecting timed out after ${duration_text(timeout)}") }
+        let _ = data_of(move connected, "connecting", timeout, address)?
+        discover(state, id, device, address, reach, Patience { deadline: std.sys.Clock.now() + timeout, timeout, give_ups })?
+    } catch { e => { close_link(state, id); fail e } }
+    id
+}
+
+/// The characteristic to use for what `context` says.
+priv fn target_of(state: std.sync.Shared<std.sync.Mutex<Central>>, id: u64, characteristic: str, context: str) -> Target fails { pocket.Error } {
+    match std.sync.Shared.with_mutex<Central, Result<Target, str>>(state, { (mut c: Central) -> Result<Target, str> => c.target(id, characteristic) }) {
+        .Ok(target) => target.clone()
+        .Err(message) => fail system_error(context, message)
+    }
+}
+
+priv fn has_characteristic(state: std.sync.Shared<std.sync.Mutex<Central>>, id: u64, characteristic: str) -> bool {
+    std.sync.Shared.with_mutex<Central, bool>(state, { (mut c: Central) -> bool => c.has_characteristic(id, characteristic) })
+}
+
+priv fn set_notify(state: std.sync.Shared<std.sync.Mutex<Central>>, id: u64, characteristic: str, on: bool, context: str, limit: u64, give_ups: Option<u64>) needs { System, std.sys.Clock } fails { pocket.Error } {
+    let target = target_of(state, id, characteristic, context)?
+    let ticket = ask(state, id, .Notify { place: target.place.clone() })
+    System.set_notify(target.device, target.object, on)
+    let _ = data_of(await_answer(state, id, ticket, std.sys.Clock.now() + limit, give_ups), context, limit, "")?
+}
+
+/// Ends a subscription as a courtesy, before the connection ends.
+priv fn unsubscribe(state: std.sync.Shared<std.sync.Mutex<Central>>, id: u64, characteristic: str) needs { System, std.sys.Clock } {
+    let found = std.sync.Shared.with_mutex<Central, Result<Target, str>>(state, { (mut c: Central) -> Result<Target, str> => c.target(id, characteristic) })
+    if found is .Ok(target) {
+        let ticket = ask(state, id, .Notify { place: target.place.clone() })
+        System.set_notify(target.device, target.object, false)
+        let _ = await_answer(state, id, ticket, std.sys.Clock.now() + FAREWELL_LIMIT, .None)
+    }
+}
+
+/// Writes without a response where the characteristic allows it, once the system takes one, unless
+/// told otherwise. A write that was not taken in time is never sent.
+priv fn write(state: std.sync.Shared<std.sync.Mutex<Central>>, id: u64, characteristic: str, data: Vec<u8>, with_response: bool, context: str, limit: u64, too_late: str) needs { System, std.sys.Clock } fails { pocket.Error } {
+    let deadline = std.sys.Clock.now() + limit
+    let target = target_of(state, id, characteristic, context)?
+    if with_response || !target.without_response {
+        let ticket = ask(state, id, .Write { place: target.place.clone() })
+        System.write_to(target.device, target.object, data, true)
+        let reply = await_answer(state, id, ticket, deadline, .None)
+        if reply is .None { fail pocket.link_error(too_late) }
+        let _ = data_of(move reply, context, limit, "")?
+        return
+    }
+    let is_open = false
+    let is_ready = false
+    watch(state, deadline, { (mut c: Central) -> bool =>
+        is_open = c.is_up(id)
+        is_ready = is_open && System.can_write(target.device)
+        is_ready || !is_open
+    })
+    if !is_open { fail system_error(context, DEVICE_DISCONNECTED) }
+    if !is_ready { fail pocket.link_error(too_late) }
+    System.write_to(target.device, target.object, data, false)
+}
+
+/// Checks that a device just connected to is a Pocket and subscribes to its replies.
+priv fn open_pocket(state: std.sync.Shared<std.sync.Mutex<Central>>, id: u64, address: str, give_ups: u64) needs { System, std.sys.Clock } fails { pocket.Error } {
+    for uuid in [pocket.UUID_COMMAND, pocket.UUID_AUDIO] {
+        if !has_characteristic(state, id, uuid) { fail pocket.link_error("characteristic $uuid not found; is this a Pocket?") }
+    }
+    set_notify(state, id, pocket.UUID_COMMAND, true, "subscribing to replies", ANSWER_LIMIT, .Some(give_ups)) catch {
+        pocket.Error.DeviceNotFound { .. } => fail pocket.Error.DeviceNotFound { address: address.clone() }
+        e => fail e
+    }
+}
+
+priv fn scan_for(state: std.sync.Shared<std.sync.Mutex<Central>>, duration: u64) -> Vec<pocket.Advertisement> needs { System, std.sys.Clock } fails { pocket.Error } {
+    let _ = await_adapter(state, .None)?
+    let since = std.sys.Clock.now()
+    begin_scan(state)
+    watch(state, since + duration, { (mut _c: Central) -> bool => false })
+    let seen: Vec<pocket.Advertisement> = []
+    change(state, { (mut c: Central) -> () => seen = c.seen_since(since) })
+    end_scan(state)
+    seen
+}
+
+priv fn find_device(state: std.sync.Shared<std.sync.Mutex<Central>>, address: str, timeout: u64) -> Option<pocket.Advertisement> needs { System, std.sys.Clock } fails { pocket.Error } {
+    let located = locate(state, address, timeout, take_give_ups(state))?
+    let _ = take_give_ups(state)
+    let .Some(sighting) = located else { return .None }
+    System.release(sighting.device)
+    .Some(sighting.advertisement())
+}
+
+priv fn connect_pocket(state: std.sync.Shared<std.sync.Mutex<Central>>, address: str, timeout: u64) -> pocket.LinkId needs { System, std.sys.Clock } fails { pocket.Error } {
+    let give_ups = take_give_ups(state)
+    let id = open_device(state, address, timeout, .PocketOnly, give_ups)?
+    open_pocket(state, id, address, give_ups) catch { e => { close_link(state, id); fail e } }
+    pocket.LinkId { raw: id }
+}
+
+priv fn switch_audio(state: std.sync.Shared<std.sync.Mutex<Central>>, id: u64, subscribed: bool) needs { System, std.sys.Clock } fails { pocket.Error } {
+    let current = std.sync.Shared.with_mutex<Central, bool>(state, { (mut c: Central) -> bool => c.is_audio_subscribed(id) })
+    if current == subscribed { return }
+    set_notify(state, id, pocket.UUID_AUDIO, subscribed, "changing the audio subscription", ANSWER_LIMIT, .None)?
+    change(state, { (mut c: Central) -> () => c.note_audio(id, subscribed) })
+}
+
+/// A characteristic must have been found before it is used, whatever became of the connection since.
+priv fn require_characteristic(state: std.sync.Shared<std.sync.Mutex<Central>>, id: u64, characteristic: str) fails { pocket.Error } {
+    if !has_characteristic(state, id, characteristic) { fail pocket.link_error("characteristic $characteristic not found") }
+}
+
+priv fn read(state: std.sync.Shared<std.sync.Mutex<Central>>, id: u64, characteristic: str) -> Vec<u8> needs { System, std.sys.Clock } fails { pocket.Error } {
+    let target = target_of(state, id, characteristic, "reading")?
+    // What has arrived is a notification, not the answer.
+    let _ = catch_up(state)
+    let ticket = ask(state, id, .Read { place: target.place.clone() })
+    System.read_from(target.device, target.object)
+    data_of(await_answer(state, id, ticket, std.sys.Clock.now() + ANSWER_LIMIT, .None), "reading", ANSWER_LIMIT, "")?
+}
+
+priv fn await_event(state: std.sync.Shared<std.sync.Mutex<Central>>, id: u64, deadline: u64) -> Option<pocket.Arrival> needs { System, std.sys.Clock } {
+    let look: Option<EventLook> = .None
+    watch(state, deadline, { (mut c: Central) -> bool =>
+        look = c.next_event(id, std.sys.Clock.now())
+        look is .Some(_)
+    })
+    match move look { .Some(.Arrived { arrival }) => .Some(move arrival), .Some(.Interrupted) | .None => .None }
+}
+
+priv fn await_notification(state: std.sync.Shared<std.sync.Mutex<Central>>, id: u64, deadline: u64) -> pocket.GattWait needs { System, std.sys.Clock } {
+    let found: Option<pocket.GattWait> = .None
+    watch(state, deadline, { (mut c: Central) -> bool =>
+        found = c.next_notification(id)
+        found is .Some(_)
+    })
+    found ?? .Nothing
+}
+
+/// Pockets over CoreBluetooth, through this machine's adapter. Nothing is asked of the system, and
+/// the user is not asked for permission, before the first scan, search or connection.
+pub layer CoreBluetooth: pocket.Radio, pocket.Gatt needs { System, std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<Central>> = new_state()
+
+    fn scan(duration: u64) -> Vec<pocket.Advertisement> fails { pocket.Error } { scan_for(state, duration)? }
+    fn find(address: str, timeout: u64) -> Option<pocket.Advertisement> fails { pocket.Error } { find_device(state, address, timeout)? }
+    fn connect(address: str, timeout: u64) -> pocket.LinkId fails { pocket.Error } { connect_pocket(state, address, timeout)? }
+    fn take_turn(_link: pocket.LinkId) fails { pocket.Error } {}
+    fn write_command(link: pocket.LinkId, payload: str) fails { pocket.Error } {
+        write(state, link.raw, pocket.UUID_COMMAND, std.bytes.of_str(payload), false, "writing a command", WRITE_LIMIT, "a command did not go out within ${duration_text(WRITE_LIMIT)}")?
+    }
+    fn set_audio_subscription(link: pocket.LinkId, subscribed: bool) fails { pocket.Error } { switch_audio(state, link.raw, subscribed)? }
+    fn next_event(link: pocket.LinkId, deadline: u64) -> Option<pocket.Arrival> { await_event(state, link.raw, deadline) }
+    fn interrupt(give_up: bool) {
+        change(state, { (mut c: Central) -> () => c.interrupt(give_up) })
+        System.wake()
+    }
+    fn disconnect(link: pocket.LinkId) fails { pocket.Error } {
+        unsubscribe(state, link.raw, pocket.UUID_COMMAND)
+        close_link(state, link.raw)
+    }
+
+    fn open_gatt(address: str, timeout: u64) -> pocket.LinkId fails { pocket.Error } { pocket.LinkId { raw: open_device(state, address, timeout, .Everything, take_give_ups(state))? } }
+    fn services(link: pocket.LinkId) -> Vec<pocket.GattService> {
+        std.sync.Shared.with_mutex<Central, Vec<pocket.GattService>>(state, { (mut c: Central) -> Vec<pocket.GattService> => c.services_found(link.raw) })
+    }
+    fn read_value(link: pocket.LinkId, characteristic: str) -> Vec<u8> fails { pocket.Error } {
+        require_characteristic(state, link.raw, characteristic)?
+        read(state, link.raw, characteristic)?
+    }
+    fn write_value(link: pocket.LinkId, characteristic: str, data: Vec<u8>, with_response: bool) fails { pocket.Error } {
+        require_characteristic(state, link.raw, characteristic)?
+        write(state, link.raw, characteristic, data, with_response, "writing", ANSWER_LIMIT, "writing: Timed out after ${duration_text(ANSWER_LIMIT)}")?
+    }
+    fn subscribe(link: pocket.LinkId, characteristic: str) fails { pocket.Error } {
+        require_characteristic(state, link.raw, characteristic)?
+        set_notify(state, link.raw, characteristic, true, "subscribing", ANSWER_LIMIT, .None)?
+    }
+    fn next_notification(link: pocket.LinkId, deadline: u64) -> pocket.GattWait { await_notification(state, link.raw, deadline) }
+    fn close_gatt(link: pocket.LinkId) fails { pocket.Error } { close_link(state, link.raw) }
+}

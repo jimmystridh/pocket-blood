@@ -1,0 +1,147 @@
+/// `bench WORKLOAD TIMES`: does the work that many times on one task and prints a checksum of the
+/// result. The Rust version has the same program, printing the same checksums. With 0 times it only
+/// prepares, for that to be subtracted.
+///
+/// `bench agent FOLDER` serves a simulated Pocket at `FOLDER/agent.sock` instead, until it is killed,
+/// for trying `pocket` commands of either version against.
+namespace pocket_bench
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, pocket.FileModes } {
+        let what = std.sys.Env.arg(0) ?? ""
+        if what == "agent" { return serve_simulated(std.sys.Env.arg(1) ?? "") }
+        let device = device_for(what)
+        provide { std.Log.Null, JumpingClock, pocket.Radio.Sim(move device) } { run_workload(what) }
+    }
+}
+
+priv fn run_workload(what: str) -> u8 needs { pocket.Radio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.Log } {
+    let times = pocket.parse_digits(std.sys.Env.arg(1) ?? "1", std.u64.MAX) ?? 1
+    let result = match what {
+        "parse" => parse_messages(times)
+        "repair" => repair_audio(times)
+        "sha256" => hash_audio(times)
+        "plan" => in_temp_folder() { folder => plan_with_store(folder, times) catch { e => "failed: $e" } }
+        "sync" => in_temp_folder() { folder => sync_device(folder, times) catch { e => "failed: $e" } }
+        _ => return complain("usage: bench parse|repair|sha256|plan|sync TIMES, or bench agent FOLDER")
+    }
+    std.sys.Stdio.write_out("$what $times $result\n") catch { _ => {} }
+    0
+}
+
+priv fn in_temp_folder(work: str -> str) -> str needs { std.sys.Fs, std.sys.Env } {
+    std.testing.with_temp_dir<str>("pocket-bench") { folder => work(folder) } catch { e => "failed: ${pocket.io_message(e)}" }
+}
+
+priv fn complain(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(why)
+    1
+}
+
+/// A clock that nobody waits for: sleeping moves it on at once.
+pub layer JumpingClock: std.sys.Clock {
+    let passed: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(1_000_000_000)
+    fn now() -> u64 { std.sync.Shared.with(passed, { p => p.load(.SeqCst) }) }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 1_796_000_000_000_000_000 + std.sync.Shared.with(passed, { p => p.load(.SeqCst) }).to_i64() } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 { 0 }
+    fn sleep(d: std.time.Duration) { let _ = std.sync.Shared.with(passed, { p => p.fetch_add(std.num.max<i64>(d.ns, 0).to_u64(), .SeqCst) }) }
+}
+
+priv const REPLIES: [str; 16] = [
+    "MCU&SK&OK", "MCU&BAT&82", "MCU&FW&1.8.9", "MCU&SPA&59600&61032", "MCU&STE&0", "MCU&USB&0", "MCU&REC&SECEN", "MCU&T&OK",
+    "MCU&DIRS&2026-12-01", "MCU&DIRS_SUM&2", "MCU&F&2026-12-01&20261201093000&3600", "MCU&F&2026-12-01&20261201103000&61", "MCU&U&14400000", "MCU&STA&20261207120000", "MCU&STO", "MCU&WHAT&IS&THIS",
+]
+
+/// Takes apart what the device says, eight messages to a notification.
+priv fn parse_messages(times: u64) -> str {
+    let first = std.text.join([text.clone() for text in REPLIES[..8]], "")
+    let second = std.text.join([text.clone() for text in REPLIES[8..]], "")
+    let parts: u64 = 0
+    let unknown: u64 = 0
+    for _ in 0..times {
+        for text in [first.clone(), second.clone()] {
+            for part in pocket.split_messages(text) {
+                parts += 1
+                if pocket.Message.parse(part) is .Other { .. } { unknown += 1 }
+            }
+        }
+    }
+    "$parts parts, $unknown unknown"
+}
+
+/// An hour of audio in which every block's last 192 bytes came twice, as firmware 1.8.9 sends them.
+priv fn doubled_audio() -> Vec<u8> {
+    let clean = pocket.mp3_audio(3600)
+    let data: Vec<u8> = []
+    let at: u64 = 0
+    while at < clean.len() {
+        let end = std.num.min<u64>(at + 4096, clean.len())
+        data.push_bytes(clean[at..end])
+        if end - at == 4096 { data.push_bytes(clean[end - 192..end]) }
+        at = end
+    }
+    data
+}
+
+priv fn repair_audio(times: u64) -> str {
+    let data = doubled_audio()
+    let told = "nothing"
+    for _ in 0..times {
+        let repair = pocket.remove_duplicates(data)
+        told = "${repair.data.len()} bytes, ${repair.removed} removed, ${repair.unrepaired} left"
+    }
+    told
+}
+
+priv fn hash_audio(times: u64) -> str {
+    let data = pocket.mp3_audio(3600)
+    let told = "nothing"
+    for _ in 0..times { told = pocket.sha256_hex(data) }
+    told
+}
+
+priv fn listed_recordings(count: u64) -> Vec<pocket.Recording> fails { pocket.Error } {
+    let all: Vec<pocket.Recording> = []
+    for i in 0..count {
+        let day = pocket.two_digits((i / 50 + 1).to_u32())
+        let second = pocket.two_digits((i % 50).to_u32())
+        all.push(pocket.Recording { id: pocket.RecordingId.parse("2026-01-$day", "202601${day}0930$second")?, duration_s: 1 })
+    }
+    all
+}
+
+/// Decides what to download when 100 recordings are all here already, each with its sidecar.
+priv fn plan_with_store(folder: str, times: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.Log } fails { pocket.Error } {
+    let listed = listed_recordings(100)?
+    let audio = pocket.mp3_audio(1)
+    let store = pocket.Store { root: folder.clone() }
+    for recording in listed { let _ = store.save(recording, audio, true, .Ble)? }
+    let told = "nothing"
+    for _ in 0..times {
+        let plan = pocket.plan_downloads(store, listed.clone(), pocket.Selection {})
+        told = "${plan.todo.len()} to download, ${plan.existing.len()} here"
+    }
+    told
+}
+
+/// The device to sync: 20 recordings of 2 minutes, 9.6 MB. The other workloads have no use for one.
+priv fn device_for(what: str) -> pocket.SimSetup {
+    let files: Vec<pocket.SimFile> = []
+    if what == "sync" { for i in 0..20u32 { files.push(pocket.sim_file("2026-01-01", "202601010930${pocket.two_digits(i)}", 120)) } }
+    pocket.SimSetup { recordings: move files }
+}
+
+/// Lists the simulated device and downloads all of it, each time into an empty folder.
+priv fn sync_device(folder: str, times: u64) -> str needs { pocket.Radio, std.sys.Fs, std.sys.Clock, std.Log } fails { pocket.Error } {
+    let key = pocket.SessionKey.parse("SIMKEY0123456789")?
+    let address = "SIM-POCKET-0001"
+    let told = "nothing"
+    for n in 0..times {
+        let store = pocket.Store { root: "$folder/$n" }
+        let listed = pocket.list_recordings(address, key, pocket.Timing {})?
+        let plan = pocket.plan_downloads(store, listed, pocket.Selection {})
+        let report = pocket.download_each(address, key, store, plan.todo, pocket.FetchOptions {}) { _ => {} }?
+        told = "${report.saved.len()} saved, ${report.failed.len()} failed, ${report.saved[19].sidecar.sha256}"
+    }
+    told
+}

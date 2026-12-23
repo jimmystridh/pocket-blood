@@ -1,0 +1,73 @@
+/// The Pocket's wire protocol: GATT layout, and the constants of its audio format and WiFi
+/// transfer.
+///
+/// The app writes `APP&<command>` to [[UUID_COMMAND]]; the device answers `MCU&<reply>` as
+/// notifications on the same characteristic, and streams MP3 audio on [[UUID_AUDIO]]. One
+/// notification can carry several replies back to back ([[split_messages]]).
+namespace pocket
+
+/// Standard Battery service. The vendor app does not use it.
+pub const UUID_BATTERY_SERVICE: str = "0000180f-0000-1000-8000-00805f9b34fb"
+pub const UUID_BATTERY_LEVEL: str = "00002a19-0000-1000-8000-00805f9b34fb"
+/// UART-like service `FFD0`, unused by the vendor app.
+pub const UUID_UART_SERVICE: str = "0000ffd0-0000-1000-8000-00805f9b34fb"
+pub const UUID_UART_TX: str = "0000ffd1-0000-1000-8000-00805f9b34fb"
+/// `FFD2`: UART RX (notify). Subscribing to it on firmware 1.8 drops the connection.
+pub const UUID_UART_RX: str = "0000ffd2-0000-1000-8000-00805f9b34fb"
+pub const UUID_UART_BIDI: str = "0000ffd3-0000-1000-8000-00805f9b34fb"
+/// The primary service, `001120A0`. Everything the vendor app does goes through it.
+pub const UUID_POCKET_SERVICE: str = "001120a0-2233-4455-6677-889912345678"
+/// `001120A1`: MP3 audio, as notifications (ATT handle 0x002d on firmware 1.8).
+pub const UUID_AUDIO: str = "001120a1-2233-4455-6677-889912345678"
+/// `001120A2`: where the vendor app writes its commands (handle 0x002b).
+pub const UUID_APP_COMMAND: str = "001120a2-2233-4455-6677-889912345678"
+/// `001120A3`: replies arrive here as notifications (handle 0x0030), and the device takes
+/// commands written here too, which is what upstream and this program do.
+pub const UUID_COMMAND: str = "001120a3-2233-4455-6677-889912345678"
+/// `E49A3001`: present, unused by the vendor app.
+pub const UUID_CUSTOM1_SERVICE: str = "e49a3001-f69a-11e8-8eb2-f2801f1b9fd1"
+/// `E49A25F8`: present, unused by the vendor app.
+pub const UUID_CUSTOM2_SERVICE: str = "e49a25f8-f69a-11e8-8eb2-f2801f1b9fd1"
+
+/// Prefix of the name a Pocket advertises, e.g. `PKT01_GREY_XXXXXXXX`.
+pub const DEVICE_NAME_PREFIX: str = "PKT01"
+/// Prefix of every command the app writes.
+pub const COMMAND_PREFIX: str = "APP&"
+/// Prefix of every reply the device sends.
+pub const REPLY_PREFIX: str = "MCU&"
+
+/// Recordings are MPEG-2 layer III, 16 kHz mono, 32 kbps: 4000 bytes per second.
+///
+/// The listing's trailing field is a duration in seconds; multiply by this to estimate a
+/// recording's size.
+pub const BYTES_PER_SECOND: u64 = 4000
+/// The sync word that starts every frame of a Pocket recording.
+pub const MP3_SYNC_WORD: [u8; 2] = [0xff, 0xf3]
+/// The full 4-byte frame header of a Pocket recording.
+pub const MP3_FRAME_HEADER: [u8; 4] = [0xff, 0xf3, 0x48, 0xc4]
+
+/// A BLE transfer sends the file in blocks of this size, each split into MTU-sized
+/// notifications closed by a shorter one. Firmware 1.8.9 sends the closing one twice.
+pub const BLE_BLOCK_SIZE: u64 = 4096
+
+/// The device's address on its own access point, where the transfer socket listens.
+pub const TRANSFER_HOST: str = "192.168.200.1"
+/// The TCP port of the WiFi transfer socket.
+pub const TRANSFER_PORT: u16 = 8475
+/// The 10 bytes that follow every file on the transfer socket.
+pub const END_MARKER: [u8; 10] = [0xba, 0x5a, 0x02, 0x8f, 0x04, 0xba, 0x5a, 0x02, 0x8f, 0x04]
+
+/// The state of the device's access point, from `MCU&WIFIS&<n>`.
+///
+/// The meanings were confirmed on firmware 1.8 by timing them against a client's join: 3 right
+/// after `APP&WIFIO`, 2 once the AP can take a client, 1 once one has joined.
+@derive(Copy, Eq, Show, Hash)
+pub enum WifiStatus { Off, ClientJoined, WaitingForClient, Starting, Unknown { code: u8 } }
+
+pub fn WifiStatus.from_code(code: u8) -> WifiStatus {
+    if code == 0 { .Off } else if code == 1 { .ClientJoined } else if code == 2 { .WaitingForClient } else if code == 3 { .Starting } else { .Unknown { code } }
+}
+
+pub fn WifiStatus.code(s: WifiStatus) -> u8 {
+    match s { .Off => 0, .ClientJoined => 1, .WaitingForClient => 2, .Starting => 3, .Unknown { code } => code }
+}

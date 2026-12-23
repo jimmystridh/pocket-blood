@@ -1,0 +1,96 @@
+/// What a front end asks the agent to do with the device.
+namespace pocket
+
+priv fn failures() -> str needs { AgentWatch } {
+    let (events, _) = AgentWatch.events_from(0)
+    let told = ""
+    for event in events { if event is .Failed { what, why } { told.push("$what: $why. ") } }
+    told
+}
+
+test "a recording is started, paused, resumed and stopped for the front end" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.Log.Null, std.tasks.PoolTasks, Stage.Of(2), Radio.Sim(SimSetup { poll: STEP }), Doorbell.Quiet, AgentDesk.Live(false, .Some(STEP)), CredentialSource.Unchanged } {
+        let config = staged_config(SIM_KEY)?
+        scope {
+            let agent = fork { act_out(config) }
+            defer finish(move agent)
+            let _ = until_synced()?
+            AgentWatch.ask(.Record { action: .Start })
+            let _ = until("recording", has_recording)?
+            assert SimDevice.current_recording() is .Some(_)
+            pause(SECOND)
+            AgentWatch.ask(.Record { action: .Pause })
+            let _ = until("paused", is_paused_status)?
+            AgentWatch.ask(.Record { action: .Resume })
+            let _ = until("resumed") { s => has_recording(s) && !is_paused_status(s) }?
+            AgentWatch.ask(.Record { action: .Stop })
+            let _ = until("stopped") { s => !has_recording(s) }?
+            let mark: u64 = 0
+            let _ = event_after(mut mark, "saved", is_saved)?
+            assert failures() == ""
+        }
+    }
+}
+
+test "USB storage and the clock are changed for the front end" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.Log.Null, std.tasks.PoolTasks, Stage.Of(2), Radio.Sim(SimSetup { poll: STEP }), Doorbell.Quiet, AgentDesk.Live(false, .Some(STEP)), CredentialSource.Unchanged } {
+        let config = staged_config(SIM_KEY)?
+        scope {
+            let agent = fork { act_out(config) }
+            defer finish(move agent)
+            let _ = until_synced()?
+            AgentWatch.ask(.SetUsb { on: true })
+            let _ = until("USB on") { s => if s.device is .Some(d) { d.usb == .Some(true) } else { false } }?
+            assert SimDevice.usb()
+            AgentWatch.ask(.SetClock)
+            pause(SECOND)
+            assert sent("APP&T&") > 0
+            assert failures() == ""
+        }
+    }
+}
+
+test "one recording is downloaded again and deleted for the front end" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.Log.Null, std.tasks.PoolTasks, Stage.Of(2), Radio.Sim(SimSetup { recordings: [sim_file("2026-12-01", "20261201093000", 1), sim_file("2026-12-02", "20261202093000", 1)], poll: STEP }), Doorbell.Quiet, AgentDesk.Live(false, .Some(STEP)), CredentialSource.Unchanged } {
+        let config = staged_config(SIM_KEY)?
+        scope {
+            let agent = fork { act_out(config) }
+            defer finish(move agent)
+            let _ = until_synced()?
+            let recording = AgentWatch.status().on_device.get()?[0].recording.clone()
+            let file = "/pocket/rec/${recording.id.name}.mp3"
+            std.sys.Fs.remove(file)?
+            std.sys.Fs.remove(sidecar_path(file))?
+            AgentWatch.ask(.Download { recording: recording.clone() })
+            for _ in 0..500 { if !file_exists(file) { pause(STEP) } }
+            assert file_exists(file)
+            AgentWatch.ask(.Delete { recording: recording.clone() })
+            let left = until("deleted") { s => if s.on_device is .Some(listed) { listed.len() == 1 } else { false } }?
+            assert left.on_device.get()?[0].recording.id != recording.id
+            assert failures() == ""
+        }
+    }
+}
+
+test "what cannot be done is told with the reason" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.Log.Null, std.tasks.PoolTasks, Stage.Of(2), Radio.Sim(SimSetup { poll: STEP }), Doorbell.Quiet, AgentDesk.Live(false, .Some(STEP)), CredentialSource.Unchanged } {
+        let config = staged_config(SIM_KEY)?
+        scope {
+            let agent = fork { act_out(config) }
+            defer finish(move agent)
+            let _ = until_synced()?
+            let recording = Recording { id: RecordingId.parse("2026-12-01", "20261201093000")?, duration_s: 1 }
+            AgentWatch.ask(.Download { recording: recording.clone() })
+            let mark: u64 = 0
+            let _ = event_after(mut mark, "failure") { e => e is .Failed { .. } }?
+            assert failures().starts_with("Could not download 20261201093000: ")
+            AgentWatch.ask(.Release)
+            let _ = until("released") { s => s.link == .Released }?
+            let (_, end) = AgentWatch.events_from(0)
+            AgentWatch.ask(.SetUsb { on: true })
+            mark = end
+            let refused = event_after(mut mark, "refusal") { e => e is .Failed { .. } }?
+            assert refused == .Failed { what: "Could not switch USB storage on", why: "the Pocket is not connected" }
+        }
+    }
+}

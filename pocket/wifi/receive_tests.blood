@@ -1,0 +1,137 @@
+/// Reading a file from a transfer socket that plays a script.
+namespace pocket
+
+/// What the device's end of a scripted connection does next.
+priv enum SocketStep { Send { bytes: Vec<u8> }, Wait { ns: u64 }, Close, Reset }
+
+priv struct SocketScript { steps: Vec<SocketStep> }
+
+/// The next step taken, reading at most `max` bytes and waiting until `deadline` at most.
+priv fn SocketScript.read(mut s: SocketScript, max: u64, deadline: u64) -> SocketRead needs { std.sys.Clock } fails { std.sys.IoError } {
+    loop {
+        let .Some(step) = s.steps.try_remove(0) else {
+            pause(deadline.saturating_sub(std.sys.Clock.now()))
+            return .TimedOut
+        }
+        match step {
+            .Send { bytes } => {
+                if bytes.len() == 0 { continue }
+                if bytes.len() > max { let _ = s.steps.insert(0, SocketStep.Send { bytes: bytes[max..].to_vec() }) catch { NotFound { .. } => {} } }
+                return .Data { bytes: bytes[0..std.num.min<u64>(max, bytes.len())].to_vec() }
+            }
+            .Wait { ns } => {
+                let left = deadline.saturating_sub(std.sys.Clock.now())
+                pause(std.num.min<u64>(ns, left))
+                if ns > left {
+                    let _ = s.steps.insert(0, SocketStep.Wait { ns: ns - left }) catch { NotFound { .. } => {} }
+                    return .TimedOut
+                }
+            }
+            .Close => return .Closed
+            .Reset => fail std.sys.io_of(ECONNRESET, "")
+        }
+    }
+}
+
+priv fn socket_script(steps: Vec<SocketStep>) -> std.sync.Shared<std.sync.Mutex<SocketScript>> { std.sync.Shared.new_mutex<SocketScript>(SocketScript { steps: steps.clone() }) }
+
+priv layer TransferSocket.Script(steps: Vec<SocketStep>): TransferSocket needs { std.sys.Clock } {
+    let script: std.sync.Shared<std.sync.Mutex<SocketScript>> = socket_script(steps)
+    fn dial() -> SocketId fails { std.sys.IoError } { SocketId { raw: 1 } }
+    fn read(_socket: SocketId, max: u64, deadline: u64) -> SocketRead fails { std.sys.IoError } { std.sync.Shared.with_mutex<SocketScript, SocketRead>(script, { (mut s: SocketScript) -> SocketRead => s.read(max, deadline)? }) }
+    fn close(_socket: SocketId) {}
+}
+
+priv fn mp3_file(size: u64) -> Vec<u8> {
+    let data: Vec<u8> = Vec.filled(size, 7u8)
+    if size > 0 { data[0] = 0xff }
+    if size > 1 { data[1] = 0xf3 }
+    data
+}
+
+/// Receives a file of `size` bytes and tells what came of it.
+priv fn received_words(size: u64) -> str needs { TransferSocket, std.sys.Clock, std.Log } {
+    try {
+        let received = receive_file(TransferSocket.dial()?, size, ReceiveOptions {}, { _ => }, { => .Some(std.sys.Clock.now() + 200 * MILLISECOND) })?
+        "${received.data == mp3_file(size)} ${received.marker_ok}"
+    } catch { WifiStopped {} => "stopped", std.sys.IoError { .. } => "not dialled", e => "$e" }
+}
+
+test "a file and its marker are read" {
+    let sent = mp3_file(5000)
+    sent.push_bytes(END_MARKER)
+    provide { std.sys.Clock.Test, std.Log.Null, TransferSocket.Script([.Send { bytes: sent }, .Close]) } { assert received_words(5000) == "true true" }
+    provide { std.sys.Clock.Test, std.Log.Null, TransferSocket.Script([.Send { bytes: END_MARKER.to_vec() }, .Close]) } { assert received_words(0) == "true true" }
+}
+
+test "a missing or wrong marker does not fail the file" {
+    let file = mp3_file(5000)
+    provide { std.sys.Clock.Test, std.Log.Null, TransferSocket.Script([.Send { bytes: file.clone() }, .Close]) } { assert received_words(5000) == "true false" }
+    provide { std.sys.Clock.Test, std.Log.Null, TransferSocket.Script([.Send { bytes: file.clone() }, .Reset]) } { assert received_words(5000) == "true false" }
+    provide { std.sys.Clock.Test, std.Log.Null, TransferSocket.Script([.Send { bytes: file.clone() }]) } {
+        assert received_words(5000) == "true false"
+        assert std.sys.Clock.now() == 3 * SECOND
+    }
+    provide { std.sys.Clock.Test, std.Log.Null, TransferSocket.Script([.Send { bytes: file.clone() }, .Send { bytes: std.bytes.of_str("0123456789") }, .Close]) } { assert received_words(5000) == "true false" }
+}
+
+test "a marker that takes its time, in pieces, is still read" {
+    let steps: Vec<SocketStep> = [.Send { bytes: mp3_file(100) }, .Wait { ns: SECOND }, .Send { bytes: END_MARKER[0..4].to_vec() }, .Wait { ns: SECOND }, .Send { bytes: END_MARKER[4..].to_vec() }]
+    provide { std.sys.Clock.Test, std.Log.Null, TransferSocket.Script(steps) } { assert received_words(100) == "true true" }
+}
+
+test "a connection that ends early is dropped before any data and incomplete after" {
+    provide { std.sys.Clock.Test, std.Log.Null, TransferSocket.Script([.Close]) } { assert received_words(5000) == "the device dropped the transfer connection before sending any data: the device closed the connection at 0 of 5000 bytes" }
+    provide { std.sys.Clock.Test, std.Log.Null, TransferSocket.Script([.Send { bytes: mp3_file(100) }, .Close]) } { assert received_words(5000) == "the device closed the connection at 100 of 5000 bytes" }
+    provide { std.sys.Clock.Test, std.Log.Null, TransferSocket.Script([.Send { bytes: mp3_file(100) }, .Reset]) } { assert received_words(5000) == "connection lost at 100 of 5000 bytes: Connection reset by peer (os error 54)" }
+}
+
+test "silence times out, counted from the last data" {
+    provide { std.sys.Clock.Test, std.Log.Null, TransferSocket.Script([]) } {
+        assert received_words(5000) == "no data after 15s (expected 5000 bytes)"
+        assert std.sys.Clock.now() == 15 * SECOND
+    }
+    provide { std.sys.Clock.Test, std.Log.Null, TransferSocket.Script([.Wait { ns: 14 * SECOND }, .Send { bytes: mp3_file(100) }]) } {
+        assert received_words(5000) == "stalled at 100 bytes after 15s (expected 5000 bytes)"
+        assert std.sys.Clock.now() == 29 * SECOND
+    }
+}
+
+test "a marker before the file is complete tells how much went missing, without the full wait" {
+    let sent = mp3_file(4507)
+    sent.push_bytes(END_MARKER)
+    let missing = "the device finished after 4507 of 5000 bytes; 493 went missing on the way"
+    provide { std.sys.Clock.Test, std.Log.Null, TransferSocket.Script([.Send { bytes: sent.clone() }]) } {
+        assert received_words(5000) == missing
+        assert std.sys.Clock.now() == 3 * SECOND
+    }
+    provide { std.sys.Clock.Test, std.Log.Null, TransferSocket.Script([.Send { bytes: sent }, .Close]) } {
+        assert received_words(5000) == missing
+        assert std.sys.Clock.now() == 0
+    }
+}
+
+test "progress is reported against the announced size" {
+    let steps: Vec<SocketStep> = [.Send { bytes: mp3_file(100) }, .Wait { ns: SECOND }, .Send { bytes: mp3_file(200) }]
+    provide { std.sys.Clock.Test, std.Log.Null, TransferSocket.Script(steps) } {
+        let seen: Vec<TransferProgress> = []
+        let _ = receive_file(TransferSocket.dial()?, 300, ReceiveOptions {}, { progress => seen.push(progress) }, { => .Some(std.u64.MAX) })?
+        assert seen == [TransferProgress { received: 100, total: .Some(300) }, TransferProgress { received: 300, total: .Some(300) }]
+    }
+}
+
+test "a reader that is asked to stop reads no more" {
+    provide { std.sys.Clock.Test, std.Log.Null, TransferSocket.Script([.Send { bytes: mp3_file(100) }]) } {
+        let waits: u64 = 0
+        let outcome = try {
+            let _ = receive_file(TransferSocket.dial()?, 5000, ReceiveOptions {}, { _ => }, { => waits += 1; if waits == 5 { .None } else { .Some(std.sys.Clock.now() + SECOND) } })?
+            "received"
+        } catch { WifiStopped {} => "stopped", std.sys.IoError { .. } => "not dialled", e => "$e" }
+        assert outcome == "stopped"
+        assert std.sys.Clock.now() == 3 * SECOND
+    }
+}
+
+test "seconds are written without a needless fraction" {
+    assert [seconds_text(ns) for ns in [15 * SECOND, 1500 * MILLISECOND, 50 * MILLISECOND]] == ["15", "1.5", "0.05"]
+}

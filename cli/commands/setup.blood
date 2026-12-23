@@ -1,0 +1,75 @@
+/// `setup`: the device, its session key, and where recordings go.
+namespace pocket_cli
+
+pub fn run_setup(mut ctx: Ctx) needs { CommandServices } fails { Failure, pocket.Error } {
+    let ui = ctx.ui
+    if ui.json { fail failure("setup asks questions; it has no --json output") }
+    ui.line(ui.paint("Pocket setup", .Bold))
+    ui.line("Settings are saved to ${ctx.file.path()}. Press Enter to keep a value.")
+
+    ui.line(ui.paint("\nStep 1: the device", .Cyan))
+    let pockets = pockets_in_range(ui)?
+    for p in pockets { ui.line("  Found ${ui.paint(p.name.clone() ?? "?", .Green)} (${p.address})") }
+    let suggested: Option<str> = if pockets.len() > 0 { .Some(pockets[0].address.clone()) } else { ctx.file.get(.Address) }
+    if suggested is .None { ui.warn("no Pocket found; you can enter its address by hand or run setup again") }
+    let address = Prompter.input("Device address", suggested)?
+    if address.len() > 0 { ctx.file.set(.Address, address)? }
+
+    ui.line(ui.paint("\nStep 2: the session key", .Cyan))
+    ui.note("16 characters that authenticate the Bluetooth connection. Capture it from the vendor app's APP&SK& write (see docs/protocol.md), or leave it blank and pair a reset Pocket without the app: pocket pair")
+    let typed = Prompter.secret(if ctx.file.get(.SessionKey) is .Some { "Session key (Enter keeps the current one)" } else { "Session key" })?
+    if typed.len() > 0 {
+        let key = pocket.SessionKey.parse(typed)?
+        if !key.is_canonical() { ui.warn("session keys are 16 letters and digits; double-check the value") }
+        ctx.file.set(.SessionKey, key.expose())?
+    }
+
+    ui.line(ui.paint("\nStep 3: where recordings go", .Cyan))
+    let folder = Prompter.input("Save recordings to", .Some(ctx.file.get(.OutputDir) ?? DEFAULT_OUTPUT_DIR))?
+    if folder.len() > 0 { ctx.file.set(.OutputDir, folder)? }
+
+    ctx.file.save()?
+    ui.success("\nConfig saved to ${ctx.file.path()}")
+    test_connection(ctx)?
+
+    ui.line(ui.paint("\nSetup complete.", .Green))
+    ui.line("  pocket status         battery, storage and firmware")
+    ui.line("  pocket list           recordings on the device")
+    ui.line("  pocket download-all   download what is new")
+}
+
+priv fn pockets_in_range(ui: Ui) -> Vec<pocket.Advertisement> needs { pocket.Radio, std.sys.Stdio } fails { pocket.Error } {
+    ui.note("Scanning for a Pocket (press its button to wake it)...")
+    let found = pocket.Radio.scan(LOOK_FOR) catch {
+        pocket.Error.Interrupted => fail .Interrupted
+        pocket.Error.NoAdapter { reason } => {
+            ui.warn("Bluetooth is not available: ${pocket.Error.NoAdapter { reason: reason.clone() }}")
+            []
+        }
+        e => {
+            ui.warn("Bluetooth scan failed: $e")
+            []
+        }
+    }
+    [a.clone() for a in found if a.is_likely_pocket()]
+}
+
+/// Offers to connect with what is configured now.
+priv fn test_connection(ctx: Ctx) needs { CommandServices } fails { Failure } {
+    let ui = ctx.ui
+    let .Some(text) = ctx.file.get(.SessionKey) else {
+        ui.warn("no session key configured; device commands will not work until there is one. Pair a reset Pocket without the vendor app with `pocket pair`, or capture the app's key and run `pocket config set device.session_key KEY`.")
+        return
+    }
+    let .Some(address) = ctx.file.get(.Address) else { return }
+    let key = pocket.SessionKey.parse(text) catch { _ => return }
+    if !Prompter.confirm("Test the connection to the device?", true)? { return }
+    try {
+        let device = pocket.Pocket.connect(address, key)?
+        defer device.close()
+        ui.success("Connected. Battery: ${device.battery()?}%")
+    } catch { e => {
+        ui.warn("connection failed: $e")
+        ui.note("Make sure the device is awake (press its button).")
+    } }
+}

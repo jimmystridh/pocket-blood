@@ -1,0 +1,182 @@
+/// The AppKit, UserNotifications and ServiceManagement calls the app makes.
+namespace pocket_tray
+
+/// An Objective-C object that is autoreleased, or kept for as long as the app runs.
+@derive(Copy)
+@repr(transparent) pub struct Obj { priv raw: u64 }
+/// A completion handler the system passed in.
+@derive(Copy)
+@repr(transparent) pub struct Completion { priv raw: u64 }
+
+pub shareable extern service Kit {
+    @objc_class("NSApplication") fn app_cls() -> objc.ObjcClass
+    @objc_class("NSStatusBar") fn status_bar_cls() -> objc.ObjcClass
+    @objc_class("NSMenu") fn menu_cls() -> objc.ObjcClass
+    @objc_class("NSMenuItem") fn menu_item_cls() -> objc.ObjcClass
+    @objc_class("NSString") fn string_cls() -> objc.ObjcClass
+    @objc_class("NSObject") fn object_cls() -> objc.ObjcClass
+    @objc_class("NSImage") fn image_cls() -> objc.ObjcClass
+    @objc_class("NSFont") fn font_cls() -> objc.ObjcClass
+    @objc_class("NSArray") fn array_cls() -> objc.ObjcClass
+    @objc_class("NSEvent") fn event_cls() -> objc.ObjcClass
+    @objc_class("NSAlert") fn alert_cls() -> objc.ObjcClass
+    @objc_class("NSURL") fn url_cls() -> objc.ObjcClass
+    @objc_class("NSWorkspace") fn workspace_cls() -> objc.ObjcClass
+    @objc_class("NSIndexSet") fn index_set_cls() -> objc.ObjcClass
+    @objc_class("NSBundle") fn bundle_cls() -> objc.ObjcClass
+    @objc_class("UNUserNotificationCenter") fn center_cls() -> objc.ObjcClass
+    @objc_class("UNMutableNotificationContent") fn content_cls() -> objc.ObjcClass
+    @objc_class("UNNotificationRequest") fn request_cls() -> objc.ObjcClass
+
+    fn selector(name: std.ffi.CStr) -> objc.ObjcSel = "sel_registerName"
+    fn class_named(name: std.ffi.CStr) -> Option<objc.ObjcClass> = "objc_getClass"
+    fn push_pool() -> u64 = "objc_autoreleasePoolPush"
+    fn pop_pool(pool: u64) = "objc_autoreleasePoolPop"
+    @objc("alloc") fn alloc(c: objc.ObjcClass) -> Obj
+    @objc("init") fn init(o: Obj) -> Obj
+    fn retain(o: Obj) -> Obj = "objc_retain"
+    fn release(o: Obj) = "objc_release"
+    fn autorelease(o: Obj) -> Obj = "objc_autorelease"
+
+    fn new_text(allocator: Option<Obj>, bytes: [u8], encoding: u32, external: bool) -> Option<Obj> = "CFStringCreateWithBytes"
+    @objc("UTF8String") fn utf8(s: Obj) -> Option<str>
+    @objc("arrayWithObject:") fn array_of(c: objc.ObjcClass, o: Obj) -> Obj
+    @objc("arrayByAddingObject:") fn array_with(a: Obj, o: Obj) -> Obj
+    @objc("performSelectorOnMainThread:withObject:waitUntilDone:") fn on_main(target: Obj, s: objc.ObjcSel, arg: Obj, wait: bool)
+    @objc("performSelector:withObject:afterDelay:") fn later(target: Obj, s: objc.ObjcSel, arg: Obj, seconds: f64)
+
+    @objc("sharedApplication") fn shared_app(c: objc.ObjcClass) -> Obj
+    @objc("setActivationPolicy:") fn set_policy(app: Obj, policy: i64) -> bool
+    @objc("activateIgnoringOtherApps:") fn activate(app: Obj, others: bool)
+    @objc("run") fn run(app: Obj)
+    @objc("modalWindow") fn modal_window(app: Obj) -> Option<Obj>
+    @objc("stop:") fn stop(app: Obj, sender: Option<Obj>)
+    @objc("postEvent:atStart:") fn post_event(app: Obj, event: Obj, first: bool)
+    @objc("otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:")
+    fn other_event(c: objc.ObjcClass, kind: u64, move at: objc.CgPoint, flags: u64, time: f64, window: i64, context: Option<Obj>, subtype: i16, data1: i64, data2: i64) -> Obj
+
+    @objc("systemStatusBar") fn system_status_bar(c: objc.ObjcClass) -> Obj
+    @objc("statusItemWithLength:") fn new_status_item(bar: Obj, length: f64) -> Obj
+    @objc("removeStatusItem:") fn remove_status_item(bar: Obj, item: Obj)
+    @objc("button") fn button(item: Obj) -> Option<Obj>
+    @objc("setMenu:") fn set_menu(item: Obj, menu: Obj)
+    @objc("menu") fn menu_of(item: Obj) -> Option<Obj>
+    @objc("isVisible") fn is_visible(item: Obj) -> bool
+
+    @objc("setFont:") fn set_font(button: Obj, font: Obj)
+    @objc("systemFontSize") fn system_font_size(c: objc.ObjcClass) -> f64
+    @objc("monospacedDigitSystemFontOfSize:weight:") fn digit_font(c: objc.ObjcClass, size: f64, weight: f64) -> Obj
+    @objc("setImage:") fn set_image(button: Obj, image: Obj)
+    @objc("image") fn image_of(button: Obj) -> Option<Obj>
+    @objc("setImagePosition:") fn set_image_position(button: Obj, position: u64)
+    @objc("setTitle:") fn set_title(o: Obj, title: Obj)
+    @objc("title") fn title_of(o: Obj) -> Obj
+    @objc("setToolTip:") fn set_tooltip(button: Obj, text: Obj)
+    @objc("toolTip") fn tooltip_of(button: Obj) -> Option<Obj>
+    @objc("window") fn window_of(view: Obj) -> Option<Obj>
+    @objc("frame") fn frame_of(window: Obj) -> objc.CgRect
+    @objc("effectiveAppearance") fn appearance_of(view: Obj) -> Obj
+    @objc("bestMatchFromAppearancesWithNames:") fn best_match(appearance: Obj, names: Obj) -> Option<Obj>
+
+    fn new_data(allocator: Option<Obj>, bytes: [u8]) -> Obj = "CFDataCreate"
+    fn color_space(name: Obj) -> Obj = "CGColorSpaceCreateWithName"
+    fn data_provider(data: Obj) -> Obj = "CGDataProviderCreateWithCFData"
+    fn cg_image(width: u64, height: u64, channel_bits: u64, pixel_bits: u64, row_bytes: u64, space: Obj, layout: u32, provider: Obj, decode: Option<Obj>, smooth: bool, intent: i32) -> Obj = "CGImageCreate"
+    fn cf_release(o: Obj) = "CFRelease"
+    @objc("initWithCGImage:size:") fn init_image(image: Obj, pixels: Obj, move size: objc.CgSize) -> Obj
+    @objc("setTemplate:") fn set_template(image: Obj, on: bool)
+    @objc("isTemplate") fn is_template(image: Obj) -> bool
+    @objc("size") fn size_of(image: Obj) -> objc.CgSize
+
+    @objc("setAutoenablesItems:") fn set_autoenables(menu: Obj, on: bool)
+    @objc("numberOfItems") fn item_count(menu: Obj) -> i64
+    @objc("itemAtIndex:") fn item_at(menu: Obj, at: i64) -> Obj
+    @objc("insertItem:atIndex:") fn insert_item(menu: Obj, item: Obj, at: i64)
+    @objc("removeItemAtIndex:") fn remove_item(menu: Obj, at: i64)
+    @objc("performActionForItemAtIndex:") fn press_item(menu: Obj, at: i64)
+    @objc("separatorItem") fn separator_item(c: objc.ObjcClass) -> Obj
+    @objc("isSeparatorItem") fn is_separator(item: Obj) -> bool
+    @objc("initWithTitle:action:keyEquivalent:") fn init_item(item: Obj, title: Obj, action: objc.ObjcSel, key: Obj) -> Obj
+    @objc("setTarget:") fn set_target(item: Obj, target: Obj)
+    @objc("setRepresentedObject:") fn set_represented(item: Obj, id: Obj)
+    @objc("representedObject") fn represented(item: Obj) -> Option<Obj>
+    @objc("setEnabled:") fn set_enabled(item: Obj, on: bool)
+    @objc("isEnabled") fn is_enabled(item: Obj) -> bool
+    @objc("setState:") fn set_state(item: Obj, state: i64)
+    @objc("state") fn state_of(item: Obj) -> i64
+    @objc("setSubmenu:") fn set_submenu(item: Obj, menu: Obj)
+    @objc("submenu") fn submenu_of(item: Obj) -> Option<Obj>
+
+    @objc("setAlertStyle:") fn set_alert_style(alert: Obj, style: u64)
+    @objc("setMessageText:") fn set_message(alert: Obj, text: Obj)
+    @objc("setInformativeText:") fn set_details(alert: Obj, text: Obj)
+    @objc("addButtonWithTitle:") fn add_button(alert: Obj, title: Obj) -> Obj
+    @objc("setHasDestructiveAction:") fn set_destructive(button: Obj, on: bool)
+    @objc("runModal") fn run_modal(alert: Obj) -> i64
+
+    @objc("fileURLWithPath:") fn file_url(c: objc.ObjcClass, path: Obj) -> Obj
+    @objc("sharedWorkspace") fn workspace(c: objc.ObjcClass) -> Obj
+    @objc("openURL:") fn open_url(workspace: Obj, url: Obj) -> bool
+    @objc("activateFileViewerSelectingURLs:") fn select_in_finder(workspace: Obj, urls: Obj)
+
+    @objc("mainBundle") fn main_bundle(c: objc.ObjcClass) -> Obj
+    @objc("bundleIdentifier") fn bundle_identifier(bundle: Obj) -> Option<Obj>
+    @objc("currentNotificationCenter") fn notification_center(c: objc.ObjcClass) -> Obj
+    @objc("setDelegate:") fn set_delegate(center: Obj, delegate: Obj)
+    @objc("requestAuthorizationWithOptions:completionHandler:") fn request_authorization(center: Obj, options: u64, answered: objc.ObjcBlock<fn(bool, Option<Obj>) -> ()>)
+    @objc_block("repeatable") fn answered(f: (bool, Option<Obj>) -> ()) -> objc.ObjcBlock<fn(bool, Option<Obj>) -> ()>
+    @objc("setBody:") fn set_body(content: Obj, text: Obj)
+    @objc("requestWithIdentifier:content:trigger:") fn notification_request(c: objc.ObjcClass, id: Obj, content: Obj, trigger: Option<Obj>) -> Obj
+    @objc("addNotificationRequest:withCompletionHandler:") fn add_request(center: Obj, request: Obj, done: Option<Completion>)
+    @objc("notification") fn notification_of(response: Obj) -> Obj
+    @objc("request") fn request_of(notification: Obj) -> Obj
+    @objc("indexSetWithIndex:") fn index_set(c: objc.ObjcClass, index: u64) -> Obj
+    @objc("enumerateIndexesUsingBlock:") fn each_index(set: Obj, f: Completion)
+    @objc("identifier") fn identifier_of(request: Obj) -> Obj
+    @objc("localizedDescription") fn describe(error: Obj) -> Obj
+
+    @objc("mainAppService") fn login_service(c: objc.ObjcClass) -> Obj
+    @objc("status") fn login_status(service: Obj) -> i64
+    @objc("registerAndReturnError:") fn register_login(service: Obj, mut error: Option<Obj>) -> bool
+    @objc("unregisterAndReturnError:") fn unregister_login(service: Obj, mut error: Option<Obj>) -> bool
+    @objc("openSystemSettingsLoginItems") fn open_login_settings(c: objc.ObjcClass)
+
+    fn process_id() -> i32 = "getpid"
+    fn poll(mut fds: std.os.PollBatch, count: std.ffi.CNfds, timeout_ms: i32) -> i32 = "poll"
+    fn write(fd: i32, bytes: [u8]) -> i64 = "write"
+
+    @c_symbol("pocket_tray_perform") fn perform_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Obj) -> ()>
+    @c_symbol("pocket_tray_clicked") fn clicked_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Obj) -> ()>
+    @c_symbol("pocket_tray_ask") fn ask_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Obj) -> ()>
+    @c_symbol("pocket_tray_notice_clicked") fn notice_clicked_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Obj, Obj, Completion) -> ()>
+    @c_symbol("pocket_tray_notice_presented") fn notice_presented_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Obj, Obj, Completion) -> ()>
+}
+
+/// Calls the handler with `options`; one that takes nothing ignores it. Blood calls no function pointer
+/// from inside a callback, so a set of one number calls the block with that number.
+pub fn Completion.complete(c: Completion, options: u64) needs { Kit } { Kit.each_index(Kit.index_set(Kit.index_set_cls(), options), c) }
+
+/// `kCFStringEncodingUTF8`.
+priv const UTF8: u32 = 0x0800_0100
+
+/// `text` as an `NSString` the caller releases.
+priv fn owned_text(text: str) -> Obj needs { Kit } {
+    let bytes = std.bytes.of_str(text)
+    let made = Kit.new_text(.None, bytes, UTF8, false)
+    if made is .Some(string) { string } else { Kit.init(Kit.alloc(Kit.string_cls())) }
+}
+
+priv fn ns(text: str) -> Obj needs { Kit } { Kit.autorelease(owned_text(text)) }
+
+priv fn read_ns(string: Option<Obj>) -> str needs { Kit } { if string is .Some(s) { Kit.utf8(s) ?? "" } else { "" } }
+
+priv fn sel(name: std.ffi.CStr) -> objc.ObjcSel needs { Kit } { Kit.selector(name) }
+
+/// Runs `body`, then releases what it autoreleased. The main thread's event loop does that by itself.
+priv fn in_pool<R: ?Discard>(body: || -> R from { body }) -> R needs { Kit } {
+    let pool = Kit.push_pool()
+    defer Kit.pop_pool(pool)
+    body()
+}
+
+priv fn new_object(class: objc.ObjcClass) -> Obj needs { Kit } { Kit.autorelease(Kit.init(Kit.alloc(class))) }

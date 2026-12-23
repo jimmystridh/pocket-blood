@@ -1,0 +1,63 @@
+/// The live copy of a recording under way: what the device streamed, written as it arrives, so it
+/// can be listened to or transcribed before the recording ends. The download afterwards replaces it.
+namespace pocket
+
+/// Where the live copy of `name` is written in `folder`.
+pub fn live_path(folder: str, name: str) -> str { std.path.join(folder, "$name.mp3") }
+
+/// Removes the live copy of `name`, once a verified download has replaced it.
+pub fn remove_live_copy(folder: str, name: str) needs { std.sys.Fs, std.Log } {
+    let path = live_path(folder, name)
+    try {
+        std.sys.Fs.remove(path)?
+        std.Log.debug("removed the live copy $path")
+    } catch { e => if !(e.kind is .NotFound) { std.Log.warn("could not remove the live copy $path: ${io_message(e)}") } }
+}
+
+/// Writes one live copy at a time.
+pub struct LiveCopy {
+    priv folder: str
+    priv path: Option<str> = .None
+    /// Bytes in the copy being written.
+    pub len: u64 = 0
+}
+
+pub fn live_copies(folder: str) -> LiveCopy { LiveCopy { folder: folder.clone() } }
+
+/// Starts writing the copy of `name`; `append` continues one written before the connection dropped.
+/// Returns its path, or `None` if it cannot be written.
+pub fn LiveCopy.open(mut l: LiveCopy, name: str, append: bool) -> Option<str> needs { std.sys.Fs, std.Log } {
+    l.close()
+    l.len = 0
+    if !is_safe_id(name) {
+        std.Log.warn("no live copy: the recording's name cannot name a file: $name")
+        return .None
+    }
+    let path = live_path(l.folder, name)
+    try {
+        std.sys.Fs.make_dir_all(l.folder)?
+        let file = std.sys.Fs.open(path, if append { .Append } else { .Truncate })?
+        defer close_quietly(move file)
+        l.len = std.sys.Fs.size(file) catch { _ => 0 }
+    } catch { e => {
+        std.Log.warn("cannot write the live copy $path: ${io_message(e)}")
+        return .None
+    } }
+    l.path = .Some(path.clone())
+    .Some(path)
+}
+
+pub fn LiveCopy.write(mut l: LiveCopy, bytes: [u8]) needs { std.sys.Fs, std.Log } {
+    let .Some(path) = l.path else { return }
+    try {
+        let file = std.sys.Fs.open(path, .Append)?
+        defer close_quietly(move file)
+        std.sys.Fs.write_all(file, bytes)?
+        l.len += bytes.len
+    } catch { e => {
+        std.Log.warn("writing the live copy failed: ${io_message(e)}")
+        l.path = .None
+    } }
+}
+
+pub fn LiveCopy.close(mut l: LiveCopy) { l.path = .None }

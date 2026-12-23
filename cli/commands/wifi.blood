@@ -1,0 +1,206 @@
+/// `wifi-transfer` and `wifi-discover`.
+namespace pocket_cli
+
+/// How long the device gets to leave its access point mode before recordings are deleted.
+priv const LEAVE_ACCESS_POINT_WAIT: u64 = 3_000_000_000
+
+/// How this machine joins the device's network, and over which interface: as the flags say, else the
+/// config.
+pub fn wifi_choice(ctx: Ctx) -> (WifiBackend, Option<str>) fails { Failure } {
+    let backend = if ctx.args.text("wifi") is .Some(name) { parse_wifi_backend(name)? } else { ctx.settings.wifi_backend }
+    let iface = ctx.args.text("iface")
+    (backend, if iface is .Some { iface } else { ctx.settings.wifi_iface.clone() })
+}
+
+pub fn run_wifi_transfer(ctx: Ctx) needs { CommandServices } fails { Failure, pocket.Error } {
+    let ui = ctx.ui
+    let store = ctx.store()
+    let since = since_from_flags(ctx)?
+    let result: Vec<(str, Json)> = []
+    let complete = true
+    let link_lost = false
+    let access_point_was_up = false
+    {
+        let turn = ctx.take_turn("wifi-transfer")?
+        defer turn.end()
+        let device = ctx.connect()?
+        defer device.close()
+        let firmware = device.wifi_preflight(ctx.args.flag("force"))?
+        if firmware.support() != .Full { ui.note("Firmware $firmware is untested; restarting the access point for every file.") }
+        result.push(("firmware", Json.text(firmware.version)))
+        let jobs = wifi_jobs(ctx, mut device)?
+        if jobs.len() > 0 {
+            access_point_was_up = true
+            let batch = transfer_over_wifi(ctx, mut device, pocket.WifiOptions.for_firmware(firmware), jobs)?
+            complete = batch.is_complete()
+            link_lost = batch.link_lost
+            result.push(("downloads", report_batch(ui, store, batch, jobs.len())))
+        }
+    }
+    if ctx.args.flag("delete_after") {
+        if link_lost { ui.warn("not deleting anything from the device: the Bluetooth link was lost. Run `pocket delete --downloaded` once it connects again.") } else {
+            if access_point_was_up { pocket.pause(LEAVE_ACCESS_POINT_WAIT) }
+            let deleted = delete_downloaded(ctx, store, since, true)?
+            complete = complete && deleted.complete
+            result.push(("deleted", deleted.json.clone()))
+        }
+    }
+    ui.emit(Json.object(result))
+    if !complete { fail .Reported }
+}
+
+/// What to transfer, worked out over the Bluetooth connection.
+priv fn wifi_jobs(ctx: Ctx, mut device: pocket.Pocket) -> Vec<pocket.WifiJob> needs { CommandServices } fails { Failure, pocket.Error } {
+    let ui = ctx.ui
+    let store = ctx.store()
+    let selection = selection_from_flags(ctx)?
+    if ctx.args.text("date") is .None {
+        let plan = pocket.plan_downloads(store, device.recordings()?, selection)
+        let _ = report_plan(ui, plan, selection)
+        return [pocket.WifiJob { recording: r.clone(), path: store.path_for(r.id) } for r in plan.todo]
+    }
+    let recording = recording_from_flags(ctx)?
+    let listing = device.list(recording.id.date)?
+    let listed = false
+    for r in listing.recordings {
+        if r.id == recording.id {
+            recording = r.clone()
+            listed = true
+        }
+    }
+    if !listed && listing.complete { fail failure("${recording.id} is not on the device") }
+    let path = if ctx.args.text("output") is .Some(output) { ctx.vars.expand(output) } else { store.path_for(recording.id) }
+    if !selection.overwrite && !pocket.is_download_needed(path) {
+        ui.line("$path already exists (--overwrite downloads it again).")
+        return []
+    }
+    [pocket.WifiJob { recording, path }]
+}
+
+/// Downloads `jobs` over the device's access point, always putting this machine's WiFi back.
+priv fn transfer_over_wifi(ctx: Ctx, mut device: pocket.Pocket, move options: pocket.WifiOptions, jobs: Vec<pocket.WifiJob>) -> Batch needs { CommandServices } fails { Failure, pocket.Error } {
+    let ui = ctx.ui
+    ui.line("Over WiFi: this machine's WiFi switches to the device's network until done.")
+    let hooks = Hooks.start(ctx.args.text("exec"), ui)
+    let view = TransferView { ui, bar: Progress.of(ui) }
+    Interrupts.set_stopping(.WhenDone)
+    let session = pocket.WifiSession.new(move options)
+    let outcome: Result<pocket.WifiReport, Failure> = try {
+        session.begin(mut device, { event => view.on_session(event) }, { => Interrupts.pending() })?
+        let report = pocket.download_each_over_wifi(mut session, mut device, jobs, { event => {
+            hooks.keep_going()
+            if view.on(event) is .Some((recording, saved)) { hooks.submit(recording, saved) }
+        } }, { => Interrupts.pending() })
+        if report.stopped { .Err(.Interrupted) } else { .Ok(move report) }
+    } catch {
+        pocket.WifiStopped { .. } => .Err(.Interrupted)
+        e => .Err(failure_of(e))
+    }
+    view.bar.clear()
+    session.close(mut device) catch { e => ui.error("could not put this machine's WiFi back: $e. Switch back to your usual network by hand.") }
+    let _ = hooks.finish()
+    match move outcome {
+        .Ok(report) => {
+            let pocket.WifiReport { saved, failed, not_attempted, link_lost, .. } = move report
+            Batch { report: pocket.SyncReport { saved: move saved, failed: move failed }, not_attempted: move not_attempted, link_lost }
+        }
+        .Err(why) => {
+            if why is .Interrupted { ui.warn("interrupted. If this machine is still on the device's network, switch back to your usual one.") }
+            fail why.clone()
+        }
+    }
+}
+
+/// Shows a transfer as it goes.
+priv struct TransferView { priv ui: Ui, priv bar: Progress, priv current: Option<pocket.Recording> = .None }
+
+/// Shows `event`; answers a recording just saved.
+priv fn TransferView.on(mut v: TransferView, event: pocket.WifiBatchEvent) -> Option<(pocket.Recording, pocket.Saved)> needs { std.sys.Stdio, std.sys.Clock } {
+    let ui = v.ui
+    match event {
+        .Started { index, total, recording } => {
+            ui.line("  [$index/$total] ${recording.id}")
+            v.bar.start("${recording.id}")
+            v.current = .Some(recording.clone())
+        }
+        .Session { event: progress } => v.on_session(progress)
+        .Saved { saved, rate, marker_ok: _ } => {
+            v.bar.clear()
+            ui.success("    Saved ${pocket.group_thousands(saved.sidecar.size)} bytes to ${saved.path} (${pocket.group_thousands((rate / 1024.0).to_u64())} KB/s)")
+            if v.current is .Some(recording) { return .Some((recording.clone(), saved.clone())) }
+        }
+        .Failed { recording: _, error } => {
+            v.bar.clear()
+            ui.error("    Failed: $error")
+        }
+    }
+    .None
+}
+
+priv fn TransferView.on_session(mut v: TransferView, event: pocket.WifiEvent) needs { std.sys.Stdio, std.sys.Clock } {
+    let ui = v.ui
+    match event {
+        .Joining { ssid } => ui.note("Joining $ssid...")
+        .Joined { ssid } => ui.note("On $ssid.")
+        .AccessPointRetry => ui.note("The access point did not come up; restarting it...")
+        .Restarting => ui.note("Restarting the access point for the next files...")
+        .Retrying { reason } => {
+            v.bar.clear()
+            ui.warn("$reason; trying again on a fresh access point")
+        }
+        .Progress { progress } => v.bar.update(progress.received, progress.total)
+        .MissingEnd => ui.warn("the end marker was missing; the file has the full size the device reported")
+    }
+}
+
+pub fn run_wifi_discover(ctx: Ctx) needs { CommandServices } fails { Failure } {
+    let first = std.num.max<u64>(ctx.args.whole("start_port") ?? 1, 1)
+    let last = ctx.args.whole("end_port") ?? 65535
+    if first > last { fail failure("--start-port ($first) is above --end-port ($last)") }
+    let host = std.sys.Ipv4Addr.parse(ctx.args.text("host") ?? "") catch { _ => fail failure("--host is not an IPv4 address") }
+    let ui = ctx.ui
+    let place = pocket.on_subnet(host)
+    if !ctx.args.flag("force") && !may_sweep(ui, host, place) { return }
+
+    ui.line(ui.paint("Sweeping $host (${pocket.group_thousands(last - first + 1)} ports)...", .Bold))
+    Interrupts.set_stopping(.Soon)
+    let options = pocket.ScanOptions { first: first.to_u16(), last: last.to_u16() }
+    let scan = pocket.scan_ports(host, options, { port => ui.note("  open: $port") }, { => Interrupts.pending() }) catch { pocket.WifiStopped { .. } => fail .Interrupted }
+    report_sweep(ui, scan, local_address(place))
+    if !scan.reliable && scan.open.len() == 0 { fail .Reported }
+}
+
+priv fn local_address(place: pocket.SubnetCheck) -> Option<std.sys.Ipv4Addr> { match place { .NoRoute => .None, .Outside { address } | .On { address } => .Some(address) } }
+
+/// Whether a sweep makes sense from where this machine is; says why if not.
+priv fn may_sweep(ui: Ui, host: std.sys.Ipv4Addr, place: pocket.SubnetCheck) -> bool needs { std.sys.Stdio } {
+    match place {
+        .On { .. } => return true
+        .NoRoute => ui.warn("no route to $host. Join the device's WiFi network first (or pass --force).")
+        .Outside { address } => ui.warn("this machine ($address) is not on $host's network, so something else may answer for it. Join the device's WiFi network first (or pass --force).")
+    }
+    ui.emit(Json.object([("host", Json.text("$host")), ("swept", Json.bool(false))]))
+    false
+}
+
+pub fn report_sweep(ui: Ui, scan: pocket.PortScan, local: Option<std.sys.Ipv4Addr>) needs { std.sys.Stdio } {
+    let host = scan.host
+    if scan.open.len() > 0 {
+        ui.line(ui.paint("\n${scan.open.len()} open port(s) on $host: ${std.text.join(["$port" for port in scan.open], ", ")}", .Green))
+        if scan.open.contains(pocket.TRANSFER_PORT) { ui.line("${pocket.TRANSFER_PORT} is the transfer socket known from firmware 1.7 and 1.8.") }
+        ui.line("On firmware other than 1.7 and 1.8, please report what you found to pocket-libre: https://github.com/shahcolate/pocket-libre/issues")
+    } else if !scan.reliable {
+        ui.error("sweep incomplete; do not report this as a result. ${scan.error.clone() ?? ""} The sweep ran out of file descriptors, so ports may show as closed when they are not. Raise the limit (ulimit -n 4096) and try again.")
+    } else {
+        ui.line("\nNothing listening on $host: swept ${pocket.group_thousands(scan.scanned)} ports${if local is .Some(address) { " from $address" } else { "" }}.")
+        ui.line("On firmware 1.7 and 1.8, ${pocket.TRANSFER_PORT} listens only while the access point is up and has transfer connections left (one per session on 1.7, two on 1.8).")
+    }
+    ui.emit(Json.object([
+        ("host", Json.text("$host"))
+        ("swept", Json.bool(true))
+        ("open", Json.list([Json.number(port.to_u64()) for port in scan.open]))
+        ("scanned", Json.number(scan.scanned))
+        ("reliable", Json.bool(scan.reliable))
+        ("error", Json.text_or_null(scan.error))
+    ]))
+}

@@ -1,0 +1,167 @@
+/// `wifi-transfer` and `wifi-discover`.
+namespace pocket_cli
+
+/// Long enough that the transfer is still going when the app switches it to WiFi, as on the real
+/// device, whose Bluetooth is much slower than the simulator's.
+priv fn long_recordings() -> pocket.SimSetup { pocket.SimSetup { recordings: [pocket.sim_file(DATE, NAME, 20), pocket.sim_file(LATER_DATE, LATER, 15)] } }
+
+priv fn last_host_call() -> str needs { pocket.SimDevice } {
+    let calls = pocket.SimDevice.host_calls()
+    if calls.is_empty() { "" } else { calls[calls.len() - 1].clone() }
+}
+
+test "transfers everything and puts the WiFi back" {
+    provide { TestMachine, pocket.Radio.Sim(long_recordings()), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        let run = home.run(["wifi-transfer"])
+        assert run.code == 0 && run.out.contains("2 downloaded, 0 failed")
+        let saved: Vec<(str, str)> = [(DATE.clone(), NAME.clone()), (LATER_DATE.clone(), LATER.clone())]
+        for (date, name) in saved {
+            let path = home.recording_path(date, name)
+            assert file_bytes(path) == recorded(name)
+            let sidecar = pocket.read_sidecar(path).get()?
+            assert sidecar.verified && sidecar.transport == .Wifi
+        }
+        assert pocket.SimDevice.host_calls()[0] == "setup" && last_host_call() == "restore"
+
+        let calls = pocket.SimDevice.host_calls().len()
+        let again = home.run(["wifi-transfer", "--overwrite"])
+        assert again.code == 0 && again.out.contains("2 downloaded, 0 failed")
+        assert pocket.SimDevice.host_calls()[calls] == "setup" && last_host_call() == "restore"
+    }
+}
+
+priv fn chosen(home: Home, args: Vec<str>) -> WifiBackend needs { TestServices } fails { Failure } {
+    let started = prepare(args, home.vars, Ui { json: false, color: false, progress: false })
+    match move started { .Finished { .. } => .Auto, .Ready { ctx } => wifi_choice(ctx)?.0 }
+}
+
+test "the backend comes from the flag or the config" {
+    provide { TestMachine, pocket.Radio.Sim(empty_device()), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        assert chosen(home, ["wifi-transfer"])? == .Auto
+        home.write_config("${home.config()}\n[wifi]\nbackend = \"manual\"\n")?
+        assert chosen(home, ["wifi-transfer"])? == .Manual
+        assert chosen(home, ["wifi-transfer", "--wifi", "networkmanager"])? == .NetworkManager
+    }
+}
+
+test "one recording to a file, which is then left alone" {
+    provide { TestMachine, pocket.Radio.Sim(long_recordings()), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        let args: Vec<str> = ["wifi-transfer", "--date", DATE, "--timestamp", NAME, "-o", "/one.mp3"]
+        assert home.run(args).code == 0
+        assert file_bytes("/one.mp3") == recorded(NAME) && home.saved_files().is_empty()
+
+        let calls = pocket.SimDevice.host_calls().len()
+        std.sys.Fs.write("/one.mp3", std.bytes.of_str("mine"))?
+        let run = home.run(args)
+        assert run.code == 0 && run.text().contains("already exists (--overwrite downloads it again)")
+        assert std.sys.Fs.read_text("/one.mp3")? == "mine" && pocket.SimDevice.host_calls().len() == calls
+    }
+}
+
+test "with nothing to do the WiFi is never touched" {
+    provide { TestMachine, pocket.Radio.Sim(empty_device()), pocket.Gatt.Sim } {
+        let run = paired_home("/home/me")?.run(["wifi-transfer"])
+        assert run.code == 0 && run.out.contains("No recordings on the device.") && pocket.SimDevice.host_calls().is_empty()
+    }
+    provide { TestMachine, pocket.Radio.Sim(long_recordings()), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        assert home.run(["wifi-transfer", "--since", "2027-01-01"]).out.contains("No recordings from 2027-01-01 on (2 on the device).")
+        assert home.run(["download-all"]).code == 0
+        assert home.run(["wifi-transfer"]).out.contains("all already downloaded")
+        let started = std.sys.Clock.now()
+        let run = home.run(["wifi-transfer", "--delete-after", "--json"])
+        assert run.code == 0 && values_of(run.out, "deleted")[1] == "2" && std.sys.Clock.now() - started < 3 * pocket.SECOND
+        assert pocket.SimDevice.host_calls().is_empty() && pocket.SimDevice.recording_ids().is_empty()
+    }
+}
+
+test "untested firmware and a low battery stop it before anything changes" {
+    provide { TestMachine, pocket.Radio.Sim(pocket.SimSetup { firmware: "1.3.0", ..long_recordings() }), pocket.Gatt.Sim } {
+        let run = paired_home("/home/me")?.run(["wifi-transfer"])
+        assert run.code == 1 && run.err.contains("firmware 1.3.0") && pocket.SimDevice.host_calls().is_empty()
+    }
+    provide { TestMachine, pocket.Radio.Sim(pocket.SimSetup { battery: 5, ..long_recordings() }), pocket.Gatt.Sim } {
+        let run = paired_home("/home/me")?.run(["wifi-transfer"])
+        assert run.code == 1 && run.err.contains("battery is at 5%") && pocket.SimDevice.host_calls().is_empty()
+    }
+}
+
+test "Ctrl-C during a transfer still puts the WiFi back" {
+    provide { TestMachine, pocket.Radio.Sim(long_recordings()), pocket.Gatt.Sim } {
+        let run = paired_home("/home/me")?.run_stopped_after(3 * pocket.SECOND, ["wifi-transfer"])
+        assert run.code == 130 && run.err.contains("interrupted")
+        assert pocket.SimDevice.host_calls().contains("setup") && last_host_call() == "restore"
+    }
+}
+
+test "--delete-after clears the batch, and is for a batch only" {
+    provide { TestMachine, pocket.Radio.Sim(long_recordings()), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        assert home.run(["wifi-transfer", "--delete-after", "--date", DATE, "--timestamp", NAME]).code == 2
+        assert home.run(["wifi-transfer", "-o", "x.mp3"]).code == 2
+        let run = home.run(["wifi-transfer", "--delete-after", "--json"])
+        assert run.code == 0 && values_of(run.out, "deleted")[1] == "2" && pocket.SimDevice.recording_ids().is_empty()
+    }
+}
+
+test "a lost link stops the batch, still summarises, and deletes nothing" {
+    provide { TestMachine, pocket.Radio.Sim(pocket.SimSetup { recordings: [pocket.sim_file(DATE, NAME, 20), pocket.sim_file(DATE, OTHER, 20), pocket.sim_file(LATER_DATE, LATER, 15)] }), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        Bench.plan(.OnceThereIs { path: home.recording_path(DATE, NAME) }, .DropLink)
+        let run = home.run(["wifi-transfer", "--delete-after"])
+        assert run.code == 1 && run.out.contains("1 downloaded") && run.err.contains("were not attempted") && run.err.contains("not deleting anything from the device")
+        assert pocket.SimDevice.recording_ids().len() == 3 && home.saved_files() == ["$DATE/$NAME.mp3", "$DATE/$NAME.mp3.json"]
+        assert last_host_call() == "restore"
+    }
+}
+
+test "already downloaded recordings are counted in one line" {
+    provide { TestMachine, pocket.Radio.Sim(long_recordings()), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        assert home.run(["download", "--date", DATE, "--timestamp", NAME]).code == 0
+        let run = home.run(["wifi-transfer"])
+        assert run.out.contains("1 recording(s) to download (1 already downloaded)") && !run.text().contains(NAME)
+    }
+}
+
+test "discover does not sweep off the device's network unless forced" {
+    provide { TestMachine, pocket.Radio.Sim(empty_device()), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        assert home.run(["wifi-discover", "--start-port", "10", "--end-port", "5", "--force"]).code == 1
+        Bench.set_address(.Some(std.sys.Ipv4Addr.from_octets([192, 168, 1, 20])))
+        let outside = home.run(["wifi-discover", "--json"])
+        assert outside.code == 0 && values_of(outside.out, "swept") == ["false"] && outside.err.contains("not on 192.168.200.1's network")
+        Bench.set_address(.None)
+        let nowhere = home.run(["wifi-discover"])
+        assert nowhere.code == 0 && nowhere.err.contains("no route")
+    }
+}
+
+/// `wifi-discover` of one port of this machine's loopback address.
+priv fn discover(home: Home, port: u16, more: Vec<str>) -> Run needs { TestServices } {
+    let args: Vec<str> = ["wifi-discover", "--host", "127.0.0.1", "--start-port", "$port", "--end-port", "$port"]
+    for a in more { args.push(a.clone()) }
+    home.run(args)
+}
+
+test "discover finds a listening port, and reports an empty sweep without claiming failure" {
+    provide { TestMachine, pocket.Radio.Sim(empty_device()), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        let port = std.sys.Net.local_port(listener) catch { _ => 0 }
+        Bench.set_address(.Some(std.sys.Ipv4Addr.LOCALHOST))
+        let open = discover(home, port, ["--json"])
+        Bench.set_address(.Some(std.sys.Ipv4Addr.from_octets([192, 168, 1, 20])))
+        let forced = discover(home, port, ["--force", "--json"])
+        std.sys.Net.close_quiet(move listener)
+        for run in [open, forced] { assert run.code == 0 && run.out.contains("\"open\": [\n    $port\n  ]") && values_of(run.out, "swept") == ["true"] && values_of(run.out, "reliable") == ["true"] }
+
+        Bench.set_address(.Some(std.sys.Ipv4Addr.LOCALHOST))
+        assert discover(home, port, []).out.contains("Nothing listening on 127.0.0.1: swept 1 ports from 127.0.0.1.")
+        let closed = discover(home, port, ["--json"])
+        assert closed.code == 0 && closed.out.contains("\"open\": []") && values_of(closed.out, "reliable") == ["true"]
+    }
+}

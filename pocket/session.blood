@@ -1,0 +1,494 @@
+/// A connection to a Pocket: [[Connection]] until a session key is accepted, [[Pocket]] after.
+/// Both are linear, so a session that is not closed does not compile.
+///
+/// Every reply received is kept, in order, with its arrival time. A command records a mark
+/// before it is sent and then looks only at what arrived after it, so replies that come on
+/// their own schedule (`WIFIS` changes, `MCU&OFF`) can be waited for, and a late answer to an
+/// earlier command is never taken for the answer to a new one.
+///
+/// A session takes events in only while it waits for something. Until then they queue in the
+/// radio, stamped with when they arrived.
+namespace pocket
+
+/// How long to wait for what, in nanoseconds. The defaults follow upstream's observed timings.
+@derive(Copy)
+pub struct Timing {
+    /// Finding the device and connecting.
+    pub connect: u64 = 20_000_000_000
+    /// A reply to a simple query.
+    pub reply: u64 = 5_000_000_000
+    /// After the last entry of a listing that has not sent its end yet, how long to wait for
+    /// more.
+    pub listing_quiet: u64 = 1_500_000_000
+    /// A whole listing, at most.
+    pub listing: u64 = 10_000_000_000
+    /// Before asking for an incomplete listing again, so late replies to the first ask arrive
+    /// before the second one starts.
+    pub listing_retry_pause: u64 = 1_000_000_000
+    /// Between the listings of several dates, not to overwhelm the device.
+    pub between_dates: u64 = 200_000_000
+    /// With no audio arriving for this long, a Bluetooth transfer has stalled.
+    pub transfer_stall: u64 = 25_000_000_000
+    /// After `MCU&OFF`, how long notifications still in flight may take.
+    pub transfer_end_grace: u64 = 1_000_000_000
+}
+
+/// A message and when it arrived.
+pub struct Received { pub at: u64, pub message: Message }
+
+/// The messages of a connection. A connection can last for weeks, so only the latest are kept;
+/// a mark counts every message there has been, and 0 is before the first of them.
+pub struct MessageLog { priv forgotten: u64 = 0, priv kept: std.VecDeque<Received> = std.VecDeque.new() }
+
+/// Far more than a listing of a full device, the longest thing read in one go.
+pub const LOG_LIMIT: u64 = 16_384
+
+pub fn MessageLog.push(mut l: MessageLog, move received: Received) {
+    if l.kept.len() == LOG_LIMIT {
+        let _ = l.kept.pop_front()
+        l.forgotten += 1
+    }
+    l.kept.push_back(move received)
+}
+
+/// The mark after everything so far.
+pub fn MessageLog.end(l: MessageLog) -> u64 { l.forgotten + l.kept.len() }
+
+/// `mark`, or the mark of the oldest message kept if that is later.
+pub fn MessageLog.oldest_from(l: MessageLog, mark: u64) -> u64 { std.num.max<u64>(mark, l.forgotten) }
+
+/// The message at `mark`, which [[MessageLog.oldest_from]] made sure is still kept.
+pub fn MessageLog.at(l: MessageLog, mark: u64) -> Option<view Received> from { l } { l.kept.get(mark - l.forgotten) }
+
+/// What a connection has received.
+pub struct Mailbox {
+    pub log: MessageLog = MessageLog {}
+    pub audio: AudioSink = .Off
+    /// The download in progress, while `audio` is `Collect`.
+    pub collector: Collector = Collector {}
+    /// Audio that no download takes: a recording, streamed live as it is made.
+    priv live: std.VecDeque<Vec<u8>> = std.VecDeque.new()
+    priv live_missed: u64 = 0
+    /// Someone wants the live audio, so stay subscribed after a download.
+    pub listening: bool = false
+    /// What the device was last known to be doing, from its events and `STE` answers.
+    pub recording: Option<DeviceState> = .None
+    pub disconnected: bool = false
+}
+
+/// Live audio packets buffered for a slow listener: about two minutes.
+priv const LIVE_BUFFER: u64 = 4096
+
+/// What [[Pocket.try_live]] gives: a notification's bytes, or how many notifications were
+/// dropped because they were not read in time.
+@derive(Eq, Show)
+pub enum LivePacket { Audio { bytes: Vec<u8> }, Missed { packets: u64 } }
+
+priv fn Mailbox.track(mut m: Mailbox, message: Message) {
+    let state: DeviceState = match message {
+        .RecordingStarted { .. } | .RecordingResumed | .RecordingInProgress { .. } => .Recording
+        .RecordingPaused => .Paused
+        .RecordingStopped => .Idle
+        .State { code } => DeviceState.from_code(code)
+        _ => return
+    }
+    m.recording = .Some(state)
+}
+
+pub fn Mailbox.deliver(mut m: Mailbox, move arrival: Arrival) needs { std.Log } {
+    let Arrival { at, event } = move arrival
+    match move event {
+        .Reply { text } => {
+            for part in split_messages(text) {
+                let message = Message.parse(part)
+                if message is .WifiCredentials { ssid, .. } { std.Log.trace("received WiFi credentials for $ssid") }
+                else { std.Log.trace("received $part") }
+                m.track(message)
+                if message is .TransferSize { .. } && m.audio == .Collect { m.collector.size_announced() }
+                m.log.push(Received { at, message: move message })
+            }
+        }
+        .Audio { bytes } => {
+            // After `MCU&STO`, audio is a download, if another client of the agent's connection
+            // runs one; a recording's audio is all here by then. Paused still streams: audio
+            // resumes before `MCU&RESU`.
+            match m.audio {
+                .Off => {
+                    if m.listening && m.recording != .Some(DeviceState.Idle) {
+                        if m.live.len() == LIVE_BUFFER {
+                            let _ = m.live.pop_front()
+                            m.live_missed += 1
+                        }
+                        m.live.push_back(move bytes)
+                    }
+                }
+                .Discard => {}
+                .Collect => m.collector.feed(bytes)
+            }
+        }
+        .Disconnected => {
+            std.Log.debug("the device disconnected")
+            m.disconnected = true
+        }
+    }
+}
+
+/// The next live packet that has already arrived.
+pub fn Mailbox.take_live(mut m: Mailbox) -> Option<LivePacket> {
+    if m.live_missed > 0 {
+        let packets = m.live_missed
+        m.live_missed = 0
+        return .Some(.Missed { packets })
+    }
+    match m.live.pop_front() { .Some(bytes) => .Some(.Audio { bytes: move bytes }), .None => .None }
+}
+
+/// The parts [[Connection]] and [[Pocket]] share.
+pub struct Core {
+    pub link: LinkId
+    pub mail: Mailbox = Mailbox {}
+    pub timing: Timing
+    priv closed: bool = false
+}
+
+pub bundle SessionServices = { Radio, std.sys.Clock, std.Log }
+
+/// Takes in the next thing the device sent, waiting for it until `deadline`. False when nothing
+/// came.
+pub fn Core.pump(mut c: Core, deadline: u64) -> bool needs { Radio, std.Log } {
+    if c.mail.disconnected || c.closed { return false }
+    match Radio.next_event(c.link, deadline) {
+        .Some(arrival) => {
+            c.mail.deliver(move arrival)
+            true
+        }
+        .None => false
+    }
+}
+
+/// Takes in everything that has already arrived.
+pub fn Core.catch_up(mut c: Core) needs { Radio, std.Log } { while c.pump(0) {} }
+
+pub fn Core.is_connected(c: Core) -> bool { !c.mail.disconnected && !c.closed }
+
+/// Sends a command without waiting for anything. Returns the mark before it.
+pub fn Core.send(mut c: Core, command: Command) -> u64 needs { Radio, std.Log } fails { Error } {
+    c.catch_up()
+    if !c.is_connected() { fail .Disconnected }
+    // An agent answers a session key itself, whoever has the device.
+    if !(command is .Key { .. }) {
+        Radio.take_turn(c.link)?
+        c.catch_up()
+        if !c.is_connected() { fail .Disconnected }
+    }
+    let mark = c.mail.log.end()
+    std.Log.debug("send $command")
+    Radio.write_command(c.link, command.encode())?
+    mark
+}
+
+/// The first message after `mark` that `select` picks, or `None` on timeout or disconnect.
+pub fn Core.wait_for<T>(mut c: Core, mark: u64, timeout: u64, select: Message -> Option<T>) -> Option<T> needs { Radio, std.sys.Clock, std.Log } {
+    let deadline = std.sys.Clock.now() + timeout
+    let position = mark
+    while true {
+        position = c.mail.log.oldest_from(position)
+        while position < c.mail.log.end() {
+            let picked: Option<T> = match c.mail.log.at(position) { .Some(received) => select(received.message), .None => .None }
+            position += 1
+            if picked is .Some(_) { return move picked }
+        }
+        if !c.pump(deadline) && position >= c.mail.log.end() { return .None }
+    }
+    .None
+}
+
+/// Sends `command` and waits for the reply `select` picks.
+pub fn Core.request<T>(mut c: Core, command: Command, timeout: u64, select: Message -> Option<T>) -> Option<T> needs { Radio, std.sys.Clock, std.Log } fails { Error } {
+    let mark = c.send(command)?
+    c.wait_for(mark, timeout, select)
+}
+
+/// Like [[Core.request]], but no answer is an error.
+pub fn Core.query<T>(mut c: Core, command: Command, select: Message -> Option<T>) -> T needs { Radio, std.sys.Clock, std.Log } fails { Error } {
+    let timeout = c.timing.reply
+    match c.request(command, timeout, select)? {
+        .Some(value) => value
+        .None => if c.is_connected() { fail .NoReply { command: "$command" } } else { fail .Disconnected }
+    }
+}
+
+/// Sends `command` and feeds what follows to `step` until it reports `Done`, nothing relevant
+/// has arrived for `quiet` (once something has), or `limit` has passed. Returns whether it was
+/// done.
+priv fn Core.collect(mut c: Core, command: Command, quiet: u64, limit: u64, step: Message -> Step) -> bool needs { Radio, std.sys.Clock, std.Log } fails { Error } {
+    let position = c.send(command)?
+    let last = std.sys.Clock.now() + limit
+    let deadline = last
+    while true {
+        position = c.mail.log.oldest_from(position)
+        while position < c.mail.log.end() {
+            if c.mail.log.at(position) is .Some(received) {
+                match step(received.message) {
+                    .Ignore => {}
+                    .Progress => deadline = std.num.min<u64>(received.at + quiet, last)
+                    .Done => return true
+                }
+            }
+            position += 1
+        }
+        if !c.is_connected() { fail .Disconnected }
+        if !c.pump(deadline) { return false }
+    }
+    false
+}
+
+priv fn Core.close(mut c: Core) needs { Radio, std.Log } {
+    if c.closed { return }
+    c.closed = true
+    Radio.disconnect(c.link) catch { e => std.Log.debug("disconnecting failed: $e") }
+}
+
+/// The answer to a session key.
+pub enum LoginOutcome {
+    /// `MCU&SK&OK`: the session is authenticated.
+    Accepted { pocket: Pocket }
+    /// `MCU&SK&ERR`: the device has another key, and drops the connection.
+    Rejected
+    /// No answer in time, which is not a refusal: a reset device may have taken the key.
+    NoAnswer { connection: Connection }
+}
+
+/// A connected Pocket that has not accepted a session key yet.
+pub linear struct Connection { priv core: Core }
+
+/// Connects to the device at `address`.
+pub fn Connection.open(address: str, timing: Timing = Timing {}) -> Connection needs { Radio } fails { Error } {
+    Connection { core: Core { link: Radio.connect(address, timing.connect)?, timing } }
+}
+
+/// Sends the session key (`APP&SK&<key>`) and reports what the device made of it.
+///
+/// After a hardware reset the device takes the first key it is sent; this is how pairing works.
+/// It then drops the connection about a second later.
+pub fn Connection.login(move c: Connection, key: SessionKey) -> LoginOutcome needs { Radio, std.sys.Clock, std.Log } fails { Error } {
+    let Connection { core } = move c
+    let timeout = core.timing.reply
+    let answer = try {
+        core.request<bool>(.Key { key: key.clone() }, timeout, { m => if m is .KeyAccepted { .Some(true) } else if m is .KeyRejected { .Some(false) } else { .None } })?
+    } catch {
+        e => {
+            core.close()
+            fail e
+        }
+    }
+    match answer {
+        .Some(true) => .Accepted { pocket: Pocket { core: move core } }
+        .Some(false) => {
+            core.close()
+            .Rejected
+        }
+        .None => {
+            if !core.is_connected() {
+                core.close()
+                fail .Disconnected
+            }
+            .NoAnswer { connection: Connection { core: move core } }
+        }
+    }
+}
+
+/// Authenticates with `key`; a refusal or no answer is an error.
+pub fn Connection.authenticate(move c: Connection, key: SessionKey) -> Pocket needs { Radio, std.sys.Clock, std.Log } fails { Error } {
+    match move c.login(key)? {
+        .Accepted { pocket } => move pocket
+        .Rejected => fail .KeyRejected
+        .NoAnswer { connection } => {
+            connection.close()
+            fail .NoReply { command: "APP&SK&****" }
+        }
+    }
+}
+
+pub fn Connection.close(move c: Connection) needs { Radio, std.Log } {
+    let Connection { core } = move c
+    core.close()
+}
+
+/// Everything the device reports about itself; a field is `None` when it did not answer.
+@derive(Eq)
+pub struct DeviceStatus {
+    pub battery: Option<u8>
+    pub firmware: Option<Firmware>
+    pub storage: Option<Storage>
+    pub state: Option<DeviceState>
+}
+
+/// What became of a deletion.
+@derive(Copy, Eq, Show)
+pub enum DeleteOutcome {
+    /// A complete listing of its date no longer has it.
+    Deleted
+    /// A complete listing of its date still has it.
+    StillListed
+    /// No complete listing came back, so it is unknown. `APP&D` is answered by a bare `MCU&D`
+    /// without a status, so the listing is the only confirmation.
+    Unconfirmed
+}
+
+/// An authenticated session with a Pocket.
+pub linear struct Pocket { pub core: Core }
+
+/// Connects to `address` and authenticates with `key`.
+pub fn Pocket.connect(address: str, key: SessionKey, timing: Timing = Timing {}) -> Pocket needs { Radio, std.sys.Clock, std.Log } fails { Error } {
+    let connection = Connection.open(address, timing)?
+    Connection.authenticate(move connection, key)?
+}
+
+/// True until the connection drops.
+pub fn Pocket.is_connected(mut p: Pocket) -> bool needs { Radio, std.Log } {
+    p.core.catch_up()
+    p.core.is_connected()
+}
+
+pub fn Pocket.close(move p: Pocket) needs { Radio, std.Log } {
+    let Pocket { core } = move p
+    core.close()
+}
+
+/// The position after everything received so far, to read events from.
+pub fn Pocket.mark(mut p: Pocket) -> u64 needs { Radio, std.Log } {
+    p.core.catch_up()
+    p.core.mail.log.end()
+}
+
+/// Battery percentage.
+pub fn Pocket.battery(mut p: Pocket) -> u8 needs { Radio, std.sys.Clock, std.Log } fails { Error } {
+    p.core.query<u8>(.Battery, { m => if m is .Battery { percent } { .Some(percent) } else { .None } })?
+}
+
+pub fn Pocket.firmware(mut p: Pocket) -> Firmware needs { Radio, std.sys.Clock, std.Log } fails { Error } {
+    p.core.query<Firmware>(.Firmware, { m => if m is .Firmware { version } { .Some(Firmware.new(version)) } else { .None } })?
+}
+
+/// The WiFi module's firmware version, e.g. `V9`.
+pub fn Pocket.wifi_firmware(mut p: Pocket) -> str needs { Radio, std.sys.Clock, std.Log } fails { Error } {
+    p.core.query<str>(.WifiFirmware, { m => if m is .WifiFirmware { version } { .Some(version.clone()) } else { .None } })?
+}
+
+pub fn Pocket.storage(mut p: Pocket) -> Storage needs { Radio, std.sys.Clock, std.Log } fails { Error } {
+    p.core.query<Storage>(.Space, { m => if m is .Space { free_mb, total_mb } { .Some(Storage { free_mb, total_mb }) } else { .None } })?
+}
+
+/// What the device is doing.
+pub fn Pocket.state(mut p: Pocket) -> DeviceState needs { Radio, std.sys.Clock, std.Log } fails { Error } {
+    p.core.query<DeviceState>(.State, { m => if m is .State { code } { .Some(DeviceState.from_code(code)) } else { .None } })?
+}
+
+/// The device's MAC address, as 12 hex digits.
+pub fn Pocket.mac(mut p: Pocket) -> str needs { Radio, std.sys.Clock, std.Log } fails { Error } {
+    p.core.query<str>(.Mac, { m => if m is .Mac { address } { .Some(address.clone()) } else { .None } })?
+}
+
+/// Battery, firmware, storage and state, asking each in turn. A query the device does not answer
+/// leaves its field `None`; a lost connection is an error.
+pub fn Pocket.status(mut p: Pocket) -> DeviceStatus needs { Radio, std.sys.Clock, std.Log } fails { Error } {
+    let battery: Option<u8> = try { .Some(p.battery()?) } catch { Error.NoReply { .. } => .None, _ => ? }
+    let firmware: Option<Firmware> = try { .Some(p.firmware()?) } catch { Error.NoReply { .. } => .None, _ => ? }
+    let storage: Option<Storage> = try { .Some(p.storage()?) } catch { Error.NoReply { .. } => .None, _ => ? }
+    let state: Option<DeviceState> = try { .Some(p.state()?) } catch { Error.NoReply { .. } => .None, _ => ? }
+    DeviceStatus { battery, firmware, storage, state }
+}
+
+/// Sets the device clock to `at`, sent in UTC as the vendor app does. Recordings are named after
+/// this clock, so sending local time would leave names in whichever zone was set last.
+pub fn Pocket.set_time(mut p: Pocket, at: std.time.Timestamp) needs { Radio, std.sys.Clock, std.Log } fails { Error } {
+    let _ = p.core.query<bool>(.SetTime { at }, { m => if m is .TimeSet { .Some(true) } else { .None } })?
+}
+
+/// Whether the device exposes its storage as a USB drive; `None` if it did not say.
+pub fn Pocket.usb(mut p: Pocket) -> Option<bool> needs { Radio, std.sys.Clock, std.Log } fails { Error } { p.usb_reply(.GetUsb)? }
+
+/// Switches USB mass storage, returning the state the device then reports (`None` if its reply
+/// carried none; ask [[Pocket.usb]] then).
+pub fn Pocket.set_usb(mut p: Pocket, on: bool) -> Option<bool> needs { Radio, std.sys.Clock, std.Log } fails { Error } { p.usb_reply(.SetUsb { on })? }
+
+priv fn Pocket.usb_reply(mut p: Pocket, command: Command) -> Option<bool> needs { Radio, std.sys.Clock, std.Log } fails { Error } {
+    let timeout = p.core.timing.reply
+    p.core.request<bool>(command, timeout, { m => if m is .Usb { on } { .Some(on) } else { .None } })?
+}
+
+/// The dates that have recordings, and whether the answer was complete. Dates with unsafe names
+/// are left out.
+pub fn Pocket.list_dates(mut p: Pocket) -> (Vec<str>, bool) needs { Radio, std.sys.Clock, std.Log } fails { Error } {
+    let dates = DatesBuilder {}
+    let timing = p.core.timing
+    let complete = p.core.collect(.ListDates, timing.listing_quiet, timing.listing, { m => dates.accept(m) })?
+    (dates.dates, complete)
+}
+
+/// One answer to `LIST&<date>`, complete or not.
+pub fn Pocket.list(mut p: Pocket, date: str) -> Listing needs { Radio, std.sys.Clock, std.Log } fails { Error } {
+    let listing = ListingBuilder.new(date)
+    let timing = p.core.timing
+    let _ = p.core.collect(.List { date: date.clone() }, timing.listing_quiet, timing.listing, { m => listing.accept(m) })?
+    ListingBuilder.finish(move listing)
+}
+
+/// The recordings of `date` from a complete listing, asking up to `tries` times; `None` if no
+/// complete listing came back.
+pub fn Pocket.list_complete(mut p: Pocket, date: str, tries: u32) -> Option<Vec<Recording>> needs { Radio, std.sys.Clock, std.Log } fails { Error } {
+    for attempt in 0..tries {
+        // Let a late answer to the last ask arrive before the next one starts.
+        if attempt > 0 { pause(p.core.timing.listing_retry_pause) }
+        let Listing { recordings, complete, .. } = p.list(date)?
+        if complete { return .Some(move recordings) }
+        std.Log.debug("incomplete listing of $date, attempt $attempt")
+    }
+    .None
+}
+
+/// Every recording on the device, oldest first, whatever order the device lists them in.
+///
+/// A listing that stops short is asked for once more. If that does too, the fuller of the two
+/// counts, with a warning in the log.
+pub fn Pocket.recordings(mut p: Pocket) -> Vec<Recording> needs { Radio, std.sys.Clock, std.Log } fails { Error } {
+    let (dates, complete) = p.list_dates()?
+    if !complete {
+        pause(p.core.timing.listing_retry_pause)
+        let (again, finished) = p.list_dates()?
+        if !finished { std.Log.warn("the list of dates did not finish; recordings may be missing") }
+        if finished || again.len() > dates.len() { dates = move again }
+    }
+    let all: Vec<Recording> = []
+    for i in 0..dates.len() {
+        if i > 0 { pause(p.core.timing.between_dates) }
+        let listing = p.list(dates[i])?
+        if !listing.complete {
+            pause(p.core.timing.listing_retry_pause)
+            let again = p.list(dates[i])?
+            if !again.complete { std.Log.warn("the listing of ${dates[i]} did not finish; recordings may be missing") }
+            if again.complete || again.recordings.len() > listing.recordings.len() { listing = move again }
+        }
+        let Listing { recordings, .. } = move listing
+        all.append_move(move recordings)
+    }
+    sort_chronologically(mut all)
+    all
+}
+
+/// Deletes a recording, confirming it by listing its date again. Cannot be undone. Also gives the
+/// complete listing of the date it was checked against, for a caller deleting several on one
+/// date.
+pub fn Pocket.delete(mut p: Pocket, id: RecordingId) -> (DeleteOutcome, Option<Vec<Recording>>) needs { Radio, std.sys.Clock, std.Log } fails { Error } {
+    let timeout = p.core.timing.reply
+    let _ = p.core.request<bool>(.Delete { id: id.clone() }, timeout, { m => if m is .Deleted { .Some(true) } else { .None } })?
+    match p.list_complete(id.date, 2)? {
+        .None => (.Unconfirmed, .None)
+        .Some(remaining) => {
+            let still_listed = false
+            for r in remaining { if r.id == id { still_listed = true } }
+            (if still_listed { .StillListed } else { .Deleted }, .Some(move remaining))
+        }
+    }
+}

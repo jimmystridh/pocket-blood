@@ -1,0 +1,22 @@
+namespace pocket
+
+test "the status has the JSON of the Rust version" {
+    let status = AgentStatus {
+        link: .Connected { since: Moment { ns: 1_796_644_800_000_000_000 } },
+        device: .Some(DeviceInfo { seen_at: Moment { ns: 1_796_644_800_500_000_000 }, battery: .Some(80), mode: .Some(.Other { code: "MUS" }), state: .Some(.Unknown { code: 7 }) }),
+        work: .Downloading { index: 1, total: 2, name: "20261207120000", received: 5, size: .None },
+        on_device: .Some([OnDevice { recording: Recording { id: RecordingId.parse("2026-12-07", "20261207120000")?, duration_s: 3 }, downloaded: true }]),
+    }
+    let json = "{\"link\":{\"state\":\"connected\",\"since\":\"2026-12-07T12:00:00Z\"},\"device\":{\"seen_at\":\"2026-12-07T12:00:00.5Z\",\"battery\":80,\"free_mb\":null,\"total_mb\":null,\"firmware\":null,\"usb\":null,\"mode\":{\"other\":\"MUS\"},\"state\":{\"unknown\":7}},\"recording\":null,\"work\":{\"state\":\"downloading\",\"index\":1,\"total\":2,\"name\":\"20261207120000\",\"received\":5,\"size\":null},\"last_sync\":null,\"on_device\":[{\"recording\":{\"id\":{\"date\":\"2026-12-07\",\"name\":\"20261207120000\"},\"duration_s\":3},\"downloaded\":true}],\"delete_after\":false}"
+    assert std.json.encode<AgentStatus>(status) == json
+    assert std.json.decode<AgentStatus>(json)? == status
+    assert std.json.decode<AgentStatus>("{\"link\":{\"state\":\"key_refused\"},\"device\":null,\"recording\":null,\"work\":{\"state\":\"joining_wifi\"},\"last_sync\":null,\"on_device\":null,\"delete_after\":true}")? == AgentStatus { link: .KeyRefused, work: .JoiningWifi, delete_after: true }
+}
+
+test "elapsed time runs on unless paused" {
+    let begun = Moment { ns: 1_000_000_000 }
+    let r = RecordingStatus { name: "x", paused: false, elapsed_s: 5, as_of: begun, live_bytes: 0, live_path: .None, partial: false }
+    assert r.elapsed_at(begun.after(3_900 * MILLISECOND)) == 8
+    r.paused = true
+    assert r.elapsed_at(begun.after(60 * SECOND)) == 5
+}

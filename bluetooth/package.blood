@@ -1,0 +1,41 @@
+/// A Pocket over Bluetooth, through CoreBluetooth.
+Package {
+    name: "pocket_ble"
+    entry: "pocket_ble.main"
+    deps: [Dep { name: "pocket", allow_ffi: true }, Dep { name: "objc", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: [
+            // Memory, locks, time and queues.
+            "calloc", "memcpy", "memmove", "pthread_mutex_init", "pthread_mutex_lock", "pthread_mutex_unlock", "pthread_cond_init", "pthread_cond_broadcast",
+            "pthread_cond_timedwait_relative_np", "clock_gettime_nsec_np", "dispatch_queue_create", "objc_retain", "objc_release",
+            "objc_autoreleasePoolPush", "objc_autoreleasePoolPop",
+            // The Objective-C runtime.
+            "sel_registerName", "objc_getClass", "object_getClass", "objc_allocateClassPair", "objc_registerClassPair",
+            "class_addIvar", "class_addMethod", "object_setInstanceVariable", "object_getInstanceVariable",
+            // Foundation.
+            "NSObject", "NSMutableData", "NSData", "NSNumber", "NSDictionary", "new", "alloc", "appendBytes:length:", "getBytes:length:",
+            "dataWithBytes:length:", "length", "setLength:", "UTF8String", "intValue", "numberWithBool:", "dictionaryWithObject:forKey:",
+            "objectForKey:", "count", "objectAtIndex:", "UUIDString", "localizedDescription",
+            // CoreBluetooth.
+            "CBCentralManager", "CBCentralManagerScanOptionAllowDuplicatesKey", "CBAdvertisementDataLocalNameKey", "authorization",
+            "initWithDelegate:queue:", "state", "scanForPeripheralsWithServices:options:", "stopScan", "connectPeripheral:options:",
+            "cancelPeripheralConnection:", "setDelegate:", "identifier", "name", "UUID", "services", "characteristics", "descriptors",
+            "properties", "service", "value", "discoverServices:", "discoverCharacteristics:forService:",
+            "discoverDescriptorsForCharacteristic:", "setNotifyValue:forCharacteristic:", "readValueForCharacteristic:",
+            "canSendWriteWithoutResponse", "writeValue:forCharacteristic:type:",
+            // Only the tests.
+            "NSString", "NSUUID", "NSArray", "NSError", "stringWithUTF8String:", "initWithUUIDString:", "arrayWithObject:",
+            "errorWithDomain:code:userInfo:", "CBUUID", "UUIDWithString:", "CBMutableService", "initWithType:primary:",
+            "setCharacteristics:", "CBMutableCharacteristic", "initWithType:properties:value:permissions:", "dispatch_async_f",
+            "centralManagerDidUpdateState:", "centralManager:didDiscoverPeripheral:advertisementData:RSSI:",
+            "centralManager:didFailToConnectPeripheral:error:", "centralManager:didDisconnectPeripheral:error:",
+            "peripheral:didDiscoverServices:", "peripheral:didUpdateValueForCharacteristic:error:", "peripheral:didModifyServices:",
+            "peripheralIsReadyToSendWriteWithoutResponse:", "centralManager:didConnectPeripheral:", "numberWithInt:",
+            "peripheral:didDiscoverCharacteristicsForService:error:", "peripheral:didDiscoverDescriptorsForCharacteristic:error:",
+            "peripheral:didUpdateNotificationStateForCharacteristic:error:", "peripheral:didWriteValueForCharacteristic:error:",
+            // The delegate.
+            "pocket_ble_*",
+        ]
+        macos: Link { frameworks: ["Foundation", "CoreBluetooth"] }
+    }
+}

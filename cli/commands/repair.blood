@@ -1,0 +1,50 @@
+/// `repair`.
+namespace pocket_cli
+
+/// Every `.mp3` below `folder`, sorted.
+priv fn mp3s_below(folder: str, mut found: Vec<str>) needs { std.sys.Fs } fails { Failure } {
+    let entries = std.sys.Fs.list(folder) catch { e => fail failure(pocket.io_message(e)) }
+    entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    for entry in entries {
+        let path = std.path.join(folder, entry.name)
+        if entry.kind == .Dir { mp3s_below(path, mut found)? } else if pocket.ascii_lower(entry.name).ends_with(".mp3") && entry.name.len() > 4 { found.push(path) }
+    }
+}
+
+pub fn run_repair(ctx: Ctx) needs { std.sys.Fs, std.sys.Stdio, std.Log } fails { Failure } {
+    let files: Vec<str> = []
+    for given in ctx.args.texts("paths") {
+        let path = ctx.vars.expand(given)
+        let kind: Option<std.sys.FileKind> = try { .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind) } catch { _ => .None }
+        match kind {
+            .Some(.Dir) => mp3s_below(path, mut files)?
+            .Some(_) => files.push(path)
+            .None => fail failure("$path does not exist")
+        }
+    }
+    let ui = ctx.ui
+    let dry_run = ctx.args.flag("dry_run")
+    let options = pocket.RepairOptions { write: !dry_run, backup: !ctx.args.flag("no_backup") }
+    let fixed: u64 = 0
+    let clean: u64 = 0
+    let errors: u64 = 0
+    let results: Vec<Json> = []
+    for file in files {
+        try {
+            let repair = pocket.repair_file(file, options)?
+            results.push(Json.object([("path", Json.text(file)), ("removed", Json.number(repair.removed)), ("unrepaired", Json.number(repair.unrepaired))]))
+            if repair.changed() {
+                fixed += 1
+                let left = if repair.unrepaired > 0 { ", ${repair.unrepaired} other break(s) left as they were" } else { "" }
+                ui.line("$file: ${if dry_run { "would remove" } else { "removed" }} ${pocket.group_thousands(repair.removed)} duplicates (${pocket.group_thousands(repair.removed * pocket.DUPLICATE_SIZE)} bytes)$left")
+            } else { clean += 1 }
+        } catch { e => {
+            errors += 1
+            ui.error("$file: $e")
+            results.push(Json.object([("path", Json.text(file)), ("error", Json.text("$e"))]))
+        } }
+    }
+    ui.line(ui.paint("${if dry_run { "Would fix" } else { "Fixed" }} $fixed file(s); $clean had nothing to fix.", .Bold))
+    ui.emit(Json.object([("dry_run", Json.bool(dry_run)), ("files", Json.list(results))]))
+    if errors > 0 { fail .Reported }
+}

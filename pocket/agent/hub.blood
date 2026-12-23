@@ -1,0 +1,435 @@
+/// One real connection to the device, shared as any number of seats.
+///
+/// The device takes one connection at a time, so the [[Hub]] holds it and gives seats at it: to the
+/// agent's own sessions (through [[Radio.Shared]]) and to clients (through the [[AgentDesk]]).
+/// Everything the device sends goes to every seat. Writes take turns: a seat holds the device from
+/// its first write until it leaves, so a listing or a transfer never interleaves with another's. The
+/// agent's own monitor takes the turn for one write at a time.
+///
+/// The hub sends the session key itself when it connects. A seat's key is answered by the hub
+/// (`MCU&SK&OK` if it matches, then `MCU&RT&…` if a recording is under way, as the device would) and
+/// never reaches the device.
+///
+/// It all runs on the agent's task: whoever there waits for the device, waits in [[Hub.step]], which
+/// takes in whatever comes, for anybody.
+namespace pocket
+
+/// `MCU&STE&2`: a recording is paused. A client that connects meanwhile is told of the recording as
+/// if it ran, and of the pause only when it asks.
+priv const PAUSED_CODE: i64 = 2
+
+/// Numbers of the agent's own seats start here; clients have lower ones, the monitor's lanes the
+/// lowest.
+priv const OWN_SEATS: u64 = 1 << 62
+
+pub const FOREVER: u64 = 18_446_744_073_709_551_615
+
+/// What the agent's code needs around it.
+pub bundle AgentServices = { Radio, AgentDesk, std.sys.Fs, std.sys.Clock, std.Log }
+
+/// A recording the hub knows to be under way, to tell seats taken later.
+priv struct Running {
+    name: str
+    /// Seconds recorded before `since`.
+    seconds: u32
+    /// When it last started or resumed; `None` while paused.
+    since: Option<u64>
+}
+
+priv fn Running.seconds_at(r: Running, now: u64) -> u32 { if r.since is .Some(since) { r.seconds.saturating_add((now.saturating_sub(since) / SECOND).to_u32()) } else { r.seconds } }
+
+/// Something a client asked for that waits for its turn.
+priv enum Asked { Write { payload: str }, Turn }
+
+priv struct Seat {
+    id: u64
+    /// Events for one of the agent's own sessions; a client is sent its events at once.
+    inbox: std.VecDeque<Arrival> = std.VecDeque.new()
+    asked: Vec<Asked> = []
+}
+
+priv fn Seat.is_own(s: Seat) -> bool { s.id >= OWN_SEATS }
+
+/// The shared connection, what the agent knows, and what it has been asked.
+pub struct Hub {
+    pub config: AgentConfig
+    pub credentials: Credentials
+    pub status: AgentStatus = AgentStatus {}
+    /// `status` may have changed since it was last published.
+    pub changed: bool = true
+
+    priv link: Option<LinkId> = .None
+    /// The link is authenticated and shared.
+    priv shared: bool = false
+    priv key_answer: Option<bool> = .None
+    priv advertisement: Option<Advertisement> = .None
+    priv running: Option<Running> = .None
+
+    priv seats: Vec<Seat> = []
+    priv next_seat: u64 = OWN_SEATS
+    /// The seat whose turn it is.
+    priv holder: Option<u64> = .None
+    /// Seats waiting for theirs, first come first served.
+    priv waiting: std.VecDeque<u64> = std.VecDeque.new()
+
+    /// Asked to let go until asked to reconnect.
+    pub released: bool = false
+    /// Clients that need the device let go of.
+    priv leases: Vec<u64> = []
+    pub quit: bool = false
+    /// Asked to look for the device now.
+    pub look_now: bool = false
+    /// Asked to use the device itself, once nothing else does.
+    pub errands: Vec<Control> = []
+
+    pub monitor: Monitor
+}
+
+pub fn hub_for(move config: AgentConfig) -> Hub {
+    let monitor = monitor_for(config)
+    Hub { credentials: config.credentials.clone(), config: move config, monitor: move monitor }
+}
+
+/// Whether something keeps the agent away from the device.
+pub fn Hub.is_away(h: Hub) -> bool { h.released || !h.leases.is_empty() || h.quit }
+
+/// Whether the device is to be let go of: something keeps the agent away, or a WiFi download takes over.
+pub fn Hub.gives_way(h: Hub) -> bool { h.is_away() || h.has_wifi_errand() }
+
+/// Whether the connection has ended, or is about to: nothing that uses it goes on.
+pub fn Hub.is_over(h: Hub) -> bool { h.link is .None || h.gives_way() || h.monitor.dead }
+
+pub fn Hub.publish(mut h: Hub) needs { AgentDesk } {
+    if !h.changed { return }
+    h.changed = false
+    AgentDesk.publish(h.status, h.advertisement, h.credentials.address)
+}
+
+/// Takes over a fresh connection: authenticates it, subscribes to audio for good, and shares it. A
+/// refused key is [[Error.KeyRejected]]. On failure the connection is closed.
+pub fn Hub.attach(mut h: Hub, link: LinkId, advertisement: Advertisement) needs { AgentServices } fails { Error } {
+    h.link = .Some(link)
+    h.shared = false
+    h.key_answer = .None
+    h.running = .None
+    h.monitor.connecting()
+    try { h.authenticate(link)? } catch { e => {
+        h.detach()
+        fail e
+    } }
+    h.shared = true
+    h.advertisement = .Some(advertisement.clone())
+    h.changed = true
+    let now = std.sys.Clock.now()
+    h.monitor.connected(now)
+    let since = moment_now()
+    h.status.link = .Connected { since }
+    h.note_device(since) { mut d => d.seen_at = since }
+    let joined: Option<(str, u32)> = if h.running is .Some(running) { .Some((running.name.clone(), running.seconds_at(now))) } else { .None }
+    if joined is .Some((name, seconds)) {
+        AgentDesk.tell(.Device { event: .RecordingInProgress { name: name.clone(), elapsed_s: seconds } })
+        h.recording_began(name, seconds, true)
+    }
+    h.ask_about_everything()
+    h.publish()
+}
+
+priv fn Hub.authenticate(mut h: Hub, link: LinkId) needs { AgentServices } fails { Error } {
+    let key: Command = .Key { key: h.credentials.key.clone() }
+    Radio.write_command(link, key.encode())?
+    let deadline = std.sys.Clock.now() + h.config.timing.reply
+    while h.key_answer is .None {
+        if h.is_over() { fail .Disconnected }
+        if std.sys.Clock.now() >= deadline { fail .NoReply { command: "APP&SK&****" } }
+        let _ = h.step(deadline)
+    }
+    if h.key_answer != .Some(true) { fail .KeyRejected }
+    Radio.set_audio_subscription(link, true)?
+}
+
+/// Drops the real connection, ending every seat.
+pub fn Hub.detach(mut h: Hub) needs { AgentServices } {
+    if h.link is .Some(link) { Radio.disconnect(link) catch { e => std.Log.debug("disconnecting failed: $e") } }
+    h.lost()
+}
+
+priv fn Hub.lost(mut h: Hub) needs { AgentDesk, std.Log } {
+    if h.shared { std.Log.info("the Pocket disconnected") }
+    h.link = .None
+    h.shared = false
+    h.advertisement = .None
+    h.holder = .None
+    h.waiting = std.VecDeque.new()
+    h.changed = true
+    let left: Vec<Seat> = []
+    std.mem.swap(mut left, mut h.seats)
+    for seat in left {
+        if seat.is_own() { continue }
+        for asked in seat.asked { refuse(seat.id, asked) }
+        AgentDesk.send(seat.id, .Event { event: .Disconnected })
+    }
+}
+
+priv fn refuse(client: u64, asked: Asked) needs { AgentDesk } {
+    let error: Option<str> = .Some(NOT_CONNECTED)
+    AgentDesk.send(client, match asked { .Write { .. } => .Written { error }, .Turn => .Turned { error } })
+}
+
+pub const NOT_CONNECTED: str = "not connected"
+
+/// Does what there is to do until something comes from the device or `deadline` passes. True if
+/// something came; false at once if the connection is over.
+pub fn Hub.step(mut h: Hub, deadline: u64) -> bool needs { AgentServices } {
+    while AgentDesk.next(0) is .Some(message) { h.hear(move message) }
+    h.tend(std.sys.Clock.now())
+    h.publish()
+    let .Some(link) = h.link else { return false }
+    if h.is_over() { return false }
+    match Radio.next_event(link, std.num.min<u64>(deadline, h.monitor.next_due())) {
+        .Some(arrival) => {
+            h.arrived(move arrival)
+            h.publish()
+            true
+        }
+        .None => false
+    }
+}
+
+/// Takes in one thing asked of the agent.
+pub fn Hub.hear(mut h: Hub, move message: ToAgent) needs { AgentServices } {
+    match move message {
+        .Ask { control } => h.told(move control)
+        .Lease { id } => h.leases.push(id)
+        .LeaseOver { id } => h.leases.retain { lease => lease != id }
+        .Open { client } => {
+            if h.shared { h.seats.push(Seat { id: client }) }
+            AgentDesk.send(client, .Opened { error: if h.shared { .None } else { .Some(NOT_CONNECTED) } })
+        }
+        .Write { client, payload } => h.client_asks(client, .Write { payload: move payload })
+        .Turn { client } => h.client_asks(client, .Turn)
+        .Leave { client } => h.leave(client)
+    }
+}
+
+priv fn Hub.told(mut h: Hub, move control: Control) needs { AgentServices } {
+    match control {
+        .Release => h.released = true
+        .Reconnect => {
+            h.released = false
+            h.look_now = true
+        }
+        .Quit => h.quit = true
+        .SyncNow => {
+            h.look_now = true
+            if h.shared { h.want_sync() }
+        }
+        .Refresh => {
+            h.look_now = true
+            if h.shared { h.ask_about_everything() }
+        }
+        .DeleteAfter { .. } => {}
+        .Record { .. } | .SetUsb { .. } | .SetClock | .Download { .. } | .Delete { .. } | .DownloadOverWifi | .StopWifi => h.errands.push(control.clone())
+    }
+}
+
+priv fn Hub.seat_index(h: Hub, id: u64) -> Option<u64> {
+    for i in 0..h.seats.len() { if h.seats[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn Hub.client_asks(mut h: Hub, client: u64, move asked: Asked) needs { AgentServices } {
+    let .Some(at) = h.seat_index(client) else {
+        refuse(client, asked)
+        return
+    }
+    if asked is .Write { payload } && payload.starts_with(KEY_COMMAND) {
+        AgentDesk.send(client, .Written { error: .None })
+        for event in h.key_answers(payload) { AgentDesk.send(client, .Event { event: event.clone() }) }
+        if !h.key_fits(payload) { h.leave(client) }
+        return
+    }
+    h.seats[at].asked.push(move asked)
+    if h.holder == .Some(client) { h.serve(client) } else { h.queue(client) }
+}
+
+priv const KEY_COMMAND: str = "APP&SK&"
+
+priv fn Hub.key_fits(h: Hub, payload: str) -> bool { payload[KEY_COMMAND.len()..] == h.credentials.key.expose() }
+
+/// What the device would say to a session key.
+priv fn Hub.key_answers(h: Hub, payload: str) -> Vec<LinkEvent> needs { std.sys.Clock } {
+    if !h.key_fits(payload) { return [.Reply { text: "MCU&SK&ERR" }, .Disconnected] }
+    let answers: Vec<LinkEvent> = [.Reply { text: "MCU&SK&OK" }]
+    if h.running is .Some(running) { answers.push(.Reply { text: "MCU&RT&${running.name}&${zero_padded(running.seconds_at(std.sys.Clock.now()).to_u64(), 5)}" }) }
+    answers
+}
+
+/// Puts a seat in the queue for the device, unless it is there, and lets the next one have it.
+pub fn Hub.queue(mut h: Hub, id: u64) needs { AgentServices } {
+    for i in 0..h.waiting.len() { if h.waiting.get(i) is .Some(other) && other == id { return } }
+    h.waiting.push_back(id)
+    h.pass_turn()
+}
+
+/// Gives the device to those waiting for it, as far as they do not keep it.
+priv fn Hub.pass_turn(mut h: Hub) needs { AgentServices } {
+    while h.holder is .None && h.link is .Some(_) {
+        let .Some(next) = h.waiting.pop_front() else { return }
+        if is_lane(next) { h.send_for_lane(next) } else {
+            h.holder = .Some(next)
+            h.serve(next)
+        }
+    }
+}
+
+/// Carries out what the seat that has the device asked for.
+priv fn Hub.serve(mut h: Hub, id: u64) needs { AgentServices } {
+    let .Some(at) = h.seat_index(id) else { return }
+    let asked: Vec<Asked> = []
+    std.mem.swap(mut asked, mut h.seats[at].asked)
+    for one in asked {
+        match one {
+            .Turn => AgentDesk.send(id, .Turned { error: if h.link is .Some(_) { .None } else { .Some(NOT_CONNECTED) } })
+            .Write { payload } => {
+                let error: Option<str> = .None
+                h.write(payload) catch { e => error = .Some("$e") }
+                AgentDesk.send(id, .Written { error })
+            }
+        }
+    }
+}
+
+/// Writes to the device itself. A connection that takes no more commands is dropped.
+pub fn Hub.write(mut h: Hub, payload: str) needs { AgentServices } fails { Error } {
+    let .Some(link) = h.link else { fail link_error(NOT_CONNECTED) }
+    Radio.write_command(link, payload) catch { e => {
+        std.Log.warn("the connection takes no more commands; dropping it: $e")
+        h.detach()
+        fail e
+    } }
+}
+
+/// Ends a seat, and its turn.
+pub fn Hub.leave(mut h: Hub, id: u64) needs { AgentServices } {
+    h.seats.retain { seat => seat.id != id }
+    let others: std.VecDeque<u64> = std.VecDeque.new()
+    while h.waiting.pop_front() is .Some(other) { if other != id { others.push_back(other) } }
+    h.waiting = move others
+    if h.holder == .Some(id) {
+        h.holder = .None
+        h.pass_turn()
+    }
+}
+
+/// Takes in something from the device: for the hub, the monitor, and every seat.
+priv fn Hub.arrived(mut h: Hub, move arrival: Arrival) needs { AgentServices } {
+    if arrival.event is .Disconnected {
+        h.lost()
+        return
+    }
+    if arrival.event is .Reply { text } {
+        h.changed = true
+        for part in split_messages(text) {
+            let message = Message.parse(part)
+            h.track(message, arrival.at)
+            if h.shared { h.observe(message) }
+        }
+    }
+    if h.shared && arrival.event is .Audio { bytes } { h.record_live(bytes) }
+    h.hand_out(move arrival)
+}
+
+priv fn Hub.hand_out(mut h: Hub, move arrival: Arrival) needs { AgentDesk } {
+    let last: Option<u64> = .None
+    for i in 0..h.seats.len() {
+        if !h.seats[i].is_own() { AgentDesk.send(h.seats[i].id, .Event { event: arrival.event.clone() }) } else {
+            if last is .Some(other) { h.seats[other].inbox.push_back(arrival.clone()) }
+            last = .Some(i)
+        }
+    }
+    if last is .Some(at) { h.seats[at].inbox.push_back(move arrival) }
+}
+
+/// Notes what the hub itself has to know.
+priv fn Hub.track(mut h: Hub, message: Message, at: u64) {
+    match message {
+        .KeyAccepted => h.key_answer = .Some(true)
+        .KeyRejected => h.key_answer = .Some(false)
+        .RecordingStarted { name } => h.running = .Some(Running { name: name.clone(), seconds: 0, since: .Some(at) })
+        .RecordingInProgress { name, elapsed_s } => h.running = .Some(Running { name: name.clone(), seconds: elapsed_s, since: .Some(at) })
+        .RecordingPaused => h.pause_running(at)
+        .RecordingResumed => h.resume_running(at)
+        .RecordingStopped => h.running = .None
+        .State { code } => if code == PAUSED_CODE { h.pause_running(at) } else if code == 0 { h.running = .None }
+        _ => {}
+    }
+}
+
+priv fn Hub.pause_running(mut h: Hub, at: u64) {
+    if std.Option.take(mut h.running) is .Some(running) { h.running = .Some(Running { seconds: running.seconds_at(at), name: running.name, since: .None }) }
+}
+
+priv fn Hub.resume_running(mut h: Hub, at: u64) {
+    if std.Option.take(mut h.running) is .Some(running) { h.running = .Some(Running { seconds: running.seconds, name: running.name, since: .Some(at) }) }
+}
+
+/// Takes a seat for one of the agent's own sessions.
+pub fn Hub.open_own(mut h: Hub, address: str) -> LinkId fails { Error } {
+    if h.is_over() || !h.shared || !same_address(address, h.credentials.address) { fail .DeviceNotFound { address: address.clone() } }
+    h.next_seat += 1
+    h.seats.push(Seat { id: h.next_seat })
+    LinkId { raw: h.next_seat }
+}
+
+/// Waits until the seat has the device.
+pub fn Hub.take_turn(mut h: Hub, id: u64) needs { AgentServices } fails { Error } {
+    while !h.is_over() && h.seat_index(id) is .Some(_) {
+        if h.holder == .Some(id) { return }
+        h.queue(id)
+        if h.holder == .Some(id) { return }
+        let _ = h.step(FOREVER)
+    }
+    fail link_error(NOT_CONNECTED)
+}
+
+/// Writes for one of the agent's own seats, or answers its key.
+pub fn Hub.write_own(mut h: Hub, id: u64, payload: str) needs { AgentServices } fails { Error } {
+    if payload.starts_with(KEY_COMMAND) {
+        let .Some(at) = h.seat_index(id) else { fail link_error(NOT_CONNECTED) }
+        let now = std.sys.Clock.now()
+        for event in h.key_answers(payload) { h.seats[at].inbox.push_back(Arrival { at: now, event: event.clone() }) }
+        return
+    }
+    h.take_turn(id)?
+    h.write(payload)?
+}
+
+/// The next event for one of the agent's own seats, waiting for it until `deadline`.
+pub fn Hub.next_own(mut h: Hub, id: u64, deadline: u64) -> Option<Arrival> needs { AgentServices } {
+    while true {
+        let .Some(at) = h.seat_index(id) else { return .Some(Arrival { at: std.sys.Clock.now(), event: .Disconnected }) }
+        let waiting = h.seats[at].inbox.pop_front()
+        if waiting is .Some(_) { return move waiting }
+        if h.is_over() { return .Some(Arrival { at: std.sys.Clock.now(), event: .Disconnected }) }
+        if !h.step(deadline) && !h.is_over() && std.sys.Clock.now() >= deadline { return .None }
+    }
+    .None
+}
+
+/// Whether one of the agent's own seats is still at the connection.
+pub fn Hub.is_seated(h: Hub, id: u64) -> bool { !h.is_over() && h.seat_index(id) is .Some(_) }
+
+/// The device as it advertised, while it is connected.
+pub fn Hub.advertised(h: Hub) -> Option<Advertisement> { h.advertisement.clone() }
+
+/// Follows the device until `deadline` or the end of the connection.
+pub fn Hub.go_on_until(mut h: Hub, deadline: u64) needs { AgentServices } { while !h.is_over() && std.sys.Clock.now() < deadline { let _ = h.step(deadline) } }
+
+/// Follows the device until there is something to do with it that takes a session of its own.
+pub fn Hub.go_on(mut h: Hub) needs { AgentServices } {
+    h.catch_up()
+    while !h.is_over() && !h.monitor.sync_due && h.errands.is_empty() {
+        let _ = h.step(FOREVER)
+        h.catch_up()
+    }
+}

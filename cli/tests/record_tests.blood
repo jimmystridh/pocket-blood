@@ -1,0 +1,82 @@
+/// `record` and `events`.
+namespace pocket_cli
+
+test "a recording is started, paused, resumed and stopped" {
+    provide { TestMachine, pocket.Radio.Sim(empty_device()), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        let started = home.run(["record", "start", "--json"])
+        let name = values_of(started.out, "name")[0].clone()
+        assert started.code == 0 && values_of(started.out, "mode") == ["CON"] && name.len() == 14
+        assert pocket.SimDevice.doing() == .Recording
+        assert home.run(["record", "pause"]).out.contains("Paused.") && pocket.SimDevice.doing() == .Paused
+        assert home.run(["record", "resume"]).code == 0 && pocket.SimDevice.doing() == .Recording
+        pocket.pause(2 * pocket.SECOND)
+        let stopped = home.run(["record", "stop"])
+        assert stopped.code == 0 && stopped.out == "Stopped.\n" && pocket.SimDevice.doing() == .Idle
+        assert recorded(name).len() > 1000
+    }
+}
+
+test "a change the device cannot make says why, and the name follows the side switch" {
+    provide { TestMachine, pocket.Radio.Sim(empty_device()), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        let pause = home.run(["record", "pause"])
+        assert pause.code == 1 && pause.err.contains("cannot pause a recording while the Pocket is idle")
+        let stop = home.run(["record", "stop", "--json"])
+        assert stop.code == 0 && value_at(stop.out, "stopped") == "false"
+
+        pocket.SimDevice.set_mode(.Call)
+        let run = home.run(["record", "start"])
+        assert run.code == 0 && run.out.contains("(call mode)")
+        let (name, _) = pocket.SimDevice.current_recording().get()?
+        assert name.starts_with("PH")
+        let twice = home.run(["record", "start"])
+        assert twice.code == 1 && twice.err.contains("while the Pocket is recording")
+    }
+}
+
+test "listen writes the recording as it is made" {
+    provide { TestMachine, pocket.Radio.Sim(empty_device()), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        Bench.after(2 * pocket.SECOND, .PressRecord)
+        Bench.after(5 * pocket.SECOND, .PressPause)
+        Bench.after(6 * pocket.SECOND, .PressPause)
+        Bench.after(8 * pocket.SECOND, .PressRecord)
+        let run = home.run(["record", "listen", "-o", "/live.mp3"])
+        assert run.code == 0 && run.err.contains("Waiting for a recording") && run.err.contains("Paused.") && run.err.contains("Resumed.")
+        let heard = file_bytes("/live.mp3")
+        let ids = pocket.SimDevice.recording_ids()
+        assert heard.len() > 1000 && ids.len() == 1 && heard == recorded(ids[0].split("/")[1])
+        assert run.err.contains("Wrote ${heard.len()} bytes to /live.mp3.")
+    }
+}
+
+test "listen joins a recording under way" {
+    provide { TestMachine, pocket.Radio.Sim(empty_device()), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        pocket.SimDevice.press_record()
+        pocket.pause(5 * pocket.SECOND)
+        let (name, so_far) = pocket.SimDevice.current_recording().get()?
+        Bench.after(4 * pocket.SECOND, .PressRecord)
+        let run = home.run(["record", "listen", "-o", "/rest.mp3", "--from-start"])
+        assert run.code == 0 && run.err.contains("Listening to $name, 0:0") && run.err.contains("--from-start needs a running agent")
+        let heard = file_bytes("/rest.mp3")
+        let whole = recorded(name)
+        assert heard.len() > 1000 && whole.len() >= so_far + heard.len() && whole[whole.len() - heard.len()..].to_vec() == heard
+    }
+}
+
+test "events follow the device until interrupted" {
+    provide { TestMachine, pocket.Radio.Sim(empty_device()), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        Bench.after(pocket.SECOND, .SetMode { mode: .Call })
+        Bench.after(pocket.SECOND, .PressRecord)
+        Bench.after(3 * pocket.SECOND, .PressPause)
+        Bench.after(3 * pocket.SECOND, .PressPause)
+        Bench.after(3 * pocket.SECOND, .PressRecord)
+        let run = home.run_stopped_after(20 * pocket.SECOND, ["events", "--json"])
+        assert run.code == 0
+        assert values_of(run.out, "event") == ["mode", "mode", "recording_started", "recording_paused", "recording_resumed", "recording_stopped"]
+        assert values_of(run.out, "name")[0].starts_with("PH") && values_of(run.out, "mode")[0] == "CALL"
+    }
+}

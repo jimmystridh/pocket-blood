@@ -1,0 +1,86 @@
+/// The app with a real agent beside it.
+namespace pocket_tray
+
+/// What of this machine the app is built on.
+pub bundle AppServices = {
+    pocket.Radio, pocket.TransferSocket, pocket.HostSystem, pocket.UnixSockets, Kit, std.Unsafe, std.Log, std.tasks.Tasks,
+    std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, objc.Runtime, objc.ClassRuntime, objc.BlockRuntime
+}
+
+/// How long an agent that is already there gets to answer.
+priv const PROBE: u64 = 1_000_000_000
+
+priv const OTHER_AGENT: str = "another agent is running (`pocket agent run`); stop it, then reopen Pocket Tray"
+
+/// The app, with an agent if there can be one.
+priv struct Start {
+    priv setup: TraySetup
+    /// What the agent works with, unless the menu says why there is none.
+    priv agent: Option<pocket_cli.Configured> = .None
+}
+
+priv fn plan_start(vars: pocket_cli.Vars) -> Start needs { AppServices } {
+    let remembered = prefs_path(vars.lock_path() catch { _ => "device.lock" })
+    let found = pocket_cli.configured(vars) catch { why => return Start { setup: TraySetup { folder: .None, prefs_path: remembered, problem: .Some("$why") } } }
+    let is_other_there = pocket.agent_answers(found.agent_socket, PROBE)
+    Start {
+        setup: TraySetup { folder: .Some(found.store.root.clone()), prefs_path: remembered, problem: if is_other_there { .Some(OTHER_AGENT) } else { .None }, is_wifi_manual: found.wifi_backend == .Manual }
+        agent: if is_other_there { .None } else { .Some(found) }
+    }
+}
+
+/// Shows the app until the user quits, keeping the configured Pocket connected meanwhile.
+pub fn keep_connected() -> u8 needs { AppServices } {
+    let vars = pocket_cli.vars_from_env()
+    let start = plan_start(vars)
+    let poller = std.sys.Poll.open() catch { e => return no_start(e) }
+    let waker = pocket.doorbell_of(mut poller) catch { e => return no_start(e) }
+    defer waker.release()
+    let deletes_after = load_prefs(start.setup.prefs_path).delete_after
+    let config_path = if start.agent is .Some(found) { found.config_path.clone() } else { "" }
+    let iface: Option<str> = if start.agent is .Some(found) { found.wifi_iface.clone() } else { .None }
+    provide {
+        pocket.Doorbell.Waker(waker), pocket.AgentDesk.Live(deletes_after, .None), pocket_cli.CredentialSource.Configured(config_path, vars, .None, .None), pocket.HostWifi.Networksetup(iface)
+    } { run_app(start, move poller) }
+}
+
+priv fn no_start(e: std.sys.IoError) -> u8 needs { std.Log } {
+    std.Log.error("could not start: ${pocket.io_message(e)}")
+    1
+}
+
+priv fn run_app(start: Start, move poller: std.sys.Poller) -> u8 needs { AppServices, pocket.AgentServices, pocket.AgentDoor, pocket.AgentWatch, pocket.CredentialSource, pocket.HostWifi } {
+    let code: u8 = 0
+    // A task takes the poller over through a channel.
+    let handover = std.sync.Channel.unbounded<std.sys.Poller>()
+    let _ = handover.send(move poller)
+    scope {
+        let agent = fork { if start.agent is .Some(found) { pocket.run_agent(agent_config(found)) } }
+        let server = fork { serve_commands(handover, start.agent) }
+        run_tray(start.setup) catch { e => {
+            code = no_start(e)
+            pocket.AgentWatch.ask(.Quit)
+        } }
+        std.tasks.Task.join_ok(move agent)
+        std.tasks.Task.join_ok(move server)
+    }
+    std.sync.Channel.release(move handover)
+    code
+}
+
+priv fn agent_config(found: pocket_cli.Configured) -> pocket.AgentConfig {
+    pocket.AgentConfig { credentials: pocket.Credentials { address: found.address.clone(), key: found.key.clone() }, store: found.store.clone(), live_dir: found.live_dir.clone(), lock_path: .Some(found.lock_path.clone()) }
+}
+
+/// Lets `pocket` commands reach the agent until it has quit.
+priv fn serve_commands(handover: std.sync.Channel<std.sys.Poller>, agent: Option<pocket_cli.Configured>) needs { pocket.ServerServices, std.sys.Fs } {
+    let poller = handover.recv() catch { std.sync.ChannelClosed { .. } => return }
+    defer { std.sys.Poll.close(mut poller) catch { _ => {} } }
+    let .Some(found) = agent else { return }
+    let path = found.agent_socket.clone()
+    try {
+        let listener = pocket.listen_for_clients(path)?
+        pocket.serve_clients(mut poller, move listener) { => } catch { e => std.Log.warn("pocket commands cannot reach the agent: ${pocket.io_message(e)}") }
+        pocket.remove_quietly(path)
+    } catch { e => std.Log.warn("pocket commands cannot reach the agent: $e") }
+}

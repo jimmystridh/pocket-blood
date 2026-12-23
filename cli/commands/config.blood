@@ -1,0 +1,60 @@
+/// `config`: show, path, get, set, unset.
+namespace pocket_cli
+
+/// A secret shown only by its last four characters.
+pub fn redact(value: str) -> str {
+    let count = char_count(value)
+    if count <= 8 { return "****" }
+    let start: u64 = 0
+    let left = count
+    while left > 4 {
+        start += 1
+        while start < value.len() && value.byte(start) & 0xc0 == 0x80 { start += 1 }
+        left -= 1
+    }
+    "...${value[start..]}"
+}
+
+pub fn run_config(mut ctx: Ctx) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure } {
+    let ui = ctx.ui
+    match ctx.subcommand() {
+        "path" => {
+            ui.line(ctx.file.path())
+            ui.emit(Json.object([("path", Json.text(ctx.file.path()))]))
+        }
+        "get" => {
+            let setting = parse_setting(ctx.args.text("key") ?? "")?
+            let .Some(value) = ctx.file.get(setting) else { fail failure("${setting.name()} is not set") }
+            ui.line(value)
+            ui.emit(Json.object([(setting.name(), Json.text(value))]))
+        }
+        "set" => {
+            let setting = parse_setting(ctx.args.text("key") ?? "")?
+            let value = ctx.args.text("value") ?? ""
+            setting.validate(value)?
+            ctx.file.set(setting, value)?
+            ctx.file.save()?
+            ui.success("Set ${setting.name()}.")
+            ui.emit(Json.object([("set", Json.text(setting.name()))]))
+        }
+        "unset" => {
+            let setting = parse_setting(ctx.args.text("key") ?? "")?
+            ctx.file.unset(setting)?
+            ctx.file.save()?
+            ui.success("Removed ${setting.name()}.")
+            ui.emit(Json.object([("unset", Json.text(setting.name()))]))
+        }
+        _ => show_config(ctx)
+    }
+}
+
+priv fn show_config(ctx: Ctx) needs { std.sys.Stdio } {
+    if !ctx.file.exists() { ctx.ui.note("No config file at ${ctx.file.path()}; run `pocket setup`.") }
+    let values: Vec<(str, Json)> = []
+    for setting in all_settings() {
+        let .Some(value) = ctx.file.get(setting) else { continue }
+        ctx.ui.line("${setting.name()} = ${if setting.is_secret() { redact(value) } else { value.clone() }}")
+        values.push((setting.name(), if setting.is_secret() { Json.bool(true) } else { Json.text(value) }))
+    }
+    ctx.ui.emit(Json.object([("path", Json.text(ctx.file.path())), ("values", Json.object(values))]))
+}

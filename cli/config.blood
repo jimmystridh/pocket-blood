@@ -1,0 +1,177 @@
+/// The config file.
+///
+/// Values resolve flag > environment > config file > default. The file is TOML, edited in place so
+/// that comments and order survive, written atomically and readable by the owner only: it holds the
+/// session key, which is also the device's WiFi password.
+namespace pocket_cli
+
+/// A key the config file knows.
+@derive(Copy, Eq, Show)
+pub enum Setting { Address, SessionKey, OutputDir, OutputLayout, WifiBackend, WifiIface }
+
+pub fn all_settings() -> Vec<Setting> { [.Address, .SessionKey, .OutputDir, .OutputLayout, .WifiBackend, .WifiIface] }
+
+/// The table and the key in the file.
+priv fn Setting.place(s: Setting) -> (str, str) {
+    match s {
+        .Address => ("device", "address")
+        .SessionKey => ("device", "session_key")
+        .OutputDir => ("output", "directory")
+        .OutputLayout => ("output", "layout")
+        .WifiBackend => ("wifi", "backend")
+        .WifiIface => ("wifi", "iface")
+    }
+}
+
+pub fn Setting.name(s: Setting) -> str {
+    let (section, key) = s.place()
+    "$section.$key"
+}
+
+pub fn Setting.is_secret(s: Setting) -> bool { s == .SessionKey }
+
+pub fn parse_setting(name: str) -> Setting fails { Failure } {
+    for s in all_settings() { if s.name() == name { return s } }
+    fail failure("unknown key $name; known keys: ${std.text.join([s.name() for s in all_settings()], ", ")}")
+}
+
+/// Checks a value before it is written.
+pub fn Setting.validate(s: Setting, value: str) fails { Failure } {
+    match s {
+        .SessionKey => { let _ = pocket.SessionKey.parse(value) catch { e => fail failure_of(e) } }
+        .WifiBackend => { let _ = parse_wifi_backend(value)? }
+        .OutputLayout => { let _ = pocket.parse_layout(value) catch { e => fail failure_of(e) } }
+        .Address | .OutputDir | .WifiIface => if value.trim().len() == 0 { fail failure("${s.name()} cannot be empty; use `pocket config unset`") }
+    }
+}
+
+/// The config file, as read.
+pub struct ConfigFile { priv path: str, priv text: str, priv values: toml.Value, priv exists: bool }
+
+/// Reads `path`; a missing file is an empty config.
+pub fn load_config(path: str) -> ConfigFile needs { std.sys.Fs } fails { Failure } {
+    let exists = true
+    let text = std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => fail failure("could not read $path: stream did not contain valid UTF-8")
+        e => {
+            if !(e.kind is .NotFound) { fail io_failure("could not read $path", e) }
+            exists = false
+            ""
+        }
+    }
+    let values = toml.parse_with(text, .V1_0) catch { e => fail failure("$path does not parse; fix it by hand, or move it aside and run `pocket setup`: ${toml_problem(text, e)}") }
+    ConfigFile { path: path.clone(), text, values: move values, exists }
+}
+
+/// The line that does not parse, and where in it.
+priv fn toml_problem(text: str, e: toml.Error) -> str {
+    let lines = text.split("\n")
+    let line = lines.get_cloned(e.line - 1) ?? ""
+    let number = "${e.line}"
+    let margin = spaces(number.len())
+    "TOML parse error at line ${e.line}, column ${e.col}\n$margin |\n$number | $line\n$margin | ${spaces(e.col - 1)}^\n${e.msg}\n"
+}
+
+pub fn ConfigFile.path(f: ConfigFile) -> str { f.path.clone() }
+
+pub fn ConfigFile.exists(f: ConfigFile) -> bool { f.exists }
+
+pub fn ConfigFile.get(f: ConfigFile, s: Setting) -> Option<str> {
+    let (section, key) = s.place()
+    let .Some(entries) = f.values.get(section) else { return .None }
+    let value = entries.get_str(key)
+    if value is .Some(text) && text.len() > 0 { .Some(text.clone()) } else { .None }
+}
+
+pub fn ConfigFile.set(mut f: ConfigFile, s: Setting, value: str) fails { Failure } { f.edited(toml.set_string_with(f.text, s.name(), value, .V1_0) catch { e => fail failure("could not set ${s.name()} in ${f.path}: $e") })? }
+
+pub fn ConfigFile.unset(mut f: ConfigFile, s: Setting) fails { Failure } { f.edited(toml.delete_path_with(f.text, s.name(), true, .V1_0) catch { e => fail failure("could not remove ${s.name()} from ${f.path}: $e") })? }
+
+priv fn ConfigFile.edited(mut f: ConfigFile, text: str) fails { Failure } {
+    f.values = toml.parse_with(text, .V1_0) catch { e => fail failure("could not edit ${f.path}: ${toml_problem(text, e)}") }
+    f.text = text.clone()
+}
+
+/// Writes the file atomically, owner-only.
+pub fn ConfigFile.save(mut f: ConfigFile) needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    write_private(f.path, f.text)?
+    f.exists = true
+}
+
+/// Writes `text` to `path` through a temporary file created owner-only, then renamed.
+pub fn write_private(path: str, text: str) needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let folder = pocket.parent_folder(path)
+    std.sys.Fs.make_dir_all(folder) catch { e => fail io_failure("could not create $folder", e) }
+    let temporary = std.path.join(folder, ".${pocket.file_name(path)}.${std.sys.Process.pid()}.tmp")
+    try {
+        create_private(temporary, text)?
+        std.sys.Fs.rename(temporary, path)?
+    } catch { e => {
+        pocket.remove_quietly(temporary)
+        fail io_failure("could not write $path", e)
+    } }
+}
+
+priv const OWNER_ONLY: u32 = 384
+
+/// Writes `text` to a new file that only its owner can read, from the start.
+pub fn create_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, OWNER_ONLY)?
+    try {
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+        std.sys.Fs.sync(fd, .Stable)?
+    } catch { e => {
+        pocket.close_quietly(move fd)
+        fail e
+    } }
+    std.sys.Fs.close(move fd)?
+}
+
+/// The default download folder.
+pub const DEFAULT_OUTPUT_DIR: str = "~/Pocket Recordings"
+
+/// Settings after flags, environment and file are combined.
+pub struct Settings {
+    pub address: Option<str>
+    priv key: Option<str>
+    pub output_dir: str
+    pub output_layout: pocket.Layout
+    pub wifi_backend: WifiBackend
+    pub wifi_iface: Option<str>
+}
+
+pub fn resolve_settings(file: ConfigFile, vars: Vars, address: Option<str>, key: Option<str>) -> Settings fails { Failure } {
+    let layout: pocket.Layout = match first_set([vars.get("POCKET_OUTPUT_LAYOUT"), file.get(.OutputLayout)]) {
+        .Some(name) => pocket.parse_layout(name) catch { e => fail failure_of(e).within("output.layout (POCKET_OUTPUT_LAYOUT or the config file)") }
+        .None => .Dated
+    }
+    let backend: WifiBackend = match file.get(.WifiBackend) {
+        .Some(name) => parse_wifi_backend(name) catch { e => fail e.within("wifi.backend in ${file.path}") }
+        .None => .Auto
+    }
+    Settings {
+        address: first_set([address.clone(), vars.get("POCKET_ADDRESS"), file.get(.Address)])
+        key: first_set([key.clone(), vars.get("POCKET_SESSION_KEY"), file.get(.SessionKey)])
+        output_dir: vars.expand(first_set([vars.get("POCKET_OUTPUT_DIR"), file.get(.OutputDir)]) ?? DEFAULT_OUTPUT_DIR)
+        output_layout: layout
+        wifi_backend: backend
+        wifi_iface: file.get(.WifiIface)
+    }
+}
+
+/// The first value that is there and not empty.
+priv fn first_set(values: Vec<Option<str>>) -> Option<str> {
+    for v in values { if v is .Some(text) { if text.len() > 0 { return .Some(text.clone()) } } }
+    .None
+}
+
+/// The device address, or how to set one.
+pub fn Settings.require_address(s: Settings) -> str fails { Failure } { if s.address is .Some(address) { address.clone() } else { fail failure("no device address; run `pocket setup` or pass --address (find it with `pocket scan`)") } }
+
+/// The session key, or how to get one.
+pub fn Settings.require_key(s: Settings) -> pocket.SessionKey fails { Failure } {
+    let .Some(key) = s.key.clone() else { fail failure("no session key; run `pocket setup`, or `pocket pair` for a freshly reset device") }
+    pocket.SessionKey.parse(key) catch { e => fail failure_of(e).within("the configured session key is not valid") }
+}
+
+pub fn Settings.has_key(s: Settings) -> bool { s.key is .Some }

@@ -1,0 +1,78 @@
+/// Sweeps of this machine's own loopback address, and nothing beyond it.
+namespace pocket
+
+test "the device's address is the one the protocol names" { assert TRANSFER_ADDRESS.text() == TRANSFER_HOST }
+
+test "subnets compare by their first three octets" {
+    assert same_subnet24(std.sys.Ipv4Addr.from_octets([192, 168, 200, 2]), TRANSFER_ADDRESS)
+    assert !same_subnet24(std.sys.Ipv4Addr.from_octets([192, 168, 1, 2]), TRANSFER_ADDRESS)
+}
+
+test "where this machine stands comes from the address it would use" {
+    let host = std.sys.Ipv4Addr.LOCALHOST
+    provide { std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live, std.Log.Null, HostSystem.Live } { assert on_subnet(host) == .On { address: host } }
+    provide { std.sys.Clock.Test, HostSystem.Fake(FakeHost { address_at: .Some(SECOND) }) } {
+        assert on_subnet(TRANSFER_ADDRESS) == .Outside { address: std.sys.Ipv4Addr.from_octets([10, 0, 0, 7]) }
+        pause(SECOND)
+        assert on_subnet(TRANSFER_ADDRESS) == .On { address: std.sys.Ipv4Addr.from_octets([192, 168, 200, 2]) }
+    }
+}
+
+test "exhaustion is told from a closed port" {
+    assert !is_resource_exhaustion(std.sys.io_of(ECONNREFUSED, ""))
+    assert is_resource_exhaustion(std.sys.io_of(24, "")) && is_resource_exhaustion(std.sys.io_of(55, ""))
+}
+
+priv fn loopback_listener() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } { std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })? }
+
+priv fn sweep_of(first: u16, last: u16) -> ScanOptions { ScanOptions { first, last, timeout: 500 * MILLISECOND, workers: 4 } }
+
+test "a listening port is found among closed ones" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let listener = loopback_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let seen: Vec<u16> = []
+        let scan = scan_ports(std.sys.Ipv4Addr.LOCALHOST, sweep_of(port - 5, port.saturating_add(5)), { found => seen.push(found) }, { => false })?
+        assert scan.reliable && scan.error is .None && scan.scanned == port.saturating_add(5).to_u64() - port.to_u64() + 6
+        assert scan.open.contains(port) && seen.len() == scan.open.len()
+    }
+}
+
+test "a closed port is a clean negative" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let listener = loopback_listener()?
+        let port = std.sys.Net.local_port(listener) catch { _ => 0 }
+        std.sys.Net.close_quiet(move listener)
+        let scan = scan_ports(std.sys.Ipv4Addr.LOCALHOST, sweep_of(port, port), { _ => }, { => false })?
+        assert scan == PortScan { host: std.sys.Ipv4Addr.LOCALHOST, scanned: 1 }
+        assert scan_ports(std.sys.Ipv4Addr.LOCALHOST, sweep_of(2, 1), { _ => }, { => false })?.scanned == 0
+    }
+}
+
+test "open ports come back ascending" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let one = loopback_listener()?
+        defer std.sys.Net.close_quiet(move one)
+        let two = loopback_listener()?
+        defer std.sys.Net.close_quiet(move two)
+        let (a, b) = (std.sys.Net.local_port(one)?, std.sys.Net.local_port(two)?)
+        let (low, high) = (std.num.min<u16>(a, b), std.num.max<u16>(a, b))
+        let options = sweep_of(low, high)
+        options.workers = 16
+        let open = scan_ports(std.sys.Ipv4Addr.LOCALHOST, options, { _ => }, { => false })?.open
+        assert [port for port in open if port == low || port == high] == [low, high]
+        for i in 1..open.len() { assert open[i - 1] < open[i] }
+    }
+}
+
+test "a sweep that is asked to stop ends" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let asked: u64 = 0
+        let outcome = try {
+            let _ = scan_ports(std.sys.Ipv4Addr.LOCALHOST, sweep_of(1, 65_535), { _ => }, { => asked += 1; asked == 3 })?
+            "finished"
+        } catch { WifiStopped {} => "stopped" }
+        assert outcome == "stopped" && asked == 3
+    }
+}

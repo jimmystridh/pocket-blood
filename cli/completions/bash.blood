@@ -1,0 +1,102 @@
+namespace pocket_cli
+
+priv const BASH_SEPARATOR: str = "__subcmd__"
+
+priv const BASH_SCRIPT: str = r#"_@fn@() {
+    local i cur prev opts cmd
+    COMPREPLY=()
+    if [[ "${BASH_VERSINFO[0]}" -ge 4 ]]; then
+        cur="$2"
+    else
+        cur="${COMP_WORDS[COMP_CWORD]}"
+    fi
+    prev="$3"
+    cmd=""
+    opts=""
+
+    for i in "${COMP_WORDS[@]:0:COMP_CWORD}"
+    do
+        case "${cmd},${i}" in
+            ",$1")
+                cmd="@fn@"
+                ;;@commands@
+            *)
+                ;;
+        esac
+    done
+
+    case "${cmd}" in
+        @details@
+    esac
+}
+
+if [[ "${BASH_VERSINFO[0]}" -eq 4 && "${BASH_VERSINFO[1]}" -ge 4 || "${BASH_VERSINFO[0]}" -gt 4 ]]; then
+    complete -F _@fn@ -o nosort -o bashdefault -o default @fn@
+else
+    complete -F _@fn@ -o bashdefault -o default @fn@
+fi
+"#
+
+priv const BASH_COMMAND: str = r#"
+            @above@,@name@)
+                cmd="@fn@"
+                ;;"#
+
+priv const BASH_DETAILS: str = r#"@fn@)
+            opts="@opts@"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq @level@ ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in@values@
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;"#
+
+priv const BASH_VALUE: str = r#"
+                @option@)
+                    COMPREPLY=(@values@)
+                    return 0
+                    ;;"#
+
+priv fn bash_name(path: str) -> str { path.replace(" ", BASH_SEPARATOR).replace("-", BASH_SEPARATOR) }
+
+pub fn bash_script(cmd: CommandSpec) -> str {
+    let below = all_below(cmd)
+    let rows: Vec<(str, str, str)> = []
+    collect_bash_rows(cmd, mut rows)
+    rows.sort_by { a, b => std.text.cmp(a.0, b.0).then(std.text.cmp(a.1, b.1)).then(std.text.cmp(a.2, b.2)) }
+    let commands = ""
+    for (above, name, own) in rows { commands.push(filled(BASH_COMMAND, [("above", above.clone()), ("name", name.clone()), ("fn", own.clone())])) }
+    below.sort_by { a, b => std.text.cmp(a.path.replace(" ", BASH_SEPARATOR), b.path.replace(" ", BASH_SEPARATOR)) }
+    let details: Vec<str> = [bash_details(cmd)]
+    for sub in below { details.push(bash_details(sub)) }
+    filled(BASH_SCRIPT, [("fn", cmd.name.clone()), ("commands", commands), ("details", std.text.join(details, "\n        "))])
+}
+
+priv fn collect_bash_rows(cmd: CommandSpec, mut rows: Vec<(str, str, str)>) {
+    for sub in cmd.commands {
+        for name in sub.names() { rows.push((bash_name(cmd.path), name.clone(), bash_name(sub.path))) }
+        collect_bash_rows(sub, mut rows)
+    }
+}
+
+priv fn bash_details(cmd: CommandSpec) -> str {
+    let words: Vec<str> = ["-${a.short}" for a in cmd.args if a.short.len() > 0]
+    for a in cmd.args { if a.long.len() > 0 { words.push("--${a.long}") } }
+    for a in cmd.positionals() { words.append_cloned(a.possible_values()) }
+    for sub in cmd.commands { words.append_cloned(sub.names()) }
+    let values = ""
+    for a in cmd.valued() {
+        let choices = a.possible_values()
+        let completed = if choices.len() > 0 { r#"$(compgen -W "@choices@" -- "${cur}")"#.replace("@choices@", std.text.join(choices, " ")) } else { r#"$(compgen -f "${cur}")"#.clone() }
+        values.push(filled(BASH_VALUE, [("option", "--${a.long}"), ("values", completed.clone())]))
+        if a.short.len() > 0 { values.push(filled(BASH_VALUE, [("option", "-${a.short}"), ("values", completed)])) }
+    }
+    let level = cmd.path.split(" ").len()
+    filled(BASH_DETAILS, [("fn", bash_name(cmd.path)), ("level", "$level"), ("values", values), ("opts", std.text.join(words, " "))])
+}

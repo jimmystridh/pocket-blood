@@ -1,0 +1,109 @@
+/// The delegate of the central manager and of the devices. Each method runs on the dispatch queue,
+/// packs what it was told and posts it to the [[Inbox]] whose address the delegate holds.
+namespace pocket_ble
+
+/// The type of a method that takes this many objects and returns nothing, as the runtime writes it.
+priv fn method_type(arguments: u64) -> std.ffi.CStr {
+    match arguments {
+        1 => std.ffi.cstr_static("v@:@")
+        2 => std.ffi.cstr_static("v@:@@")
+        3 => std.ffi.cstr_static("v@:@@@")
+        _ => std.ffi.cstr_static("v@:@@@@")
+    }
+}
+
+priv fn add_callback<F>(class: objc.ObjcClass, selector: std.ffi.CStr, callback: std.ffi.CFn<F>, arguments: u64) needs { Native } {
+    if objc.Imp.from_c_fn(callback) is .Some(method) { let _ = Native.add_method(class, Native.selector(selector), method, method_type(arguments)) }
+}
+
+/// Registers the delegate's class the first time.
+priv fn delegate_class() -> objc.ObjcClass needs { Native } {
+    let name = std.ffi.cstr_static("PocketBluetoothDelegate")
+    if Native.class_named(name) is .Some(known) { return known }
+    let .Some(class) = Native.new_class(Native.object_class(), name, 0) else { return Native.object_class() }
+    let _ = Native.add_slot(class, std.ffi.cstr_static("_inbox"), 8, 3, std.ffi.cstr_static("Q"))
+    add_callback(class, std.ffi.cstr_static("centralManagerDidUpdateState:"), Native.power_changed_imp(), 1)
+    add_callback(class, std.ffi.cstr_static("centralManager:didDiscoverPeripheral:advertisementData:RSSI:"), Native.discovered_imp(), 4)
+    add_callback(class, std.ffi.cstr_static("centralManager:didConnectPeripheral:"), Native.connected_imp(), 2)
+    add_callback(class, std.ffi.cstr_static("centralManager:didFailToConnectPeripheral:error:"), Native.connect_failed_imp(), 3)
+    add_callback(class, std.ffi.cstr_static("centralManager:didDisconnectPeripheral:error:"), Native.disconnected_imp(), 3)
+    add_callback(class, std.ffi.cstr_static("peripheral:didDiscoverServices:"), Native.services_found_imp(), 2)
+    add_callback(class, std.ffi.cstr_static("peripheral:didDiscoverCharacteristicsForService:error:"), Native.characteristics_found_imp(), 3)
+    add_callback(class, std.ffi.cstr_static("peripheral:didDiscoverDescriptorsForCharacteristic:error:"), Native.descriptors_found_imp(), 3)
+    add_callback(class, std.ffi.cstr_static("peripheral:didUpdateNotificationStateForCharacteristic:error:"), Native.notify_changed_imp(), 3)
+    add_callback(class, std.ffi.cstr_static("peripheral:didUpdateValueForCharacteristic:error:"), Native.value_updated_imp(), 3)
+    add_callback(class, std.ffi.cstr_static("peripheral:didWriteValueForCharacteristic:error:"), Native.written_imp(), 3)
+    add_callback(class, std.ffi.cstr_static("peripheralIsReadyToSendWriteWithoutResponse:"), Native.write_ready_imp(), 1)
+    add_callback(class, std.ffi.cstr_static("peripheral:didModifyServices:"), Native.services_gone_imp(), 2)
+    Native.register_class(class)
+    class
+}
+
+/// A delegate that posts to `inbox`.
+pub fn new_delegate(inbox: Inbox) -> Object needs { Native } {
+    let delegate = Native.new(delegate_class())
+    let _ = Native.set_slot(delegate, std.ffi.cstr_static("_inbox"), inbox.block)
+    delegate
+}
+
+/// Posts `event`, which happened now, to the inbox of the delegate `this`.
+pub fn post(this: std.ffi.Ptr<u8>, move event: CentralEvent) needs { Native } {
+    let frame = Posted.frame(Posted { at: uptime(), event: move event })
+    let slot: Vec<u8> = Vec.filled(8, 0u8)
+    let _ = Native.get_slot(Object.at(this.raw()), std.ffi.cstr_static("_inbox"), mut slot)
+    let block = std.bytes.load_u64_le(slot, 0)
+    if block != 0 { Inbox.post(Inbox { block: Address.at(block) }, frame) }
+}
+
+@c_fn("pocket_ble_power_changed")
+pub fn on_power_changed(this: std.ffi.Ptr<u8>, _cmd: objc.ObjcSel, manager: Object) { provide { Native } { post(this, .PowerChanged { state: Native.state(manager) }) } }
+
+@c_fn("pocket_ble_discovered")
+pub fn on_discovered(this: std.ffi.Ptr<u8>, _cmd: objc.ObjcSel, _manager: Object, device: Object, advertisement: Object, rssi: Object) {
+    provide { Native } {
+        let advertised = Native.object_for(advertisement, constant(Native.local_name_key()))
+        let known = if advertised is .Some(_) { advertised } else { Native.name(device) }
+        let name: Option<str> = if known is .Some(text) { .Some(text_of(text)) } else { .None }
+        post(this, .Discovered { device: Native.retain(device).address(), address: device_address(device), name: move name, rssi: Native.int_value(rssi) })
+    }
+}
+
+@c_fn("pocket_ble_connected")
+pub fn on_connected(this: std.ffi.Ptr<u8>, _cmd: objc.ObjcSel, _manager: Object, device: Object) { provide { Native } { post(this, .Connected { address: device_address(device) }) } }
+
+@c_fn("pocket_ble_connect_failed")
+pub fn on_connect_failed(this: std.ffi.Ptr<u8>, _cmd: objc.ObjcSel, _manager: Object, device: Object, error: Option<Object>) { provide { Native } { post(this, .ConnectFailed { address: device_address(device), error: error_text(error) }) } }
+
+@c_fn("pocket_ble_disconnected")
+pub fn on_disconnected(this: std.ffi.Ptr<u8>, _cmd: objc.ObjcSel, _manager: Object, device: Object, _error: Option<Object>) { provide { Native } { post(this, .Disconnected { address: device_address(device) }) } }
+
+@c_fn("pocket_ble_services_found")
+pub fn on_services_found(this: std.ffi.Ptr<u8>, _cmd: objc.ObjcSel, device: Object, error: Option<Object>) { provide { Native } { post(this, .ServicesFound { address: device_address(device), error: error_text(error) }) } }
+
+@c_fn("pocket_ble_characteristics_found")
+pub fn on_characteristics_found(this: std.ffi.Ptr<u8>, _cmd: objc.ObjcSel, device: Object, service: Object, _error: Option<Object>) { provide { Native } { post(this, .CharacteristicsFound { address: device_address(device), service: attribute_uuid(service) }) } }
+
+@c_fn("pocket_ble_descriptors_found")
+pub fn on_descriptors_found(this: std.ffi.Ptr<u8>, _cmd: objc.ObjcSel, device: Object, characteristic: Object, _error: Option<Object>) { provide { Native } { post(this, .DescriptorsFound { address: device_address(device), place: place_of(characteristic) }) } }
+
+@c_fn("pocket_ble_notify_changed")
+pub fn on_notify_changed(this: std.ffi.Ptr<u8>, _cmd: objc.ObjcSel, device: Object, characteristic: Object, error: Option<Object>) { provide { Native } { post(this, .NotifyChanged { address: device_address(device), place: place_of(characteristic), error: error_text(error) }) } }
+
+@c_fn("pocket_ble_value_updated")
+pub fn on_value_updated(this: std.ffi.Ptr<u8>, _cmd: objc.ObjcSel, device: Object, characteristic: Object, error: Option<Object>) {
+    provide { Native } {
+        let data: Vec<u8> = if Native.value(characteristic) is .Some(value) { bytes_of(value) } else { [] }
+        post(this, .Value { address: device_address(device), place: place_of(characteristic), data: move data, error: error_text(error) })
+    }
+}
+
+@c_fn("pocket_ble_written")
+pub fn on_written(this: std.ffi.Ptr<u8>, _cmd: objc.ObjcSel, device: Object, characteristic: Object, error: Option<Object>) { provide { Native } { post(this, .Written { address: device_address(device), place: place_of(characteristic), error: error_text(error) }) } }
+
+@c_fn("pocket_ble_write_ready")
+pub fn on_write_ready(this: std.ffi.Ptr<u8>, _cmd: objc.ObjcSel, device: Object) { provide { Native } { post(this, .WriteReady { address: device_address(device) }) } }
+
+@c_fn("pocket_ble_services_gone")
+pub fn on_services_gone(this: std.ffi.Ptr<u8>, _cmd: objc.ObjcSel, device: Object, services: Object) {
+    provide { Native } { post(this, .ServicesGone { address: device_address(device), services: [attribute_uuid(service) for service in objects_of(.Some(services))] }) }
+}

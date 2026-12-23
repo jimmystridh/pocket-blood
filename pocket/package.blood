@@ -1,0 +1,5 @@
+/// Talk to a Pocket AI voice recorder: the protocol, sessions, downloads and the agent.
+Package {
+    name: "pocket"
+    ffi: Ffi { symbols: ["chmod"] }
+}

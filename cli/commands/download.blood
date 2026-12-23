@@ -1,0 +1,174 @@
+/// `download` and `download-all` (`sync`).
+namespace pocket_cli
+
+pub fn selection_from_flags(ctx: Ctx) -> pocket.Selection fails { Failure } { pocket.Selection { since: since_from_flags(ctx)?, overwrite: ctx.args.flag("overwrite") } }
+
+pub fn since_from_flags(ctx: Ctx) -> Option<str> fails { Failure } { if ctx.args.text("since") is .Some(date) { .Some(date_from_flag(date, "--since")?) } else { .None } }
+
+pub fn kilobytes(r: pocket.Recording) -> str { "~${pocket.group_thousands(r.estimated_bytes() / 1024)} KB" }
+
+pub fn run_download(ctx: Ctx) needs { CommandServices } fails { Failure, pocket.Error } {
+    let wanted = recording_from_flags(ctx)?
+    let store = ctx.store()
+    let path = if ctx.args.text("output") is .Some(output) { ctx.vars.expand(output) } else { store.path_for(wanted.id) }
+    let (address, key) = ctx.device()?
+    let turn = ctx.take_turn("download")?
+    defer turn.end()
+
+    let ui = ctx.ui
+    ui.note("Connecting to $address...")
+    let recording = listed_recording(ui, address, key, wanted)?
+    ui.line("Downloading ${recording.id} (${recording.duration_label()}, ${kilobytes(recording)})...")
+    let view = FetchView.of(ui)
+    view.start("${recording.id}")
+    let options = pocket.FetchOptions {}
+    let fetched = pocket.fetch(address, key, recording, options) { event => if !Interrupts.pending() { view.on(event) } } catch { e => {
+        view.finish()
+        check_not_interrupted()?
+        fail failure("download failed; nothing saved: $e")
+    } }
+    view.finish()
+    let saved = pocket.save_recording(path, recording, fetched.data, fetched.verified, .Ble) catch { e => fail failure("could not write $path: $e") }
+
+    ui.success("Saved ${pocket.group_thousands(saved.sidecar.size)} bytes to ${saved.path}")
+    if !fetched.verified { ui.warn("the device did not announce the size, so the copy is not verified; `delete --downloaded` keeps the recording on the device") }
+    let hooks = Hooks.start(ctx.args.text("exec"), ui)
+    hooks.submit(recording, saved)
+    let _ = hooks.finish()
+    ui.emit(Json.object([("saved", saved_json(recording, saved)), ("attempts", Json.number(fetched.attempts.to_u64()))]))
+}
+
+/// `wanted` as the device lists it. The listing gives the duration, which the download is checked
+/// against and which `delete --downloaded` later compares with.
+priv fn listed_recording(ui: Ui, address: str, key: pocket.SessionKey, wanted: pocket.Recording) -> pocket.Recording needs { pocket.Radio, std.sys.Clock, std.sys.Stdio, std.Log } fails { Failure, pocket.Error } {
+    let device = pocket.Pocket.connect(address, key)?
+    let listing: pocket.Listing = {
+        defer device.close()
+        device.list(wanted.id.date)?
+    }
+    for r in listing.recordings { if r.id == wanted.id { return r.clone() } }
+    if listing.complete { fail failure("${wanted.id} is not on the device") }
+    ui.warn("the listing of ${wanted.id.date} did not finish; downloading ${wanted.id} without its duration to check against")
+    wanted.clone()
+}
+
+/// Says what there is to download; returns whether there is anything.
+pub fn report_plan(ui: Ui, plan: pocket.Plan, selection: pocket.Selection) -> bool needs { std.sys.Stdio } {
+    if plan.listed == 0 { ui.line("No recordings on the device.") } else if plan.selected() == 0 {
+        ui.line("No recordings from ${selection.since.clone() ?? ""} on (${plan.listed} on the device).")
+    } else if plan.todo.len() == 0 {
+        ui.line("${plan.selected()} recording(s) to consider, all already downloaded (--overwrite downloads them again).")
+    } else {
+        let existing = if plan.existing.len() == 0 { "" } else { " (${plan.existing.len()} already downloaded)" }
+        ui.line(ui.paint("${plan.todo.len()} recording(s) to download$existing", .Bold))
+    }
+    plan.todo.len() > 0
+}
+
+/// What a batch of downloads did. Over WiFi it can end early, with recordings not attempted.
+pub struct Batch {
+    pub report: pocket.SyncReport
+    pub not_attempted: Vec<pocket.Recording> = []
+    pub link_lost: bool = false
+}
+
+/// Whether every recording of the batch was saved.
+pub fn Batch.is_complete(b: Batch) -> bool { b.report.failed.len() == 0 && b.not_attempted.len() == 0 }
+
+/// Says how a batch went; returns its JSON.
+pub fn report_batch(ui: Ui, store: pocket.Store, batch: Batch, todo: u64) -> Json needs { std.sys.Stdio } {
+    let report = batch.report
+    ui.line(ui.paint("\n${report.saved.len()} downloaded, ${report.failed.len()} failed (into ${store.root})", .Bold))
+    if batch.not_attempted.len() > 0 {
+        let why = if batch.link_lost { ": the Bluetooth link was lost. If the device does not connect again, press and hold its button to restart it" } else { "" }
+        ui.warn("${batch.not_attempted.len()} of $todo recording(s) were not attempted$why")
+    }
+    Json.object([
+        ("saved", Json.list([copy_json(s) for s in report.saved]))
+        ("failed", Json.list([failed_json(f.recording, "${f.error}") for f in report.failed]))
+        ("not_attempted", Json.list([recording_json(r) for r in batch.not_attempted]))
+        ("link_lost", Json.bool(batch.link_lost))
+    ])
+}
+
+priv fn copy_json(saved: pocket.Saved) -> Json {
+    Json.object([
+        ("path", Json.text(saved.path))
+        ("size", Json.number(saved.sidecar.size))
+        ("sha256", Json.text(saved.sidecar.sha256))
+        ("verified", Json.bool(saved.sidecar.verified))
+    ])
+}
+
+priv fn failed_json(r: pocket.Recording, why: str) -> Json {
+    let fields = recording_fields(r)
+    fields.push(("error", Json.text(why)))
+    Json.object(fields)
+}
+
+pub fn run_download_all(ctx: Ctx) needs { CommandServices } fails { Failure, pocket.Error } {
+    let selection = selection_from_flags(ctx)?
+    let store = ctx.store()
+    let (address, key) = ctx.device()?
+    let ui = ctx.ui
+    let result: Vec<(str, Json)> = []
+    let complete = {
+        let turn = ctx.take_turn("download-all")?
+        defer turn.end()
+        ui.note("Connecting to $address...")
+        let recordings = pocket.list_recordings(address, key, pocket.Timing {})?
+        check_not_interrupted()?
+        let plan = pocket.plan_downloads(store, recordings, selection)
+        result.push(("listed", Json.number(plan.listed)))
+        result.push(("existing", Json.number(plan.existing.len())))
+        if report_plan(ui, plan, selection) {
+            let batch = Batch { report: download_planned(ctx, store, plan.todo)? }
+            result.push(("downloads", report_batch(ui, store, batch, plan.todo.len())))
+            batch.is_complete()
+        } else { true }
+    }
+    if ctx.args.flag("delete_after") {
+        let deleted = delete_downloaded(ctx, store, selection.since, true)?
+        result.push(("deleted", deleted.json.clone()))
+        complete = complete && deleted.complete
+    }
+    ui.emit(Json.object(result))
+    if !complete { fail .Reported }
+}
+
+/// Downloads `todo` over Bluetooth, with `--exec` for each saved recording.
+priv fn download_planned(ctx: Ctx, store: pocket.Store, todo: Vec<pocket.Recording>) -> pocket.SyncReport needs { CommandServices } fails { Failure, pocket.Error } {
+    let (address, key) = ctx.device()?
+    let ui = ctx.ui
+    let hooks = Hooks.start(ctx.args.text("exec"), ui)
+    let view = FetchView.of(ui)
+    let current: Option<pocket.Recording> = .None
+    let options = pocket.FetchOptions {}
+    let outcome = try pocket.download_each(address, key, store, todo, options) { event => {
+        hooks.keep_going()
+        match event {
+            .Started { index, total, recording } => if !Interrupts.pending() {
+                ui.line("  [$index/$total] ${recording.id} (${kilobytes(recording)})")
+                view.start("${recording.id}")
+                current = .Some(recording.clone())
+            }
+            .Fetch { event: progress } => if !Interrupts.pending() { view.on(progress) }
+            .Saved { saved } => {
+                view.finish()
+                ui.success("    Saved ${pocket.group_thousands(saved.sidecar.size)} bytes${if saved.sidecar.verified { "" } else { " (not verified: no size announced)" }}")
+                if current is .Some(recording) { hooks.submit(recording, saved) }
+            }
+            .Failed { recording: _, error } => {
+                view.finish()
+                if !Interrupts.pending() { ui.error("    $error; nothing saved. Run again to retry.") }
+            }
+        }
+    } }
+    view.finish()
+    let _ = hooks.finish()
+    check_not_interrupted()?
+    match move outcome {
+        .Ok(report) => report
+        .Err(e) => fail e
+    }
+}

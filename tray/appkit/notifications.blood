@@ -1,0 +1,55 @@
+/// Notifications through the system's notification centre, which serves only an app bundle: run bare,
+/// the app logs them instead.
+namespace pocket_tray
+
+/// `UNAuthorizationOptionAlert | UNAuthorizationOptionSound`.
+priv const ALERT_AND_SOUND: u64 = 6
+/// `UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionList`.
+priv const BANNER_AND_LIST: u64 = 24
+
+priv fn is_in_bundle() -> bool needs { Kit } { Kit.bundle_identifier(Kit.main_bundle(Kit.bundle_cls())) is .Some(_) }
+
+/// Asks to notify, the first time.
+priv fn start_notifications(controller: Obj) needs { Kit, std.Unsafe, std.Log, objc.ClassRuntime, objc.BlockRuntime } {
+    if !is_in_bundle() {
+        std.Log.info("not in an app bundle: notifications are logged instead")
+        return
+    }
+    let center = Kit.retain(Kit.notification_center(Kit.center_cls()))
+    controller.set_word(IVAR_CENTER, center.raw)
+    Kit.set_delegate(center, controller)
+    let answered = Kit.answered() { granted, error => note_answer(granted, error) }
+    Kit.request_authorization(center, ALERT_AND_SOUND, answered)
+    objc.block_release(move answered)
+}
+
+priv fn note_answer(granted: bool, error: Option<Obj>) needs { Kit, std.Log } {
+    if granted { return }
+    let why = if error is .Some(e) { ": ${read_ns(.Some(Kit.describe(e)))}" } else { "" }
+    std.Log.info("notifications are not allowed$why")
+}
+
+/// Notifies; a notification with the same identifier is replaced.
+pub fn Obj.post_notice(controller: Obj, title: str, body: str, identifier: str) needs { Kit, std.Unsafe, std.Log, objc.ClassRuntime } {
+    std.Log.info("notification \"$title\": $body")
+    let .Some(center) = controller.object(IVAR_CENTER) else { return }
+    let content = new_object(Kit.content_cls())
+    Kit.set_title(content, ns(title))
+    Kit.set_body(content, ns(body))
+    Kit.add_request(center, Kit.notification_request(Kit.request_cls(), ns(identifier), content, .None), .None)
+}
+
+/// A notification was clicked. This can come on any thread; the front end is told like any click.
+@c_fn("pocket_tray_notice_clicked")
+pub fn on_notice_clicked(this: std.ffi.Ptr<u8>, _cmd: objc.ObjcSel, _center: Obj, response: Obj, completion: Completion) {
+    provide { Kit, std.Unsafe, objc.ClassRuntime } {
+        post_click(Obj { raw: this.raw() }, read_ns(.Some(Kit.identifier_of(Kit.request_of(Kit.notification_of(response))))))
+        completion.complete(0)
+    }
+}
+
+/// A notification came in while the app is active: it shows all the same.
+@c_fn("pocket_tray_notice_presented")
+pub fn on_notice_presented(_this: std.ffi.Ptr<u8>, _cmd: objc.ObjcSel, _center: Obj, _notification: Obj, completion: Completion) {
+    provide { Kit } { completion.complete(BANNER_AND_LIST) }
+}

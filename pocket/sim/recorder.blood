@@ -1,0 +1,109 @@
+/// The simulated device's recorder: started, paused, resumed and stopped from the app or the
+/// device's own buttons, streaming each frame live to a subscribed client as it is recorded, as
+/// firmware 1.8 does.
+namespace pocket
+
+/// One 144-byte frame is 36 ms of audio at 4000 bytes a second.
+priv const FRAME_INTERVAL: u64 = 36_000_000
+
+/// A recording under way.
+pub struct SimRecorder { id: u64, name: str, data: Vec<u8> = [], paused: bool = false, seed: u32 }
+
+/// Whole seconds recorded, which is also how the listing gives its duration.
+priv fn recorded_seconds(data: Vec<u8>) -> u32 { (data.len() / BYTES_PER_SECOND).to_u32() }
+
+/// The name a recording started at `at` gets in `mode`.
+pub fn sim_name_for(mode: Mode, at: std.time.Timestamp) -> str {
+    let digits = compact_utc(at)
+    if mode == .Call { "PH${digits[2..]}" } else { digits }
+}
+
+pub fn SimState.set_clock(mut s: SimState, at: std.time.Timestamp) {
+    s.clock_set_to = at
+    s.clock_set_at = s.now
+}
+
+pub fn SimState.device_time(s: SimState) -> std.time.Timestamp { std.time.Timestamp { ns: s.clock_set_to.ns + (s.now - s.clock_set_at).to_i64() } }
+
+/// What the device is doing.
+pub fn SimState.doing(s: SimState) -> DeviceState {
+    if s.recorder is .Some(r) { if r.paused { .Paused } else { .Recording } } else { .Idle }
+}
+
+/// `RT&<name>&<seconds>`, for a client that logs in while a recording runs.
+pub fn SimState.announce_recording(mut s: SimState) {
+    let line = if s.recorder is .Some(r) { "MCU&RT&${r.name}&${zero_padded(recorded_seconds(r.data).to_u64(), 5)}" } else { return }
+    s.notify(line)
+}
+
+/// Starts a recording, as `APP&STA` or the device's button does. Does nothing if one is already
+/// under way.
+pub fn SimState.start_recording(mut s: SimState) {
+    if s.recorder is .Some(_) { return }
+    let id = s.fresh_id()
+    let name = sim_name_for(s.mode, s.device_time())
+    s.recorder = .Some(SimRecorder { id, name: name.clone(), seed: 0x2545_f491 ^ id.to_u32() })
+    s.notify("MCU&REC&${s.mode.code()}")
+    s.notify("MCU&STA&$name")
+    s.after(FRAME_INTERVAL, .Frame { recorder: id })
+}
+
+pub fn SimState.record_frame(mut s: SimState, id: u64) {
+    let streams = s.authenticated() && s.subscribed() && (s.transfer is .None)
+    match std.Option.take(mut s.recorder) {
+        .Some(r) => {
+            if r.id == id {
+                if !r.paused {
+                    let from = r.data.len()
+                    r.seed = push_frame(mut r.data, r.seed)
+                    if streams { s.send_audio(r.data[from..]) }
+                }
+                s.after(FRAME_INTERVAL, .Frame { recorder: id })
+            }
+            s.recorder = .Some(move r)
+        }
+        .None => {}
+    }
+}
+
+/// Sets whether the recording under way is paused. False if that changes nothing.
+pub fn SimState.set_paused(mut s: SimState, paused: bool) -> bool {
+    match std.Option.take(mut s.recorder) {
+        .Some(r) => {
+            let changes = r.paused != paused
+            r.paused = paused
+            s.recorder = .Some(move r)
+            changes
+        }
+        .None => false
+    }
+}
+
+pub fn SimState.pause_recording(mut s: SimState) { if s.set_paused(true) { s.notify("MCU&PAU") } }
+pub fn SimState.resume_recording(mut s: SimState) { if s.set_paused(false) { s.notify("MCU&RESU") } }
+
+/// Stops and keeps the recording. Nothing answers a stop when idle.
+pub fn SimState.stop_recording(mut s: SimState) {
+    match std.Option.take(mut s.recorder) {
+        .Some(r) => {
+            let SimRecorder { name, data, .. } = move r
+            let duration_s = recorded_seconds(data)
+            s.setup.recordings.push(SimFile { date: name_date(name) ?? "unknown", name: move name, data: move data, duration_s })
+            sort_files(mut s.setup.recordings)
+            s.notify("MCU&STO")
+        }
+        .None => {}
+    }
+}
+
+/// Presses the record button: starts a recording, or stops the one under way.
+pub fn SimState.press_record(mut s: SimState) { if s.recorder is .Some(_) { s.stop_recording() } else { s.start_recording() } }
+
+/// Presses the pause button: pauses the recording, or resumes it.
+pub fn SimState.press_pause(mut s: SimState) { if s.doing() == .Paused { s.resume_recording() } else { s.pause_recording() } }
+
+/// Moves the side switch, which the device reports as `MCU&REC&<position>`.
+pub fn SimState.set_mode(mut s: SimState, mode: Mode) {
+    s.notify("MCU&REC&${mode.code()}")
+    s.mode = mode.clone()
+}

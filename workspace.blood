@@ -1,0 +1,3 @@
+Workspace {
+    members: ["pocket", "bluetooth", "cli", "tray", "tray-bundle", "bench", "vendor/objc", "vendor/toml"]
+}

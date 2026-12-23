@@ -1,0 +1,142 @@
+/// Clients that share the agent's connection, in this process.
+namespace pocket
+
+priv fn record_as_client() -> StartedRecording needs { Radio, std.sys.Clock, std.Log } fails { Error } {
+    let pocket = near_pocket()?
+    defer Pocket.close(move pocket)
+    let _ = pocket.battery()?
+    pocket.start_recording()?
+}
+
+/// A client that sends `payload` and waits for nothing.
+pub fn hasty_client(client: u64, payload: str) needs { AgentDoor } {
+    AgentDoor.post(.Open { client })
+    AgentDoor.post(.Write { client, payload: payload.clone() })
+}
+
+test "clients share the connection, with the key checked by the agent" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.Log.Null, std.tasks.PoolTasks, Stage.Of(2), Radio.Sim(SimSetup { poll: STEP }), Doorbell.Quiet, AgentDesk.Live(false, .Some(STEP)), CredentialSource.Unchanged } {
+        let config = staged_config(SIM_KEY)?
+        scope {
+            let agent = fork { act_out(config) }
+            defer finish(move agent)
+            let _ = until_synced()?
+            provide { Radio.Near } {
+                let started = record_as_client()?
+                assert SimDevice.is_connected()
+                let _ = until("recording", has_recording)?
+                
+                let late = near_pocket()?
+                defer Pocket.close(move late)
+                let mark: u64 = 0
+                let told = late.next_event(mut mark, std.sys.Clock.now() + SECOND)
+                assert (if told is .Some(.RecordingInProgress { name, .. }) { name.clone() } else { "" }) == started.name
+                assert late.stop_recording()? == .Stopped
+                let connection = Connection.open(SIM_ADDRESS)?
+                let refused = try {
+                    connection.authenticate(SessionKey.parse("WRONGKEY00000000")?)?.close()
+                    false
+                } catch { Error.KeyRejected => true, _ => false }
+                assert refused
+                assert SimDevice.is_connected()
+                assert sent("APP&SK&") == 1
+            }
+        }
+    }
+}
+
+test "clients take turns with the device" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.Log.Null, std.tasks.PoolTasks, Stage.Of(2), Radio.Sim(SimSetup { recordings: [sim_file("2026-12-01", "20261201093000", 1), sim_file("2026-12-02", "20261202093000", 1)], poll: STEP }), Doorbell.Quiet, AgentDesk.Live(false, .Some(STEP)), CredentialSource.Unchanged } {
+        let config = staged_config(SIM_KEY)?
+        scope {
+            let agent = fork { act_out(config) }
+            defer finish(move agent)
+            let _ = until_synced()?
+            provide { Radio.Near } {
+                hasty_client(FIRST_CLIENT, "APP&BAT")
+                hasty_client(FIRST_CLIENT + 1, "APP&LIST_DIRS")
+                let before = sent("APP&LIST_DIRS")
+                pause(SECOND)
+                assert sent("APP&LIST_DIRS") == before
+                AgentDoor.post(.Write { client: FIRST_CLIENT, payload: "APP&LIST_DIRS" })
+                pause(SECOND)
+                assert sent("APP&LIST_DIRS") == before + 1
+                AgentDoor.post(.Leave { client: FIRST_CLIENT })
+                pause(SECOND)
+                assert sent("APP&LIST_DIRS") == before + 2
+                AgentDoor.post(.Leave { client: FIRST_CLIENT + 1 })
+                let next = near_pocket()?
+                defer Pocket.close(move next)
+                assert next.list_dates()?.0.len() == 2
+            }
+        }
+    }
+}
+
+test "what a client that left had asked for is not carried out" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.Log.Null, std.tasks.PoolTasks, Stage.Of(2), Radio.Sim(SimSetup { poll: STEP }), Doorbell.Quiet, AgentDesk.Live(false, .Some(STEP)), CredentialSource.Unchanged } {
+        let config = staged_config(SIM_KEY)?
+        scope {
+            let agent = fork { act_out(config) }
+            defer finish(move agent)
+            let _ = until_synced()?
+            provide { Radio.Near } {
+                hasty_client(FIRST_CLIENT, "APP&BAT")
+                hasty_client(FIRST_CLIENT + 1, "APP&USB&1")
+                pause(SECOND)
+                AgentDoor.post(.Leave { client: FIRST_CLIENT + 1 })
+                AgentDoor.post(.Leave { client: FIRST_CLIENT })
+                pause(SECOND)
+                assert !SimDevice.usb()
+                assert sent("APP&USB&1") == 0
+            }
+        }
+    }
+}
+
+test "a download after one given up on is its own" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.Log.Null, std.tasks.PoolTasks, Stage.Of(2), Radio.Sim(SimSetup { poll: STEP }), Doorbell.Quiet, AgentDesk.Live(false, .Some(STEP)), CredentialSource.Unchanged } {
+        let config = staged_config(SIM_KEY)?
+        scope {
+            let agent = fork { act_out(config) }
+            defer finish(move agent)
+            let _ = until_synced()?
+            SimDevice.add_recording(sim_file("2026-12-01", "20261201093000", 100))
+            SimDevice.add_recording(sim_file("2026-12-01", "20261201103000", 10))
+            provide { Radio.Near } {
+                for run in 0..6 {
+                    hasty_client(FIRST_CLIENT, "APP&U&2026-12-01&20261201093000")
+                    pause((500 + run * 7) * MILLISECOND)
+                    AgentDoor.post(.Leave { client: FIRST_CLIENT })
+                    let second = near_pocket()?
+                    defer Pocket.close(move second)
+                    let got = second.download_ble(RecordingId.parse("2026-12-01", "20261201103000")?) { _ => {} }?
+                    let whole = SimDevice.recording("2026-12-01", "20261201103000").get()?
+                    assert got.data == whole
+                }
+            }
+        }
+    }
+}
+
+test "another client's answer is not taken for one's own" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.Log.Null, std.tasks.PoolTasks, Stage.Of(2), Radio.Sim(SimSetup { recordings: [sim_file("2026-12-01", "20261201093000", 1), sim_file("2026-12-02", "20261202093000", 1)], poll: STEP }), Doorbell.Quiet, AgentDesk.Live(false, .Some(STEP)), CredentialSource.Unchanged } {
+        let config = staged_config(SIM_KEY)?
+        scope {
+            let agent = fork { act_out(config) }
+            defer finish(move agent)
+            let _ = until_synced()?
+            provide { Radio.Near } {
+                let second = near_pocket()?
+                defer Pocket.close(move second)
+                hasty_client(FIRST_CLIENT, "APP&BAT")
+                SimDevice.set_faults(Faults { truncated_dates: 1 })
+                AgentDoor.post(.Write { client: FIRST_CLIENT, payload: "APP&LIST_DIRS" })
+                AgentDoor.post(.Leave { client: FIRST_CLIENT })
+                let before = sent("APP&LIST_DIRS")
+                assert second.list_dates()?.0.len() == 2
+                assert sent("APP&LIST_DIRS") == before + 2
+            }
+        }
+    }
+}

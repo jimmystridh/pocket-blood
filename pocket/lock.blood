@@ -1,0 +1,52 @@
+/// One process at a time per device.
+///
+/// The Pocket takes one connection at a time, and two processes downloading or deleting at once (a
+/// `watch` service and a manual `download-all`, say) would fight over it. A [[DeviceLock]] is an
+/// advisory lock on a file: held until released, or until the process dies.
+///
+/// Who holds it is noted in a file beside it, `<lock>.holder`.
+namespace pocket
+
+/// An exclusive advisory lock on a file, held until [[DeviceLock.release]].
+pub linear struct DeviceLock { priv file: std.os.Fd, priv path: str }
+
+/// Takes the lock at `path`, creating the file (and its folder) if needed, and notes `holder` beside
+/// it so a process that finds it taken can say who has it.
+///
+/// Fails at once with [[Error.Locked]] if another process holds it.
+pub fn DeviceLock.acquire(path: str, holder: str) -> DeviceLock needs { std.sys.Fs, std.Log } fails { Error } {
+    std.sys.Fs.make_dir_all(parent_folder(path)) catch { e => fail io_error("could not create the folder of the lock file $path", e) }
+    let file = std.sys.Fs.open(path, .ReadWriteCreate) catch { e => fail io_error("could not open the lock file $path", e) }
+    std.sys.Fs.lock(file, .ExclusiveNonBlocking) catch { e => {
+        close_quietly(move file)
+        if e.kind is .WouldBlock { fail .Locked { holder: noted_holder(path) } }
+        fail io_error("could not lock the lock file $path", e)
+    } }
+    let note = "$holder\n"
+    write_note(holder_path(path), note) catch { e => std.Log.debug("could not note the lock holder: ${io_message(e)}") }
+    DeviceLock { file: move file, path: path.clone() }
+}
+
+priv fn write_note(path: str, note: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer close_quietly(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(note))?
+}
+
+priv fn noted_holder(path: str) -> str needs { std.sys.Fs } {
+    let noted = (std.sys.Fs.read_text(holder_path(path)) catch { _ => "" }).trim()
+    if noted.len() == 0 { "unknown" } else { noted }
+}
+
+/// The lock file.
+pub fn DeviceLock.path(l: DeviceLock) -> str { l.path.clone() }
+
+/// Where the holder of the lock at `path` is noted.
+pub fn holder_path(path: str) -> str { "$path.holder" }
+
+pub fn DeviceLock.release(move l: DeviceLock) needs { std.sys.Fs } {
+    let DeviceLock { file, path } = move l
+    remove_quietly(holder_path(path))
+    std.sys.Fs.lock(file, .Unlock) catch { _ => {} }
+    close_quietly(move file)
+}

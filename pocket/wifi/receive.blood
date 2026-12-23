@@ -1,0 +1,111 @@
+/// Reading one file from the transfer socket.
+namespace pocket
+
+/// How long [[receive_file]] waits for data, in nanoseconds.
+@derive(Copy, Eq)
+pub struct ReceiveOptions {
+    /// For the first byte, after the switch to WiFi.
+    pub first_byte_timeout: u64 = 15_000_000_000
+    /// Between bytes after that.
+    pub idle_timeout: u64 = 15_000_000_000
+    /// For the end marker once the file is complete.
+    pub marker_timeout: u64 = 3_000_000_000
+}
+
+/// A file read from the transfer socket.
+pub struct ReceivedFile {
+    /// Exactly the announced number of bytes.
+    pub data: Vec<u8>
+    /// Whether the 10-byte end marker followed. A missing marker does not fail an otherwise complete
+    /// file.
+    pub marker_ok: bool
+}
+
+/// The caller asked to stop.
+@derive(Copy, Eq, Show)
+pub struct WifiStopped {}
+
+/// The size is the device's word, so memory for more than this is taken only as it fills.
+priv const MAX_PREALLOCATED: u64 = 16_777_216
+priv const READ_SIZE: u64 = 65_536
+
+/// Reads exactly `size` bytes from `socket`, then the end marker.
+///
+/// Fails with [[WifiError.Dropped]] if the connection closes or resets before any of the file arrived,
+/// with [[WifiError.Incomplete]] if it ends or stalls part way (the caller may try again on a fresh
+/// access point after either), and with [[WifiError.Transfer]] if nothing ever arrives.
+///
+/// `before_wait` is called before every wait and gives until when that one may last at most, so that
+/// the caller can do other things in between, or `None` to stop.
+pub fn receive_file(socket: SocketId, size: u64, options: ReceiveOptions, progress: TransferProgress -> (), before_wait: () -> Option<u64>) -> ReceivedFile needs { TransferSocket, std.sys.Clock, std.Log } fails { WifiError, WifiStopped } {
+    let data: Vec<u8> = Vec.with_capacity(std.num.min<u64>(size, MAX_PREALLOCATED))
+    let tail: Vec<u8> = []
+    let timeout = options.first_byte_timeout
+    while data.len() < size {
+        let received = data.len()
+        let read = try { read_within(socket, READ_SIZE, timeout, before_wait)? } catch {
+            WifiStopped {} => fail WifiStopped {}
+            std.sys.IoError { kind, path } => fail ended_early(data, size, "connection lost at $received of $size bytes: ${io_message(std.sys.IoError { kind, path })}")
+        }
+        match read {
+            .TimedOut => {
+                if received == 0 { fail .Transfer { reason: "no data after ${seconds_text(timeout)}s (expected $size bytes)" } }
+                fail ended_early(data, size, "stalled at $received bytes after ${seconds_text(timeout)}s (expected $size bytes)")
+            }
+            // Depending on the platform, a reset can also read as a close.
+            .Closed => fail ended_early(data, size, "the device closed the connection at $received of $size bytes")
+            .Data { bytes } => {
+                let body = std.num.min<u64>(bytes.len(), size - received)
+                data.push_bytes(bytes[0..body])
+                tail.push_bytes(bytes[body..])
+            }
+        }
+        timeout = if ends_with_marker(data) { options.marker_timeout } else { options.idle_timeout }
+        progress(TransferProgress { received: data.len(), total: .Some(size) })
+    }
+    while tail.len() < END_MARKER.len() {
+        // The file is complete; a reset or silence here only costs the marker.
+        let read = try { read_within(socket, END_MARKER.len() - tail.len(), options.marker_timeout, before_wait)? } catch {
+            WifiStopped {} => fail WifiStopped {}
+            std.sys.IoError { .. } => SocketRead.Closed
+        }
+        if read is .Data { bytes } { tail.push_bytes(bytes) } else { break }
+    }
+    if data.len() > 0 && data[0] != MP3_SYNC_WORD[0] { std.Log.warn("the file does not start with an MP3 frame but with ${hex_text(data[0..std.num.min<u64>(data.len(), 4)])}") }
+    ReceivedFile { data: move data, marker_ok: tail.len() >= END_MARKER.len() && std.bytes.eq(tail[0..END_MARKER.len()], END_MARKER) }
+}
+
+/// The next read, given up on after `timeout`.
+priv fn read_within(socket: SocketId, max: u64, timeout: u64, before_wait: () -> Option<u64>) -> SocketRead needs { TransferSocket, std.sys.Clock } fails { std.sys.IoError, WifiStopped } {
+    let deadline = std.sys.Clock.now() + timeout
+    loop {
+        let .Some(wake) = before_wait() else { fail WifiStopped {} }
+        let read = TransferSocket.read(socket, max, std.num.min<u64>(deadline, wake))?
+        if !(read is .TimedOut) || std.sys.Clock.now() >= deadline { return move read }
+    }
+}
+
+priv fn ends_with_marker(data: [u8]) -> bool { data.len() >= END_MARKER.len() && std.bytes.eq(data[data.len() - END_MARKER.len()..], END_MARKER) }
+
+priv fn ended_early(data: [u8], expected: u64, message: str) -> WifiError {
+    if data.len() == 0 { return .Dropped { reason: message.clone() } }
+    if !ends_with_marker(data) { return .Incomplete { reason: message.clone() } }
+    let sent = data.len() - END_MARKER.len()
+    .Incomplete { reason: "the device finished after $sent of $expected bytes; ${expected - sent} went missing on the way" }
+}
+
+priv fn hex_text(bytes: [u8]) -> str {
+    let digits: Vec<u8> = []
+    for b in bytes { digits.push_hex(b.to_u64(), 2, .Lower) }
+    std.text.from_utf8_lossy(digits)
+}
+
+/// `ns` in seconds, without a fraction when there is none.
+pub fn seconds_text(ns: u64) -> str {
+    let whole = ns / SECOND
+    let millis = ns % SECOND / MILLISECOND
+    if millis == 0 { return "$whole" }
+    let digits: str = "${1000 + millis}"[1..].clone()
+    while digits.ends_with("0") { digits = digits[0..digits.len() - 1].clone() }
+    "$whole.$digits"
+}

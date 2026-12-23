@@ -1,0 +1,501 @@
+/// An in-memory Pocket that speaks the protocol, for testing without hardware.
+///
+/// [[Radio.Sim]] is the device: its session key, firmware, recordings and access point. It serves
+/// [[Radio]], so it plugs in wherever the Bluetooth layer does, and [[TransferSocket]] and
+/// [[HostWifi]] stand in for the WiFi transfer socket and this machine's WiFi. [[SimDevice]] is
+/// the test's hand on it. Everything it does with time goes through [[std.sys.Clock]], so tests
+/// run on a clock that only moves when something waits.
+///
+/// [[Faults]] scripts the misbehaviour seen on real devices: links that drop mid-transfer,
+/// firmware 1.8.9's duplicate notifications, listings that arrive incomplete, access points that
+/// ignore `WIFIO`, transfer connections reset before any data.
+///
+/// What the simulator assumes where the real device is unknown: commands other than `SK` get no
+/// answer before a key is accepted; a transfer of a recording that does not exist is answered
+/// `MCU&U&0` and `MCU&OFF`.
+namespace pocket
+
+/// The pause after each 4096-byte block over Bluetooth: about 64 KB/s, as the real device manages
+/// to a phone.
+priv const BLE_BLOCK_INTERVAL: u64 = 64_000_000
+/// The payload of a notification with a 247-byte MTU.
+priv const BLE_PACKET: u64 = 244
+
+/// The address the simulated device advertises under.
+pub const SIM_ADDRESS: str = "SIM-POCKET-0001"
+/// The session key a new simulator is paired with.
+pub const SIM_KEY: str = "SIMKEY0123456789"
+
+/// Misbehaviour to script. Counters apply to the next occurrences and count down.
+pub struct Faults {
+    /// Firmware 1.8.9: every block's closing notification is sent twice (upstream #42).
+    pub duplicate_block_tails: bool = false
+    /// For each of the next Bluetooth transfers, drop the link after this many bytes.
+    pub drop_link_after: Vec<u64> = []
+    /// For each of the next Bluetooth transfers, stop sending (without `OFF`) after this many
+    /// bytes.
+    pub stall_after: Vec<u64> = []
+    /// The next transfers do not announce their size.
+    pub unannounced_transfers: u32 = 0
+    /// The next listings (`LIST&`) end without their `MCU&LIST&<n>` line.
+    pub truncated_listings: u32 = 0
+    /// Listings answered in full before `truncated_listings` starts.
+    pub complete_listings_first: u32 = 0
+    /// The next session keys get no answer.
+    pub silent_logins: u32 = 0
+    /// The next deletes are answered but not carried out.
+    pub ignored_deletes: u32 = 0
+    /// The next connection attempts fail.
+    pub failed_connects: u32 = 0
+    /// How long each connection takes to come up (a real one takes a second or two).
+    pub connect_delay: u64 = 0
+    /// Every reply notification is delivered this many times (BlueZ tends to deliver each about
+    /// four times).
+    pub reply_copies: u32 = 1
+    /// Keep the link after pairing, instead of dropping it about a second later as the real
+    /// device does.
+    pub keep_link_after_pairing: bool = false
+    /// The next `APP&WIFIO` commands are ignored.
+    pub ignored_wifi_ups: u32 = 0
+    /// The next `APP&WIFIO` commands that follow an `APP&WIFIC` are ignored, as a 1.8 device did
+    /// after a reset transfer.
+    pub ignored_wifi_ups_after_restart: u32 = 0
+    /// For each of the next WiFi transfers, end the connection after this many bytes.
+    pub wifi_resets: Vec<WifiReset> = []
+    /// For each of the next WiFi transfers, lose this many bytes from the middle of the file and
+    /// hold the connection open after the end marker, as a 1.8 device did.
+    pub lost_wifi_bytes: Vec<u64> = []
+    /// The next WiFi transfers end without the end marker.
+    pub missing_end_markers: u32 = 0
+    /// The next switches to WiFi are acknowledged, but nothing is ever sent on the open
+    /// connection.
+    pub silent_wifi_transfers: u32 = 0
+    /// The next USB switches are carried out, but answered without a state (`MCU&USB`).
+    pub stateless_usb_replies: u32 = 0
+    /// USB switches are answered with the current state but never carried out.
+    pub stuck_usb: bool = false
+    /// The next `APP&GET&USB` queries get no answer.
+    pub silent_usb_queries: u32 = 0
+    /// The device answers nothing, though the link stays up.
+    pub mute: bool = false
+    /// Looking for the device fails, as with Bluetooth off.
+    pub adapter_off: bool = false
+    /// The next command that starts with this never goes out, and writing it fails after 10 s, as
+    /// over Bluetooth.
+    pub stuck_command: Option<str> = .None
+    /// The next lists of dates (`LIST_DIRS`) end without their `MCU&DIRS_SUM&<n>` line.
+    pub truncated_dates: u32 = 0
+}
+
+/// How a scripted WiFi transfer ends early: after how many bytes of the file, and whether by a
+/// reset (an error on read) rather than a clean close.
+@derive(Copy, Eq)
+pub struct WifiReset { pub after_bytes: u64, pub abort: bool }
+
+/// A recording on the simulated device. Names are not validated, so unsafe ones can be tested.
+pub struct SimFile { pub date: str, pub name: str, pub data: Vec<u8>, pub duration_s: u32 }
+
+/// A recording of `seconds` of generated MP3 audio.
+pub fn sim_file(date: str, name: str, seconds: u32) -> SimFile { sim_file_of(date, name, mp3_audio(seconds)) }
+
+/// A recording with the given contents; its listed duration is the size at 4000 bytes per second,
+/// rounded down.
+pub fn sim_file_of(date: str, name: str, move data: Vec<u8>) -> SimFile {
+    let duration_s: u32 = (data.len() / BYTES_PER_SECOND).to_u32()
+    SimFile { date: date.clone(), name: name.clone(), data: move data, duration_s }
+}
+
+/// What a simulated device starts as: by default firmware 1.8.9, paired with [[SIM_KEY]], with no
+/// recordings. A `key` of `None` is a device fresh from a hardware reset, which takes the first
+/// key it is sent.
+pub struct SimSetup {
+    pub address: str = "SIM-POCKET-0001"
+    pub key: Option<str> = .Some("SIMKEY0123456789")
+    pub firmware: str = "1.8.9"
+    pub battery: u8 = 80
+    pub free_mb: u64 = 60_846
+    pub recordings: Vec<SimFile> = []
+    /// Other devices advertising nearby, seen by scans but never connected to.
+    pub neighbours: Vec<Advertisement> = []
+    pub faults: Faults = Faults {}
+    /// How often a wait looks for [[Radio.interrupt]]. Only a device that runs on the real clock
+    /// beside other tasks needs it.
+    pub poll: u64 = 18_446_744_073_709_551_615
+}
+
+pub struct SimConn { id: u64, authenticated: bool = false, audio_subscribed: bool = false }
+
+/// The events of one connection its client has not taken yet.
+pub struct SimInbox { link: u64, events: std.VecDeque<Arrival> = std.VecDeque.new() }
+
+pub struct SimTransfer { id: u64, data: Vec<u8>, switched: bool = false }
+
+/// Something the device does later on its own.
+pub enum SimAction {
+    /// Ends a connection, if it is still the current one.
+    DropLink { conn: u64 }
+    /// Records the next frame.
+    Frame { recorder: u64 }
+    /// Sends the next block of a Bluetooth transfer.
+    Stream { conn: u64, transfer: u64, from: u64, sent: u64, drop_after: Option<u64>, stall_after: Option<u64> }
+    /// The access point can take a client.
+    ApReady { generation: u64 }
+    /// A device switched to WiFi without a connection open gives up.
+    Shut { conn: u64 }
+    /// Repeats the size and sends a file on the transfer socket.
+    SendWifi { conn: u64, socket: u64, data: Vec<u8>, reset: Option<WifiReset>, lost: Option<u64>, marker: bool }
+}
+
+pub struct SimEntry { at: u64, action: SimAction }
+
+pub struct SimState {
+    priv now: u64
+    priv setup: SimSetup
+    priv name: str = "PKT01_GREY_SIM00001"
+    priv usb: bool = false
+    /// What the clock was last set to (`YYYYMMDDHHmmss`).
+    priv clock: Option<str> = .None
+    priv clock_set_to: std.time.Timestamp
+    priv clock_set_at: u64
+    priv mode: Mode = .Conversation
+    priv recorder: Option<SimRecorder> = .None
+    priv advertising: bool = true
+    priv rssi: i16 = -60
+    priv conn: Option<SimConn> = .None
+    priv inboxes: Vec<SimInbox> = []
+    priv next_id: u64 = 0
+    priv commands: Vec<str> = []
+    priv transfer: Option<SimTransfer> = .None
+    priv schedule: Vec<SimEntry> = []
+    priv ap: SimAp = SimAp {}
+    priv interrupted: bool = false
+    /// The next find or connect is to end as if the device were not there.
+    priv given_up: bool = false
+}
+
+pub fn sim_state(move setup: SimSetup, now: u64) -> SimState {
+    sort_files(mut setup.recordings)
+    SimState { now, setup: move setup, clock_set_to: sim_default_clock(), clock_set_at: now }
+}
+
+/// The clock a new simulator starts with, until `APP&T&` sets it: 2026-12-07T12:00:00Z.
+priv fn sim_default_clock() -> std.time.Timestamp { std.time.Timestamp { ns: 1_796_644_800_000_000_000 } }
+
+priv fn sort_files(mut files: Vec<SimFile>) {
+    files.sort_by { a, b => match std.text.cmp(a.date, b.date) { .Equal => std.text.cmp(a.name, b.name), .Less => .Less, .Greater => .Greater } }
+}
+
+pub fn SimState.fresh_id(mut s: SimState) -> u64 {
+    s.next_id += 1
+    s.next_id
+}
+
+pub fn SimState.after(mut s: SimState, delay: u64, move action: SimAction) {
+    let at = s.now + delay
+    let i = s.schedule.len()
+    while i > 0 && s.schedule[i - 1].at > at { i -= 1 }
+    s.schedule.insert(i, SimEntry { at, action: move action }) catch { NotFound { .. } => {} }
+}
+
+/// Lets the device do everything it had to do up to `now`.
+pub fn SimState.run_until(mut s: SimState, now: u64) {
+    while s.schedule.len() > 0 && s.schedule[0].at <= now {
+        if s.schedule.try_remove(0) is .Some(entry) {
+            s.now = std.num.max<u64>(s.now, entry.at)
+            s.perform(entry.action)
+        }
+    }
+    s.now = std.num.max<u64>(s.now, now)
+}
+
+pub fn SimState.perform(mut s: SimState, action: SimAction) {
+    match action {
+        .DropLink { conn } => if s.conn_id() == .Some(conn) { s.drop_link() }
+        .Frame { recorder } => s.record_frame(recorder)
+        .Stream { conn, transfer, from, sent, drop_after, stall_after } => s.stream_block(conn, transfer, from, sent, drop_after, stall_after)
+        .ApReady { generation } => if s.ap.up && s.ap.generation == generation { s.ap.status = if s.ap.client_joined { .ClientJoined } else { .WaitingForClient } }
+        .Shut { conn } => if s.conn_id() == .Some(conn) { s.reply("MCU&SHUT") }
+        .SendWifi { conn, socket, data, reset, lost, marker } => s.send_wifi(conn, socket, data, reset, lost, marker)
+    }
+}
+
+pub fn SimState.conn_id(s: SimState) -> Option<u64> { if s.conn is .Some(conn) { .Some(conn.id) } else { .None } }
+pub fn SimState.authenticated(s: SimState) -> bool { if s.conn is .Some(conn) { conn.authenticated } else { false } }
+pub fn SimState.subscribed(s: SimState) -> bool { if s.conn is .Some(conn) { conn.audio_subscribed } else { false } }
+
+pub fn SimState.post(mut s: SimState, link: u64, move event: LinkEvent) {
+    for i in 0..s.inboxes.len() {
+        if s.inboxes[i].link == link {
+            s.inboxes[i].events.push_back(Arrival { at: s.now, event: move event })
+            return
+        }
+    }
+}
+
+pub fn SimState.reply(mut s: SimState, text: str) {
+    if s.conn_id() is .Some(link) { for _ in 0..std.num.max<u32>(s.setup.faults.reply_copies, 1) { s.post(link, .Reply { text: text.clone() }) } }
+}
+
+/// A message the device sends on its own, to an authenticated client only.
+pub fn SimState.notify(mut s: SimState, text: str) { if s.authenticated() { s.reply(text) } }
+
+pub fn SimState.send_audio(mut s: SimState, packet: [u8]) { if s.conn_id() is .Some(link) { s.post(link, .Audio { bytes: packet.to_vec() }) } }
+
+pub fn SimState.drop_link(mut s: SimState) {
+    if s.conn_id() is .Some(link) { s.post(link, .Disconnected) }
+    s.conn = .None
+    s.transfer = .None
+}
+
+pub fn SimState.advertisement(s: SimState) -> Advertisement { Advertisement { address: s.setup.address.clone(), name: .Some(s.name.clone()), rssi: .Some(s.rssi) } }
+
+pub fn SimState.visible(s: SimState) -> bool { s.advertising && (s.conn is .None) }
+
+pub fn SimState.scan(s: SimState) -> Vec<Advertisement> {
+    let found: Vec<Advertisement> = []
+    if s.visible() { found.push(s.advertisement()) }
+    found.append_cloned(s.setup.neighbours)
+    found
+}
+
+/// What happened to a request of the client.
+pub enum SimAnswer { Done, Failed { error: Error } }
+
+pub enum SimConnect { Open { link: LinkId }, Failed { error: Error } }
+
+pub fn SimState.connect(mut s: SimState, address: str) -> SimConnect {
+    if s.setup.faults.failed_connects > 0 {
+        s.setup.faults.failed_connects -= 1
+        return .Failed { error: link_error("simulated connection failure") }
+    }
+    if !s.visible() || !same_address(s.setup.address, address) { return .Failed { error: .DeviceNotFound { address: address.clone() } } }
+    let id = s.fresh_id()
+    s.conn = .Some(SimConn { id })
+    s.inboxes.push(SimInbox { link: id })
+    .Open { link: LinkId { raw: id } }
+}
+
+pub fn SimState.disconnect(mut s: SimState, link: LinkId) {
+    if s.conn_id() == .Some(link.raw) {
+        s.conn = .None
+        s.transfer = .None
+    }
+    s.inboxes.retain { inbox => inbox.link != link.raw }
+}
+
+pub fn SimState.subscribe(mut s: SimState, link: LinkId, on: bool) -> SimAnswer {
+    if s.conn_id() != .Some(link.raw) { return .Failed { error: link_error("not connected") } }
+    s.conn = .Some(SimConn { id: link.raw, authenticated: s.authenticated(), audio_subscribed: on })
+    .Done
+}
+
+/// Whether the next write is the one scripted to get stuck.
+pub fn SimState.take_stuck(mut s: SimState, payload: str) -> bool {
+    let stuck = if s.setup.faults.stuck_command is .Some(prefix) { payload.starts_with(prefix) } else { false }
+    if stuck { s.setup.faults.stuck_command = .None }
+    stuck
+}
+
+pub fn SimState.interrupt(mut s: SimState, give_up: bool) {
+    s.interrupted = true
+    s.given_up = s.given_up || give_up
+}
+
+pub fn SimState.take_given_up(mut s: SimState) -> bool {
+    let given_up = s.given_up
+    s.given_up = false
+    given_up
+}
+
+/// What the client's next look at a link finds: an event, or when to look again if anything is
+/// going to happen.
+pub enum SimLook { Ready { arrival: Arrival }, Wait { until: Option<u64> }, Interrupted }
+
+pub fn SimState.look(mut s: SimState, link: LinkId) -> SimLook {
+    for i in 0..s.inboxes.len() {
+        if s.inboxes[i].link == link.raw {
+            if s.inboxes[i].events.pop_front() is .Some(arrival) { return .Ready { arrival: move arrival } }
+        }
+    }
+    if s.interrupted {
+        s.interrupted = false
+        return .Interrupted
+    }
+    let next = if s.schedule.len() > 0 { s.schedule[0].at } else { std.u64.MAX }
+    .Wait { until: .Some(std.num.min<u64>(next, s.now.saturating_add(s.setup.poll))) }
+}
+
+pub fn SimState.handle(mut s: SimState, link: LinkId, text: str) -> SimAnswer {
+    if s.conn_id() != .Some(link.raw) { return .Failed { error: link_error("not connected") } }
+    s.commands.push(text.clone())
+    if !text.starts_with(COMMAND_PREFIX) { return .Done }
+    let command: str = text[COMMAND_PREFIX.len()..].clone()
+    if command.starts_with("SK&") { s.login(command[3..].clone()) }
+    else if s.authenticated() && !s.setup.faults.mute { s.command(command) }
+    .Done
+}
+
+pub fn SimState.accept_client(mut s: SimState) {
+    if s.conn_id() is .Some(id) { s.conn = .Some(SimConn { id, authenticated: true, audio_subscribed: s.subscribed() }) }
+}
+
+pub fn SimState.login(mut s: SimState, key: str) {
+    if s.setup.faults.silent_logins > 0 {
+        s.setup.faults.silent_logins -= 1
+        return
+    }
+    if s.setup.key is .None {
+        s.setup.key = .Some(key.clone())
+        s.accept_client()
+        s.reply("MCU&SK&OK")
+        s.reply("MCU&WIFIO")
+        if !s.setup.faults.keep_link_after_pairing { if s.conn_id() is .Some(conn) { s.after(SECOND, .DropLink { conn }) } }
+        return
+    }
+    if s.setup.key == .Some(key.clone()) {
+        s.accept_client()
+        s.reply("MCU&SK&OK")
+        s.announce_recording()
+    } else {
+        s.reply("MCU&SK&ERR")
+        s.drop_link()
+    }
+}
+
+priv fn zero_padded(value: u64, width: u64) -> str {
+    let digits = "$value"
+    let out = ""
+    for _ in digits.len()..std.num.max<u64>(width, digits.len()) { out.push("0") }
+    out.push(digits)
+    out
+}
+
+priv fn flag(on: bool) -> str { if on { "1" } else { "0" } }
+
+pub fn SimState.command(mut s: SimState, command: str) {
+    let at = find_byte(command, 0, '&') ?? command.len()
+    let name: str = command[0..at].clone()
+    let rest: str = if at < command.len() { command[at + 1..].clone() } else { "" }
+    if name == "BAT" { s.reply("MCU&BAT&${s.setup.battery}") }
+    else if name == "FW" { s.reply("MCU&FW&${s.setup.firmware}") }
+    else if name == "WF" { s.reply("MCU&WF&V9") }
+    else if name == "SPACE" { s.reply("MCU&SPA&${zero_padded(s.setup.free_mb, 6)}&061032") }
+    else if name == "STE" { s.reply(match s.doing() { .Recording => "MCU&STE&1", .Paused => "MCU&STE&2", _ => "MCU&STE&0" }) }
+    else if name == "MAC" { s.reply("MCU&MAC&A1B2C3D4E5F6") }
+    else if name == "REC" { s.reply("MCU&REC&${s.mode.code()}") }
+    else if name == "STA" { s.start_recording() }
+    else if name == "PAU" { s.pause_recording() }
+    else if name == "RESU" { s.resume_recording() }
+    else if name == "STO" { s.stop_recording() }
+    else if name == "VER" || name == "FEAT" { s.reply("MCU&UNKNOWN") }
+    else if name == "T" {
+        if name_started_at(rest) is .Some(when) { s.set_clock(when) }
+        s.clock = .Some(rest.clone())
+        s.reply("MCU&T&OK")
+    }
+    else if name == "GET" && rest == "USB" {
+        if s.setup.faults.silent_usb_queries > 0 { s.setup.faults.silent_usb_queries -= 1 } else { s.reply("MCU&USB&${flag(s.usb)}") }
+    }
+    else if name == "USB" {
+        if !s.setup.faults.stuck_usb { s.usb = rest == "1" }
+        if s.setup.faults.stateless_usb_replies > 0 {
+            s.setup.faults.stateless_usb_replies -= 1
+            s.reply("MCU&USB")
+        } else { s.reply("MCU&USB&${flag(s.usb)}") }
+    }
+    else if name == "LIST_DIRS" { s.list_dates() }
+    else if name == "LIST" { s.list(rest) }
+    else if name == "D" {
+        if s.setup.faults.ignored_deletes > 0 { s.setup.faults.ignored_deletes -= 1 }
+        else { s.setup.recordings.retain { file => "${file.date}&${file.name}" != rest } }
+        s.reply("MCU&D")
+    }
+    else if name == "U" && rest == "WIFI" { s.switch_to_wifi() }
+    else if name == "U" { s.start_transfer(rest) }
+    else if name == "WIFIO" { s.raise_ap() }
+    else if name == "WIFIC" { s.lower_ap() }
+    else if name == "WIFI" {
+        let key = if s.setup.key is .Some(key) { key.clone() } else { "" }
+        s.reply("MCU&WIFI&${s.name}&${key[0..std.num.min<u64>(key.len(), 8)]}")
+    }
+    else if name == "WIFIS" { s.reply("MCU&WIFIS&${s.ap.status.code()}") }
+    else if name == "WPING" { s.reply("MCU&WPING") }
+}
+
+pub fn SimState.list_dates(mut s: SimState) {
+    let dates: Vec<str> = []
+    for file in s.setup.recordings { if dates.len() == 0 || dates[dates.len() - 1] != file.date { dates.push(file.date.clone()) } }
+    for date in dates { s.reply("MCU&DIRS&$date") }
+    if s.setup.faults.truncated_dates > 0 { s.setup.faults.truncated_dates -= 1 }
+    else { s.reply("MCU&DIRS_SUM&${zero_padded(dates.len(), 3)}") }
+}
+
+pub fn SimState.list(mut s: SimState, date: str) {
+    let lines: Vec<str> = ["MCU&F&${file.date}&${file.name}&${file.duration_s}" for file in s.setup.recordings if file.date == date]
+    for line in lines { s.reply(line) }
+    if s.setup.faults.complete_listings_first > 0 { s.setup.faults.complete_listings_first -= 1 }
+    else if s.setup.faults.truncated_listings > 0 {
+        s.setup.faults.truncated_listings -= 1
+        return
+    }
+    s.reply("MCU&LIST&${zero_padded(lines.len(), 3)}")
+}
+
+priv fn take_first(mut queue: Vec<u64>) -> Option<u64> { queue.try_remove(0) }
+
+pub fn SimState.start_transfer(mut s: SimState, id: str) {
+    let data: Vec<u8> = []
+    for file in s.setup.recordings { if "${file.date}&${file.name}" == id { data = file.data.clone() } }
+    if s.setup.faults.unannounced_transfers > 0 { s.setup.faults.unannounced_transfers -= 1 }
+    else {
+        // Firmware 1.8.9 counts the duplicated closing notifications in the size.
+        let duplicates = if s.setup.faults.duplicate_block_tails { data.len() / BLE_BLOCK_SIZE * (BLE_BLOCK_SIZE % BLE_PACKET) } else { 0 }
+        s.reply("MCU&U&${data.len() + duplicates}")
+    }
+    if data.len() == 0 || !s.subscribed() {
+        s.reply("MCU&OFF")
+        return
+    }
+    let transfer = s.fresh_id()
+    s.transfer = .Some(SimTransfer { id: transfer, data: move data })
+    let drop_after = take_first(mut s.setup.faults.drop_link_after)
+    let stall_after = take_first(mut s.setup.faults.stall_after)
+    if s.conn_id() is .Some(conn) { s.after(0, .Stream { conn, transfer, from: 0, sent: 0, drop_after, stall_after }) }
+}
+
+pub fn SimState.streaming(s: SimState, conn: u64, transfer: u64) -> bool {
+    if s.conn_id() != .Some(conn) { return false }
+    if s.transfer is .Some(current) { current.id == transfer && !current.switched } else { false }
+}
+
+priv fn reached(limit: Option<u64>, sent: u64) -> bool { if limit is .Some(bytes) { sent >= bytes } else { false } }
+
+/// The block of the running transfer that starts at `from`.
+pub fn SimState.block(s: SimState, from: u64) -> Vec<u8> {
+    if s.transfer is .Some(current) { current.data[from..std.num.min<u64>(from + BLE_BLOCK_SIZE, current.data.len())].to_vec() } else { [] }
+}
+
+pub fn SimState.stream_block(mut s: SimState, conn: u64, transfer: u64, from: u64, already_sent: u64, drop_after: Option<u64>, stall_after: Option<u64>) {
+    if !s.streaming(conn, transfer) { return }
+    let block = s.block(from)
+    if block.len() == 0 {
+        s.transfer = .None
+        s.reply("MCU&OFF")
+        return
+    }
+    let sent = already_sent
+    let packets = (block.len() + BLE_PACKET - 1) / BLE_PACKET
+    let copies = if s.setup.faults.duplicate_block_tails && block.len() == BLE_BLOCK_SIZE { packets + 1 } else { packets }
+    for n in 0..copies {
+        if reached(drop_after, sent) {
+            s.drop_link()
+            return
+        }
+        if reached(stall_after, sent) { return }
+        let at = std.num.min<u64>(n, packets - 1) * BLE_PACKET
+        let packet = block[at..std.num.min<u64>(at + BLE_PACKET, block.len())]
+        s.send_audio(packet)
+        sent += packet.len()
+    }
+    s.after(BLE_BLOCK_INTERVAL, .Stream { conn, transfer, from: from + block.len(), sent, drop_after, stall_after })
+}

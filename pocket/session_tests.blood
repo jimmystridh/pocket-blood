@@ -1,0 +1,488 @@
+/// Sessions against the simulated device, on a clock that moves only when something waits.
+namespace pocket
+
+pub fn sim_key() -> SessionKey fails { Error } { SessionKey.parse(SIM_KEY)? }
+
+pub fn sim_pocket() -> Pocket needs { Radio, std.sys.Clock, std.Log } fails { Error } { Pocket.connect(SIM_ADDRESS, sim_key()?)? }
+
+/// What went wrong, or "" when nothing did.
+priv fn login_error(key: str) -> str needs { Radio, std.sys.Clock, std.Log } {
+    try {
+        let p = Pocket.connect(SIM_ADDRESS, SessionKey.parse(key)?)?
+        p.close()
+        ""
+    } catch { e => "$e" }
+}
+
+pub fn count_of(commands: Vec<str>, wanted: str) -> u64 { [1u64 for c in commands if c == wanted].len() }
+
+test "authentication succeeds only for OK" {
+    provide { std.sys.Clock.Test, std.Log.Null, Radio.Sim(SimSetup {}) } {
+        let p = sim_pocket()?
+        assert p.is_connected()
+        p.close()
+        assert !SimDevice.is_connected()
+        assert login_error("WRONGKEY00000000") == "the device refused the session key"
+        assert !SimDevice.is_connected()
+    }
+}
+
+test "login tells a refusal from no answer" {
+    provide { std.sys.Clock.Test, std.Log.Null, Radio.Sim(SimSetup { faults: Faults { silent_logins: 1 } }) } {
+        let connection = Connection.open(SIM_ADDRESS)?
+        match move connection.login(sim_key()?)? {
+            .NoAnswer { connection: again } => {
+                match move again.login(sim_key()?)? {
+                    .Accepted { pocket } => pocket.close()
+                    .Rejected => { assert false }
+                    .NoAnswer { connection: third } => {
+                        third.close()
+                        assert false
+                    }
+                }
+            }
+            .Accepted { pocket } => {
+                pocket.close()
+                assert false
+            }
+            .Rejected => { assert false }
+        }
+    }
+}
+
+test "a reset device takes the first key then drops the link" {
+    provide { std.sys.Clock.Test, std.Log.Null, Radio.Sim(SimSetup { key: .None }) } {
+        let key = SessionKey.parse("NEWKEY0123456789")?
+        let p = Pocket.connect(SIM_ADDRESS, key)?
+        defer Pocket.close(move p)
+        assert SimDevice.key() == .Some("NEWKEY0123456789")
+        assert p.is_connected()
+        pause(2 * SECOND)
+        assert !p.is_connected()
+    }
+}
+
+test "status reads every field" {
+    provide { std.sys.Clock.Test, std.Log.Null, Radio.Sim(SimSetup { battery: 58 }) } {
+        let p = sim_pocket()?
+        defer Pocket.close(move p)
+        let status = p.status()?
+        assert status == DeviceStatus {
+            battery: .Some(58), firmware: .Some(Firmware.new("1.8.9")),
+            storage: .Some(Storage { free_mb: 60_846, total_mb: 61_032 }), state: .Some(DeviceState.Idle),
+        }
+        assert p.mac()? == "A1B2C3D4E5F6"
+        assert p.wifi_firmware()? == "V9"
+    }
+}
+
+test "a mute device leaves every field empty after the reply timeouts" {
+    provide { std.sys.Clock.Test, std.Log.Null, Radio.Sim(SimSetup {}) } {
+        let p = sim_pocket()?
+        defer Pocket.close(move p)
+        SimDevice.set_faults(Faults { mute: true })
+        let started = std.sys.Clock.now()
+        assert p.status()? == DeviceStatus { battery: .None, firmware: .None, storage: .None, state: .None }
+        assert std.sys.Clock.now() - started == 4 * p.core.timing.reply
+    }
+}
+
+test "the clock is set in UTC" {
+    provide { std.sys.Clock.Test, std.Log.Null, Radio.Sim(SimSetup {}) } {
+        let p = sim_pocket()?
+        defer Pocket.close(move p)
+        p.set_time(std.time.parse_rfc3339("2026-10-03T14:32:16-04:00")?)?
+        assert SimDevice.clock() == .Some("20261003183216")
+    }
+}
+
+test "USB mode is read and switched" {
+    provide { std.sys.Clock.Test, std.Log.Null, Radio.Sim(SimSetup {}) } {
+        let p = sim_pocket()?
+        defer Pocket.close(move p)
+        assert p.usb()? == .Some(false)
+        assert p.set_usb(true)? == .Some(true)
+        assert SimDevice.usb()
+        assert count_of(SimDevice.commands(), "APP&USB&1") == 1 && count_of(SimDevice.commands(), "APP&GET&USB") == 1
+    }
+}
+
+test "a command on a lost link says so" {
+    provide { std.sys.Clock.Test, std.Log.Null, Radio.Sim(SimSetup {}) } {
+        let p = sim_pocket()?
+        defer Pocket.close(move p)
+        SimDevice.drop_link()
+        let error = try { let _ = p.battery()?; "" } catch { Error.Disconnected => "disconnected", e => "$e" }
+        assert error == "disconnected"
+    }
+}
+
+test "every recording is listed in time order" {
+    let files: Vec<SimFile> = [
+        sim_file("2026-10-02", "20261002220000", 1), sim_file("2026-10-02", "PH261002211958", 1),
+        sim_file("2026-10-01", "20261001230000", 2), sim_file("2026-10-02", "20261002080000", 1),
+    ]
+    provide { std.sys.Clock.Test, std.Log.Null, Radio.Sim(SimSetup { recordings: move files }) } {
+        let p = sim_pocket()?
+        defer Pocket.close(move p)
+        assert ["${r.id}" for r in p.recordings()?] == ["2026-10-01/20261001230000", "2026-10-02/20261002080000", "2026-10-02/PH261002211958", "2026-10-02/20261002220000"]
+    }
+}
+
+test "listed dates drop traversal names" {
+    provide { std.sys.Clock.Test, std.Log.Null, Radio.Sim(SimSetup { recordings: [sim_file("2026-10-01", "20261001230000", 1), sim_file("..", "x", 1)] }) } {
+        let p = sim_pocket()?
+        defer Pocket.close(move p)
+        assert p.list_dates()?.0 == ["2026-10-01"]
+    }
+}
+
+test "listings survive repeated notifications" {
+    let setup = SimSetup { recordings: [sim_file("2026-10-03", "20261003081846", 1), sim_file("2026-10-03", "20261003090502", 2)], faults: Faults { reply_copies: 4 } }
+    provide { std.sys.Clock.Test, std.Log.Null, Radio.Sim(move setup) } {
+        let p = sim_pocket()?
+        defer Pocket.close(move p)
+        let listing = p.list("2026-10-03")?
+        assert listing.complete && listing.recordings.len() == 2
+    }
+}
+
+test "a late listing is asked for again after a pause" {
+    let setup = SimSetup { recordings: [sim_file("2026-10-03", "20261003090502", 2)], faults: Faults { truncated_listings: 1 } }
+    provide { std.sys.Clock.Test, std.Log.Null, Radio.Sim(move setup) } {
+        let p = sim_pocket()?
+        defer Pocket.close(move p)
+        let started = std.sys.Clock.now()
+        let listed = p.list_complete("2026-10-03", 2)? ?? []
+        assert listed.len() == 1
+        assert std.sys.Clock.now() - started >= p.core.timing.listing_retry_pause
+        assert count_of(SimDevice.commands(), "APP&LIST&2026-10-03") == 2
+        SimDevice.set_faults(Faults { truncated_listings: 2 })
+        assert p.list_complete("2026-10-03", 2)? is .None
+    }
+}
+
+test "listing everything asks again after an answer that stops short" {
+    provide { std.sys.Clock.Test, std.Log.Null, Radio.Sim(SimSetup { recordings: [sim_file("2026-12-01", "20261201093000", 1), sim_file("2026-12-02", "20261202093000", 1)] }) } {
+        let p = sim_pocket()?
+        defer Pocket.close(move p)
+        SimDevice.set_faults(Faults { truncated_dates: 1, truncated_listings: 1 })
+        assert p.recordings()?.len() == 2
+        let commands = SimDevice.commands()
+        assert count_of(commands, "APP&LIST_DIRS") == 2
+        assert count_of(commands, "APP&LIST&2026-12-01") == 2 && count_of(commands, "APP&LIST&2026-12-02") == 1
+    }
+}
+
+/// What became of deleting the device's one recording with `faults` scripted.
+priv fn deletion_under(move faults: Faults) -> DeleteOutcome needs { Radio, SimDevice, std.sys.Clock, std.Log } fails { Error } {
+    let p = sim_pocket()?
+    defer Pocket.close(move p)
+    SimDevice.set_faults(move faults)
+    p.delete(RecordingId.parse("2026-10-03", "20261003090502")?)?.0
+}
+
+test "a deletion is confirmed by a complete listing" {
+    provide { std.sys.Clock.Test, std.Log.Null, Radio.Sim(SimSetup { recordings: [sim_file("2026-10-03", "20261003090502", 2)] }) } {
+        assert deletion_under(Faults { ignored_deletes: 1 })? == .StillListed
+        assert deletion_under(Faults { truncated_listings: 2 })? == .Unconfirmed
+        SimDevice.add_recording(sim_file("2026-10-03", "20261003090502", 2))
+        assert deletion_under(Faults {})? == .Deleted
+    }
+}
+
+test "a deletion leaves the date's other recordings" {
+    provide { std.sys.Clock.Test, std.Log.Null, Radio.Sim(SimSetup { recordings: [sim_file("2026-10-03", "20261003081846", 1), sim_file("2026-10-03", "20261003090502", 2)] }) } {
+        let p = sim_pocket()?
+        defer Pocket.close(move p)
+        let (outcome, remaining) = p.delete(RecordingId.parse("2026-10-03", "20261003081846")?)?
+        assert outcome == .Deleted
+        assert (remaining ?? []).len() == 1
+        assert count_of(SimDevice.commands(), "APP&D&2026-10-03&20261003081846") == 1
+        assert SimDevice.recording_ids() == ["2026-10-03/20261003090502"]
+    }
+}
+
+test "only replies after the mark count" {
+    provide { std.sys.Clock.Test, std.Log.Null, Radio.Sim(SimSetup {}) } {
+        let p = sim_pocket()?
+        defer Pocket.close(move p)
+        let _ = p.battery()?
+        let mark = p.mark()
+        assert p.core.wait_for<u8>(mark, 10 * MILLISECOND, { m => if m is .Battery { percent } { .Some(percent) } else { .None } }) == .None
+        let _ = p.core.send(.Battery)?
+        assert p.core.wait_for<u8>(mark, SECOND, { m => if m is .Battery { percent } { .Some(percent) } else { .None } }) == .Some(80)
+    }
+}
+
+test "a long connection forgets its oldest messages but not the count" {
+    let log = MessageLog {}
+    for _ in 0..LOG_LIMIT { log.push(Received { at: 0, message: .Battery { percent: 1 } }) }
+    let mark = log.end()
+    log.push(Received { at: 0, message: .Battery { percent: 2 } })
+    log.push(Received { at: 0, message: .Battery { percent: 3 } })
+    assert log.at(mark) is .Some(r) && r.message == Message.Battery { percent: 2 }
+    assert log.at(mark + 1) is .Some(r) && r.message == Message.Battery { percent: 3 }
+    assert log.end() == mark + 2
+    let oldest = log.oldest_from(0)
+    assert oldest == 2 && log.end() - oldest == LOG_LIMIT
+    assert log.at(oldest) is .Some(r) && r.message == Message.Battery { percent: 1 }
+}
+
+test "audio after the device said it stopped is not live" {
+    provide { std.Log.Null } {
+        let mailbox = Mailbox { listening: true }
+        let heard: Vec<u8> = []
+        for step in ["1", "MCU&STA&20261207222713", "2", "MCU&PAU", "3", "MCU&RESU", "MCU&STO", "4", "MCU&STA&20261207222900", "5"] {
+            let event: LinkEvent = if step.len() == 1 { .Audio { bytes: std.bytes.of_str(step) } } else { .Reply { text: step.clone() } }
+            mailbox.deliver(Arrival { at: 0, event: move event })
+        }
+        while mailbox.take_live() is .Some(packet) { if packet is .Audio { bytes } { heard.push(bytes[0]) } }
+        assert heard == b"1235"
+    }
+}
+
+// Downloads over Bluetooth.
+
+priv fn recording_id() -> RecordingId fails { Error } { RecordingId.parse("2026-10-03", "20261003090502")? }
+
+priv fn device_with(move data: Vec<u8>, move faults: Faults) -> SimSetup { SimSetup { recordings: [sim_file_of("2026-10-03", "20261003090502", move data)], faults: move faults } }
+
+/// Splits audio as the device does: 4096-byte blocks of 244-byte notifications closed by a short
+/// one, which 1.8.9 sends twice.
+priv fn collect_blocks(audio: Vec<u8>, duplicate: bool) -> Collector {
+    let collector = Collector {}
+    let from: u64 = 0
+    while from < audio.len() {
+        let end = std.num.min<u64>(from + BLE_BLOCK_SIZE, audio.len())
+        let at = from
+        while at < end {
+            let to = std.num.min<u64>(at + 244, end)
+            collector.feed(audio[at..to])
+            if duplicate && to == end && end - from == BLE_BLOCK_SIZE { collector.feed(audio[at..to]) }
+            at = to
+        }
+        from = end
+    }
+    collector
+}
+
+test "a duplicated block tail is dropped and nothing else is" {
+    let audio: Vec<u8> = [((i * 7) % 251).to_u8() for i in 0u64..3 * 4096 + 1000]
+    let collector = collect_blocks(audio, true)
+    assert collector.data == audio
+    assert collector.received == audio.len() + 3 * 192 && collector.duplicate_bytes == 3 * 192
+    let clean = collect_blocks(audio, false)
+    assert clean.data == audio && clean.duplicate_bytes == 0
+    let silence: Vec<u8> = Vec.filled(5 * 4096 + 2, 0u8)
+    assert collect_blocks(silence, false).data == silence && collect_blocks(silence, false).duplicate_bytes == 0
+    assert collect_blocks(silence, true).data == silence
+}
+
+priv fn transfer_of(announced: Option<u64>, received: u64, link_lost: bool) -> BleTransfer { BleTransfer { announced, received, link_lost } }
+
+test "verification needs the exact announced size" {
+    assert transfer_of(.Some(100), 100, false).is_verified()
+    assert !transfer_of(.Some(90), 100, false).is_verified() && transfer_of(.Some(90), 100, false).is_complete()
+    assert !transfer_of(.Some(100), 99, false).is_complete()
+    assert !transfer_of(.None, 100, false).is_verified() && transfer_of(.None, 100, false).is_complete()
+    assert !transfer_of(.Some(100), 100, true).is_complete()
+    assert !transfer_of(.Some(0), 0, false).is_verified()
+}
+
+test "a download returns the file and its announced size" {
+    let audio = mp3_audio(5)
+    provide { std.sys.Clock.Test, std.Log.Null, Radio.Sim(device_with(audio.clone(), Faults {})) } {
+        let p = sim_pocket()?
+        defer Pocket.close(move p)
+        let last = TransferProgress { received: 0, total: .None }
+        let transfer = p.download_ble(recording_id()?) { progress => last = progress }?
+        assert transfer.data == audio
+        assert transfer.announced == .Some(audio.len()) && transfer.is_verified()
+        assert last == TransferProgress { received: audio.len(), total: .Some(audio.len()) }
+    }
+}
+
+test "audio from before the size is announced is dropped if a whole file follows it" {
+    let stale = Collector {}
+    stale.feed([9u8, 9u8, 9u8])
+    stale.size_announced()
+    stale.feed([1u8, 2u8, 3u8, 4u8])
+    assert stale.since_announced() == 4
+    stale.trim_to(4)
+    assert stale.data == [1u8, 2u8, 3u8, 4u8] && stale.received == 4
+    // Were the size to come late, everything is still the file.
+    let late = Collector {}
+    late.feed([1u8, 2u8])
+    late.size_announced()
+    late.feed([3u8, 4u8])
+    late.trim_to(4)
+    assert late.data == [1u8, 2u8, 3u8, 4u8] && late.received == 4
+}
+
+test "firmware 1.8.9's duplicates are dropped and the download still verifies" {
+    let audio = mp3_audio(3)
+    provide { std.sys.Clock.Test, std.Log.Null, Radio.Sim(device_with(audio.clone(), Faults { duplicate_block_tails: true })) } {
+        let p = sim_pocket()?
+        defer Pocket.close(move p)
+        let transfer = p.download_ble(recording_id()?) { _ => () }?
+        assert transfer.data == audio && transfer.is_verified()
+        assert transfer.duplicate_bytes == 2 * 192 && transfer.received == audio.len() + 2 * 192
+    }
+}
+
+test "a download cut short by the link keeps what arrived" {
+    provide { std.sys.Clock.Test, std.Log.Null, Radio.Sim(device_with(mp3_audio(5), Faults { drop_link_after: [4096] })) } {
+        let p = sim_pocket()?
+        defer Pocket.close(move p)
+        let transfer = p.download_ble(recording_id()?) { _ => () }?
+        assert transfer.link_lost && !transfer.is_complete()
+        assert transfer.data.len() == 4096 && transfer.announced == .Some(20_000)
+    }
+}
+
+test "a stalled download ends after the stall timeout" {
+    provide { std.sys.Clock.Test, std.Log.Null, Radio.Sim(device_with(mp3_audio(5), Faults { stall_after: [8192] })) } {
+        let p = sim_pocket()?
+        defer Pocket.close(move p)
+        let started = std.sys.Clock.now()
+        let transfer = p.download_ble(recording_id()?) { _ => () }?
+        assert !transfer.is_complete() && transfer.received == 8192
+        assert std.sys.Clock.now() - started >= p.core.timing.transfer_stall
+        assert p.is_connected()
+    }
+}
+
+test "an unannounced transfer ends at OFF, unverified" {
+    provide { std.sys.Clock.Test, std.Log.Null, Radio.Sim(device_with(mp3_audio(2), Faults { unannounced_transfers: 1 })) } {
+        let p = sim_pocket()?
+        defer Pocket.close(move p)
+        let transfer = p.download_ble(recording_id()?) { _ => () }?
+        assert transfer.announced == .None && transfer.data.len() == 8000
+        assert transfer.is_complete() && !transfer.is_verified()
+    }
+}
+
+// Recording from afar.
+
+priv fn next_of(mut p: Pocket, mut mark: u64) -> DeviceEvent needs { Radio, std.sys.Clock, std.Log } fails { NotFound } {
+    p.next_event(mut mark, std.sys.Clock.now() + 10 * SECOND).get()?
+}
+
+test "a recording is started, paused, resumed and stopped from here" {
+    provide { std.sys.Clock.Test, std.Log.Null, Radio.Sim(SimSetup {}) } {
+        SimDevice.set_clock(std.time.parse_rfc3339("2026-12-07T22:33:52Z")?)
+        SimDevice.set_mode(.Call)
+        let p = sim_pocket()?
+        defer Pocket.close(move p)
+        let mark = p.mark()
+        assert p.start_recording()? == StartedRecording { name: "PH261207223352", mode: .Some(Mode.Call) }
+        assert next_of(mut p, mut mark)? == DeviceEvent.State { state: .Idle }
+        assert next_of(mut p, mut mark)? == DeviceEvent.Mode { mode: .Call }
+        assert next_of(mut p, mut mark)? == DeviceEvent.RecordingStarted { name: "PH261207223352" }
+        assert p.state()? == .Recording
+        pause(2 * SECOND)
+        p.pause_recording()?
+        assert p.state()? == .Paused
+        let paused_at = SimDevice.current_recording()
+        pause(5 * SECOND)
+        assert SimDevice.current_recording() == paused_at
+        p.resume_recording()?
+        pause(SECOND)
+        assert p.stop_recording()? == .Stopped
+        assert SimDevice.doing() == .Idle
+        assert SimDevice.recording_ids() == ["2026-12-07/PH261207223352"]
+        assert p.stop_recording()? == .NotRecording
+        assert count_of(SimDevice.commands(), "APP&STO") == 1
+    }
+}
+
+test "commands that do not fit the state are refused" {
+    provide { std.sys.Clock.Test, std.Log.Null, Radio.Sim(SimSetup {}) } {
+        let p = sim_pocket()?
+        defer Pocket.close(move p)
+        assert (try { p.pause_recording()?; "" } catch { e => "$e" }) == "cannot pause a recording while the Pocket is idle"
+        let _ = p.start_recording()?
+        assert (try { let _ = p.start_recording()?; "" } catch { e => "$e" }) == "cannot start a recording while the Pocket is recording"
+        assert (try { p.resume_recording()?; "" } catch { e => "$e" }) == "cannot resume a recording while the Pocket is recording"
+        p.pause_recording()?
+        assert (try { p.pause_recording()?; "" } catch { e => "$e" }) == "cannot pause a recording while the Pocket is paused"
+    }
+}
+
+/// Everything the live stream has carried so far.
+priv fn drain_live(mut p: Pocket) -> Vec<u8> needs { Radio, std.sys.Clock, std.Log } {
+    let bytes: Vec<u8> = []
+    while p.next_live(std.sys.Clock.now() + 100 * MILLISECOND) is .Some(packet) { if packet is .Audio { bytes: more } { bytes.push_bytes(more) } }
+    bytes
+}
+
+test "the live stream is the recording byte for byte" {
+    provide { std.sys.Clock.Test, std.Log.Null, Radio.Sim(SimSetup {}) } {
+        let p = sim_pocket()?
+        defer Pocket.close(move p)
+        p.listen()?
+        let mark = p.mark()
+        SimDevice.press_record()
+        assert next_of(mut p, mut mark)? == DeviceEvent.Mode { mode: .Conversation }
+        assert next_of(mut p, mut mark)? == DeviceEvent.RecordingStarted { name: "20261207120000" }
+        pause(3 * SECOND)
+        SimDevice.press_pause()
+        assert next_of(mut p, mut mark)? == .RecordingPaused
+        pause(2 * SECOND)
+        SimDevice.press_pause()
+        assert next_of(mut p, mut mark)? == .RecordingResumed
+        pause(2 * SECOND)
+        SimDevice.press_record()
+        assert next_of(mut p, mut mark)? == .RecordingStopped
+        let streamed = drain_live(mut p)
+        assert SimDevice.recording_ids() == ["2026-12-07/20261207120000"]
+        let saved = SimDevice.recording("2026-12-07", "20261207120000") ?? []
+        assert saved.len() > 4 * 4000
+        assert streamed == saved
+    }
+}
+
+test "a connection made mid-recording is told so and cannot download" {
+    provide { std.sys.Clock.Test, std.Log.Null, Radio.Sim(SimSetup {}) } {
+        SimDevice.press_record()
+        pause(28_500 * MILLISECOND)
+        let p = sim_pocket()?
+        defer Pocket.close(move p)
+        let mark: u64 = 0
+        assert next_of(mut p, mut mark)? == DeviceEvent.RecordingInProgress { name: "20261207120000", elapsed_s: 28 }
+        let error = try { let _ = p.download_ble(RecordingId.parse("2026-12-07", "20261207120000")?) { _ => () }?; "" } catch { e => "$e" }
+        assert error == "cannot download while the Pocket is recording"
+        assert [c.clone() for c in SimDevice.commands() if c.starts_with("APP&U&")].len() == 0
+    }
+}
+
+test "events and the live stream end with the connection" {
+    provide { std.sys.Clock.Test, std.Log.Null, Radio.Sim(SimSetup {}) } {
+        let p = sim_pocket()?
+        defer Pocket.close(move p)
+        let mark = p.mark()
+        p.listen()?
+        SimDevice.set_mode(.Call)
+        assert next_of(mut p, mut mark)? == DeviceEvent.Mode { mode: .Call }
+        assert p.mode()? == .Call
+        SimDevice.drop_link()
+        assert next_of(mut p, mut mark)? == DeviceEvent.Mode { mode: .Call }
+        let before = std.sys.Clock.now()
+        assert p.next_event(mut mark, before + 10 * SECOND) is .None
+        assert p.next_live(before + 10 * SECOND) is .None
+        assert std.sys.Clock.now() == before
+    }
+}
+
+test "simulated audio is 4000 bytes a second of frames" {
+    let audio = mp3_audio(3)
+    assert audio.len() == 12_000 && mp3_audio(0).len() == 0
+    for i in 0..audio.len() { assert (i % FRAME_LEN == 0) == (audio[i] == 0xff) }
+    for frame in 0..audio.len() / FRAME_LEN { assert audio[frame * FRAME_LEN..frame * FRAME_LEN + 4] == MP3_FRAME_HEADER }
+}
+
+test "simulated names follow the switch and the clock" {
+    let at = std.time.parse_rfc3339("2026-12-07T22:32:27Z")?
+    assert sim_name_for(.Conversation, at) == "20261207223227" && sim_name_for(.Call, at) == "PH261207223227"
+}

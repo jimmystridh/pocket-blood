@@ -1,0 +1,5 @@
+/// Builds `Pocket Tray.app`.
+Package {
+    name: "pocket_tray_bundle"
+    entry: "pocket_tray_bundle.main"
+}

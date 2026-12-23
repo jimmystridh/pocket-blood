@@ -1,0 +1,85 @@
+/// Building the results that `--json` prints.
+namespace pocket_cli
+
+/// A JSON value, kept as the text it encodes to. The keys of objects come out sorted.
+@derive(Eq)
+pub struct Json { priv encoded: str }
+
+pub const JSON_NULL: Json = Json { encoded: "null" }
+
+pub fn Json.text(value: str) -> Json { Json { encoded: std.json.encode(value) } }
+pub fn Json.number(value: u64) -> Json { Json { encoded: "$value" } }
+pub fn Json.signed(value: i64) -> Json { Json { encoded: "$value" } }
+pub fn Json.bool(value: bool) -> Json { Json { encoded: "$value" } }
+pub fn Json.list(items: Vec<Json>) -> Json { Json { encoded: "[${std.text.join([item.encoded.clone() for item in items], ",")}]" } }
+pub fn Json.texts(values: Vec<str>) -> Json { Json.list([Json.text(v) for v in values]) }
+pub fn Json.text_or_null(value: Option<str>) -> Json { if value is .Some(v) { Json.text(v) } else { JSON_NULL.clone() } }
+pub fn Json.number_or_null(value: Option<u64>) -> Json { if value is .Some(v) { Json.number(v) } else { JSON_NULL.clone() } }
+
+/// A number with a fraction, always written with one: `2.0`.
+pub fn Json.decimal(value: f64) -> Json {
+    let encoded = ""
+    std.text.push_f64_shortest(mut encoded, value)
+    Json { encoded }
+}
+
+pub fn Json.object(fields: Vec<(str, Json)>) -> Json {
+    let sorted: Vec<(str, str)> = [(name.clone(), value.encoded.clone()) for (name, value) in fields]
+    sorted.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    Json { encoded: "{${std.text.join(["${std.json.encode(name)}:$value" for (name, value) in sorted], ",")}}" }
+}
+
+/// On one line.
+pub fn Json.compact(j: Json) -> str { j.encoded.clone() }
+
+pub fn Json.pretty(j: Json) -> str { std.json.format_pretty(j.encoded) catch { _ => j.encoded.clone() } }
+
+/// What std's encoder wrote for `value`, with the keys of its objects sorted.
+pub fn Json.of<T: std.Json>(value: T) -> Json {
+    let encoded = std.json.encode(value)
+    let at: u64 = 0
+    read_json(encoded, mut at)
+}
+
+/// Reads one value of `text`, which holds no spaces between its parts.
+priv fn read_json(text: str, mut at: u64) -> Json {
+    let from = at
+    let first = text.byte(at)
+    if first == '"' {
+        skip_json_string(text, mut at)
+        return Json { encoded: text[from..at].clone() }
+    }
+    if first == '{' {
+        let sorted: Vec<(str, str)> = []
+        while text.byte(at) != '}' {
+            at += 1
+            if text.byte(at) == '}' { break }
+            let name_from = at
+            skip_json_string(text, mut at)
+            let name: str = text[name_from..at].clone()
+            at += 1
+            sorted.push((name, read_json(text, mut at).encoded.clone()))
+        }
+        at += 1
+        sorted.sort_by { a, b => std.text.cmp(a.0, b.0) }
+        return Json { encoded: "{${std.text.join(["$name:$value" for (name, value) in sorted], ",")}}" }
+    }
+    if first == '[' {
+        let items: Vec<Json> = []
+        while text.byte(at) != ']' {
+            at += 1
+            if text.byte(at) == ']' { break }
+            items.push(read_json(text, mut at))
+        }
+        at += 1
+        return Json.list(items)
+    }
+    while at < text.len() && text.byte(at) != ',' && text.byte(at) != ']' && text.byte(at) != '}' { at += 1 }
+    Json { encoded: text[from..at].clone() }
+}
+
+priv fn skip_json_string(text: str, mut at: u64) {
+    at += 1
+    while text.byte(at) != '"' { at += if text.byte(at) == '\\' { 2 } else { 1 } }
+    at += 1
+}

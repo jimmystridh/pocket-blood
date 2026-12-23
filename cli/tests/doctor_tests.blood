@@ -1,0 +1,101 @@
+/// `doctor`.
+namespace pocket_cli
+
+/// Whether a check of `area` ended in `status`, by the JSON.
+priv fn has_check(run: Run, area: str, status: str) -> bool {
+    for i in 0..values_of(run.out, "area").len() { if value_at(run.out, "checks/$i/area") == area && value_at(run.out, "checks/$i/status") == status { return true } }
+    false
+}
+
+test "a good setup passes" {
+    provide { TestMachine, pocket.Radio.Sim(empty_device()), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        Bench.reply("networksetup", pocket.CommandOutput.ok("Hardware Port: Wi-Fi\nDevice: en0\n"))
+        let run = home.run(["doctor", "--connect"])
+        assert run.code == 0 && run.out.contains("All good.") && run.out.contains("Found PKT01_GREY_SIM00001")
+        assert run.out.contains("Authenticated. Firmware 1.8.9, battery 80%, 186 of 61,032 MB used") && run.out.contains("1.8.9: everything works")
+        assert run.out.contains("networksetup (networksetup)") && run.out.contains("created on the first download")
+    }
+}
+
+test "missing settings, a missing key and a short key" {
+    provide { TestMachine, pocket.Radio.Sim(empty_device()), pocket.Gatt.Sim } {
+        let home = home_at("/home/me")
+        let nothing = home.run(["doctor", "--no-scan", "--connect", "--json"])
+        assert nothing.code == 1 && has_check(nothing, "Config", "warn") && has_check(nothing, "Device", "fail") && has_check(nothing, "Connection", "info")
+
+        home.write_config("[device]\naddress = \"${pocket.SIM_ADDRESS}\"\n")?
+        let keyless = home.run(["doctor", "--no-scan", "--json"])
+        assert keyless.code == 1 && has_check(keyless, "Device", "fail")
+
+        home.write_config("[device]\naddress = \"${pocket.SIM_ADDRESS}\"\nsession_key = \"short\"\n")?
+        assert has_check(home.run(["doctor", "--no-scan", "--json"]), "Device", "warn")
+    }
+}
+
+test "a config others can read is a warning, and warnings alone exit 0" {
+    provide { RealFilesMachine, pocket.Radio.Sim(empty_device()), pocket.Gatt.Sim } {
+        let dir = std.r#test.TempDir.with_prefix("pocket")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = home_at(dir.path())
+        home.write_config("[device]\naddress = \"${pocket.SIM_ADDRESS}\"\nsession_key = \"${pocket.SIM_KEY}\"\n")?
+        let file = std.sys.Fs.open(home.config_path(), .ReadWrite)?
+        defer pocket.close_quietly(move file)
+        std.sys.set_file_mode(file, 0o644)?
+        let run = home.run(["doctor", "--no-scan"])
+        assert run.code == 0 && run.out.contains("is readable by others (mode 644)") && run.out.contains("→ chmod 600 '${home.config_path()}'") && run.out.contains("0 problem(s), ")
+    }
+}
+
+test "the recordings folder reports what needs attention" {
+    provide { TestMachine, pocket.Radio.Sim(pocket.SimSetup { faults: pocket.Faults { unannounced_transfers: 3 }, ..one_recording(2) }), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        assert home.run(["download-all"]).code == 0
+        let run = home.run(["doctor", "--no-scan"])
+        assert run.out.contains("1 recording(s)") && run.out.contains("could not be checked against the device's size")
+    }
+    provide { TestMachine, pocket.Radio.Sim(one_recording(2)), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        let clean = recorded(NAME)
+        std.sys.Fs.make_dir_all("/home/me/rec/$DATE")?
+        std.sys.Fs.write("/home/me/rec/$DATE/broken.mp3", with_duplicates(clean))?
+        std.sys.Fs.write("/home/me/rec/$DATE/fine.mp3", clean)?
+        let run = home.run(["doctor", "--no-scan"])
+        assert run.out.contains("1 recording(s) have the firmware 1.8.9 duplicates") && run.out.contains("pocket repair '/home/me/rec'")
+    }
+}
+
+test "what the scan finds" {
+    provide { TestMachine, pocket.Radio.Sim(empty_device()), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        pocket.SimDevice.set_rssi(-92)
+        let weak = home.run(["doctor"])
+        assert weak.out.contains("signal -92 dBm") && weak.out.contains("move the device closer")
+
+        pocket.SimDevice.set_advertising(false)
+        assert home.run(["doctor"]).out.contains("No Pocket in range after 8s")
+        pocket.SimDevice.set_advertising(true)
+
+        home.write_config(home.config().replace(pocket.SIM_ADDRESS, "SOMEONE-ELSE"))?
+        assert home.run(["doctor"]).out.contains("The configured device is not in range, but these are")
+    }
+    provide { TestMachine, pocket.Radio.Sim(pocket.SimSetup { faults: pocket.Faults { adapter_off: true } }), pocket.Gatt.Sim } {
+        let run = paired_home("/home/me")?.run(["doctor", "--json"])
+        assert run.code == 1 && has_check(run, "Bluetooth", "fail") && run.out.contains("Scanning failed")
+    }
+}
+
+test "what the connection tells" {
+    provide { TestMachine, pocket.Radio.Sim(pocket.SimSetup { key: .Some("OTHERKEY12345678") }), pocket.Gatt.Sim } {
+        let run = paired_home("/home/me")?.run(["doctor", "--no-scan", "--connect"])
+        assert run.code == 1 && run.out.contains("refused the session key")
+    }
+    provide { TestMachine, pocket.Radio.Sim(pocket.SimSetup { firmware: "2.0.1", battery: 9 }), pocket.Gatt.Sim } {
+        let run = paired_home("/home/me")?.run(["doctor", "--no-scan", "--connect"])
+        assert run.out.contains("2.0.1 has not been tested") && run.out.contains("Battery at 9%")
+    }
+    provide { TestMachine, pocket.Radio.Sim(pocket.SimSetup { faults: pocket.Faults { failed_connects: 100 } }), pocket.Gatt.Sim } {
+        let run = paired_home("/home/me")?.run(["doctor", "--no-scan", "--connect"])
+        assert run.code == 1 && run.out.contains("Could not connect")
+    }
+}

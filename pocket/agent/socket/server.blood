@@ -1,0 +1,381 @@
+/// Lets other processes in: serves the agent's connection over a Unix socket.
+///
+/// One task serves every client. Each is a seat at the agent's connection (see [[Hub]]) once it asks
+/// for one; what it sends is carried out in order, one thing at a time, while everything the device
+/// sends goes out to it as it comes.
+namespace pocket
+
+priv const DOORBELL: std.sys.Token = std.sys.Token { raw: 1 }
+priv const LISTENER: std.sys.Token = std.sys.Token { raw: 2 }
+
+/// The wait after a failure to accept a client.
+priv const ACCEPT_RETRY: u64 = 200_000_000
+
+/// How long an agent already at the socket has to answer before it counts as gone.
+priv const LIVE_PROBE: u64 = 1_000_000_000
+
+/// How long a client may leave the device's traffic unread, e.g. suspended with Ctrl-Z, before it is
+/// let go: it could be holding the device from everyone else.
+priv const UNREAD_LIMIT: u64 = 30_000_000_000
+
+/// How much a client may ask for ahead of the answers.
+priv const ASKED_LIMIT: u64 = 64
+
+/// Rings by waking the poller that `waker` belongs to.
+pub layer Doorbell.Waker(waker: std.sys.Waker): Doorbell { fn ring() { waker.wake() } }
+
+pub fn doorbell_of(mut poller: std.sys.Poller) -> std.sys.Waker fails { std.sys.IoError } { poller.waker(DOORBELL)? }
+
+/// Listens at `path`, readable by this user only. A socket left by an agent that is gone, or that no
+/// longer answers, is replaced; one that still answers is [[Error.Locked]].
+pub fn listen_for_clients(path: str) -> std.os.Fd needs { SocketServices, std.sys.Fs, std.sys.Clock } fails { Error } {
+    if file_exists(path) {
+        if agent_answers(path, LIVE_PROBE) { fail .Locked { holder: "an agent at $path" } }
+        std.sys.Fs.remove(path) catch { e => fail socket_error("replace", path, e) }
+    }
+    std.sys.Fs.make_dir_all(parent_folder(path)) catch { e => fail socket_error("make the folder of", path, e) }
+    let listener = UnixSockets.listen(path) catch { e => fail socket_error("open", path, e) }
+    std.sys.Net.set_nonblocking(listener, true) catch { e => {
+        close_socket(move listener)
+        fail socket_error("open", path, e)
+    } }
+    listener
+}
+
+pub fn close_socket(move fd: std.os.Fd) needs { std.sys.Net } { std.sys.Net.close(move fd) catch { _ => {} } }
+
+/// What a client waits for before the next thing it asked is looked at.
+priv enum Pending {
+    Nothing
+    /// The device, to share its connection.
+    Device { address: str, deadline: u64 }
+    /// The device, to tell of it.
+    Find { address: str, deadline: u64 }
+    Opened
+    Written
+    Turned
+}
+
+priv linear struct Client {
+    /// Names its connection, its lease and, with a new one each time, its seat.
+    id: u64
+    fd: std.os.Fd
+    input: FrameBuffer = FrameBuffer {}
+    asked: std.VecDeque<Frame> = std.VecDeque.new()
+    output: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    /// Since when it has read nothing of `output`.
+    unread_since: Option<u64> = .None
+    watches_output: bool = false
+    seat: Option<u64> = .None
+    pending: Pending = .Nothing
+    leases: bool = false
+    /// Nothing more is taken from it; it goes once it has read `output`.
+    closing: bool = false
+    gone: bool = false
+}
+
+priv struct Lobby {
+    next_id: u64 = FIRST_CLIENT
+    accept_again_at: Option<u64> = .None
+}
+
+priv fn Lobby.fresh_id(mut l: Lobby) -> u64 {
+    l.next_id += 1
+    l.next_id - 1
+}
+
+pub bundle ServerServices = { SocketServices, std.sys.Clock, std.Log, AgentDoor, AgentWatch }
+
+/// Serves clients at `listener` until the agent has quit. `on_news` runs whenever there may be
+/// something new to tell of, on the same task.
+pub fn serve_clients(mut poller: std.sys.Poller, move listener: std.os.Fd, on_news: () -> ()) needs { ServerServices } fails { std.sys.IoError } {
+    defer close_socket(move listener)
+    let clients: Vec<Client> = Vec.new_linear<Client>()
+    defer end_all(move clients)
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), LISTENER, .of(.Readable))?
+    let lobby = Lobby {}
+    let events: Vec<std.sys.PollEvent> = []
+    while !AgentDoor.is_closed() {
+        on_news()
+        let now = std.sys.Clock.now()
+        for posted in AgentDoor.collect() { for i in 0..clients.len() { if clients[i].seat == .Some(posted.client) { clients[i].take_in(posted.message) } } }
+        let i: u64 = 0
+        while i < clients.len() {
+            clients[i].go_on(mut lobby, now)
+            clients[i].flush(now)
+            if clients[i].is_done(now) {
+                let .Some(client) = clients.try_remove(i) else { break }
+                std.sys.Poll.deregister_fd(mut poller, client.fd.borrow()) catch { _ => {} }
+                client.end()
+            } else {
+                clients[i].watch(mut poller)
+                i += 1
+            }
+        }
+        let wake = lobby.accept_again_at
+        for i in 0..clients.len() { wake = earlier(wake, clients[i].next_due()) }
+        let timeout: Option<u64> = if wake is .Some(at) { .Some(at.saturating_sub(std.sys.Clock.now())) } else { .None }
+        let _ = std.sys.Poll.wait(mut poller, mut events, timeout)?
+        if lobby.accept_again_at is .Some(at) {
+            if std.sys.Clock.now() >= at {
+                lobby.accept_again_at = .None
+                std.sys.Poll.register_fd(mut poller, listener.borrow(), LISTENER, .of(.Readable))?
+            }
+        }
+        for event in events {
+            if event.token == LISTENER { welcome(mut poller, listener, mut clients, mut lobby) }
+            else if event.token != DOORBELL && (event.readable || event.hangup) {
+                for i in 0..clients.len() { if clients[i].id == event.token.raw { clients[i].read() } }
+            }
+        }
+    }
+    on_news()
+}
+
+priv fn earlier(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    if a is .Some(x) { if b is .Some(y) { .Some(std.num.min<u64>(x, y)) } else { a } } else { b }
+}
+
+/// Lets in everybody who waits outside.
+priv fn welcome(mut poller: std.sys.Poller, listener: std.os.Fd, mut clients: Vec<Client>, mut lobby: Lobby) needs { SocketServices, std.sys.Clock, std.Log } {
+    while true {
+        let fd = UnixSockets.accept(listener) catch { e => {
+            if e.kind == .WouldBlock { return }
+            // Such as too many open files: it passes.
+            std.Log.warn("accepting an agent client failed: ${io_message(e)}")
+            std.sys.Poll.deregister_fd(mut poller, listener.borrow()) catch { _ => {} }
+            lobby.accept_again_at = .Some(std.sys.Clock.now() + ACCEPT_RETRY)
+            return
+        } }
+        let client = Client { id: lobby.fresh_id(), fd: move fd }
+        let watched = try {
+            std.sys.Net.set_nonblocking(client.fd, true)?
+            std.sys.Poll.register_fd(mut poller, client.fd.borrow(), std.sys.Token { raw: client.id }, .of(.Readable))?
+            true
+        } catch { e => {
+            std.Log.debug("an agent client failed: ${io_message(e)}")
+            false
+        } }
+        if watched { clients.push(move client) } else { close_client(move client) }
+    }
+}
+
+priv fn close_client(move client: Client) needs { std.sys.Net } {
+    let Client { fd, .. } = move client
+    close_socket(move fd)
+}
+
+/// Gives up what it had of the agent, and its connection.
+priv fn Client.end(move c: Client) needs { std.sys.Net, AgentDoor } {
+    if c.seat is .Some(client) { AgentDoor.post(.Leave { client }) }
+    if c.leases { AgentDoor.post(.LeaseOver { id: c.id }) }
+    close_client(move c)
+}
+
+priv fn end_all(move clients: Vec<Client>) needs { std.sys.Net, AgentDoor } { clients.drain_with { move client => client.end() } }
+
+priv fn Client.read(mut c: Client) needs { std.sys.Net, std.Log } {
+    if c.closing { return }
+    try {
+        while true {
+            let read = std.sys.Net.recv_upto(c.fd, mut c.input.bytes, 64 * 1024)?
+            while c.input.next()? is .Some(frame) { c.asked.push_back(move frame) }
+            if read == 0 || c.asked.len() > ASKED_LIMIT {
+                c.gone = true
+                return
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, path } => if kind != .WouldBlock {
+            std.Log.debug("reading from an agent client failed: ${io_message(std.sys.IoError { kind, path })}")
+            c.gone = true
+        }
+        e => {
+            std.Log.debug("an agent client failed: $e")
+            c.gone = true
+        }
+    }
+}
+
+priv fn Client.reply_json<T: std.Json>(mut c: Client, kind: FrameKind, value: T) { push_frame_of(mut c.output, kind, std.bytes.of_str(std.json.encode<T>(value))) }
+
+/// Takes in what the agent has for it.
+priv fn Client.take_in(mut c: Client, message: ToClient) {
+    match message {
+        .Opened { error } => {
+            if error is .Some(_) { c.seat = .None }
+            c.answered(.Connected, error)
+        }
+        .Written { error } => c.answered(.Ack, error)
+        .Turned { error } => {
+            c.pending = .Nothing
+            c.reply_json<Answer>(.Answer, if error is .Some(reason) { .Failed(reason.clone()) } else { .Done })
+        }
+        .Event { event } => match event {
+            .Reply { text } => push_frame_of(mut c.output, .Reply, std.bytes.of_str(text))
+            .Audio { bytes } => push_frame_of(mut c.output, .Audio, bytes)
+            .Disconnected => {
+                push_frame_of(mut c.output, .Disconnected, [])
+                // Nothing more can reach the client.
+                c.closing = true
+            }
+        }
+    }
+}
+
+priv fn Client.answered(mut c: Client, kind: FrameKind, error: Option<str>) {
+    c.pending = .Nothing
+    c.reply_json<Outcome>(kind, Outcome { error: error.clone() })
+}
+
+/// Does what it asked for, as far as nothing has to be waited for.
+priv fn Client.go_on(mut c: Client, mut lobby: Lobby, now: u64) needs { AgentDoor, AgentWatch } {
+    while !c.gone && !c.closing {
+        match std.mem.replace<Pending>(mut c.pending, .Nothing) {
+            .Nothing => {
+                let .Some(frame) = c.asked.pop_front() else { return }
+                c.carry_out(frame, now)
+            }
+            .Device { address, deadline } => {
+                if AgentDoor.connected_device(.Some(address.clone())) is .Some(_) {
+                    let client = lobby.fresh_id()
+                    c.leave()
+                    c.seat = .Some(client)
+                    c.pending = .Opened
+                    AgentDoor.post(.Open { client })
+                } else if now >= deadline {
+                    let not_found: Error = .DeviceNotFound { address: address.clone() }
+                    c.answered(.Connected, .Some("$not_found"))
+                } else {
+                    c.pending = .Device { address, deadline }
+                    return
+                }
+            }
+            .Find { address, deadline } => {
+                let found = AgentDoor.connected_device(.Some(address.clone()))
+                if found is .Some(_) || now >= deadline { c.reply_json<Answer>(.Answer, .Found(move found)) } else {
+                    c.pending = .Find { address, deadline }
+                    return
+                }
+            }
+            .Opened => {
+                c.pending = .Opened
+                return
+            }
+            // The wait can be long, and a client that left in it must not have its command carried out.
+            .Written => {
+                c.pending = .Written
+                c.gone = c.has_ended()
+                return
+            }
+            .Turned => {
+                c.pending = .Turned
+                c.gone = c.has_ended()
+                return
+            }
+        }
+    }
+}
+
+priv fn Client.has_ended(c: Client) -> bool { if c.asked.get(0) is .Some(frame) { frame.kind == .End } else { false } }
+
+priv fn Client.leave(mut c: Client) needs { AgentDoor } { if std.Option.take(mut c.seat) is .Some(client) { AgentDoor.post(.Leave { client }) } }
+
+/// Until when to wait for the device at `address`: not at all if it is not the agent's.
+priv fn wait_limit(address: str, now: u64, timeout_ms: u64) -> u64 needs { AgentDoor } { if AgentDoor.is_device(address) { now.saturating_add(timeout_ms.saturating_mul(MILLISECOND)) } else { now } }
+
+priv fn Client.carry_out(mut c: Client, frame: Frame, now: u64) needs { AgentDoor, AgentWatch } {
+    match frame.kind {
+        .Connect => {
+            let asked: Result<ConnectRequest, str> = try { .Ok(std.json.decode<ConnectRequest>(frame.text())?) } catch { e => .Err("$e") }
+            match asked {
+                .Ok(request) => c.pending = .Device { deadline: wait_limit(request.address, now, request.timeout_ms), address: request.address.clone() }
+                .Err(reason) => c.answered(.Connected, .Some(reason))
+            }
+        }
+        .Write => if c.seat is .Some(client) {
+            c.pending = .Written
+            AgentDoor.post(.Write { client, payload: frame.text() })
+        } else { c.answered(.Ack, .Some(NOT_CONNECTED)) }
+        .End => c.leave()
+        .Request => {
+            let asked: Result<Request, str> = try { .Ok(std.json.decode<Request>(frame.text())?) } catch { e => .Err("$e") }
+            match asked {
+                .Ok(request) => c.carry_out_request(request, now)
+                .Err(reason) => c.reply_json<Answer>(.Answer, .Failed(reason))
+            }
+        }
+        _ => c.gone = true
+    }
+}
+
+priv fn Client.carry_out_request(mut c: Client, request: Request, now: u64) needs { AgentDoor, AgentWatch } {
+    let answer: Answer = match request {
+        .Status => .Status(AgentWatch.status())
+        .Find { address, timeout_ms } => {
+            c.pending = .Find { deadline: wait_limit(address, now, timeout_ms), address: address.clone() }
+            return
+        }
+        .Scan => .Found(AgentDoor.connected_device(.None))
+        .Lease => {
+            if !c.leases { AgentDoor.post(.Lease { id: c.id }) }
+            c.leases = true
+            .Done
+        }
+        .Turn => if c.seat is .Some(client) {
+            c.pending = .Turned
+            AgentDoor.post(.Turn { client })
+            return
+        } else { .Failed(NOT_CONNECTED) }
+        .SyncNow => done_after_asking(.SyncNow)
+        .Release => done_after_asking(.Release)
+        .Reconnect => done_after_asking(.Reconnect)
+        .DeleteAfter(on) => done_after_asking(.DeleteAfter { on })
+    }
+    c.reply_json<Answer>(.Answer, answer)
+}
+
+priv fn done_after_asking(control: Control) -> Answer needs { AgentWatch } {
+    AgentWatch.ask(control)
+    .Done
+}
+
+/// Sends as much of `output` as fits.
+priv fn Client.flush(mut c: Client, now: u64) needs { std.sys.Net, std.Log } {
+    let before = c.sent
+    try {
+        while c.sent < c.output.len() { c.sent += std.sys.Net.send_from(c.fd, c.output, c.sent)? }
+    } catch { e => if e.kind != .WouldBlock {
+        std.Log.debug("writing to an agent client failed: ${io_message(e)}")
+        c.gone = true
+    } }
+    if c.sent == c.output.len() {
+        c.output.clear()
+        c.sent = 0
+        c.unread_since = .None
+    } else if c.sent != before || c.unread_since is .None { c.unread_since = .Some(now) }
+}
+
+priv fn Client.is_done(c: Client, now: u64) -> bool {
+    if c.gone || c.closing && c.output.is_empty() { return true }
+    if c.unread_since is .Some(since) { now - since >= UNREAD_LIMIT } else { false }
+}
+
+/// When it needs looking at though nothing happened.
+priv fn Client.next_due(c: Client) -> Option<u64> {
+    let waited: Option<u64> = match c.pending { .Device { deadline, .. } | .Find { deadline, .. } => .Some(deadline), _ => .None }
+    earlier(waited, if c.unread_since is .Some(since) { .Some(since + UNREAD_LIMIT) } else { .None })
+}
+
+/// Has the poller tell when it can be sent more, while there is more.
+priv fn Client.watch(mut c: Client, mut poller: std.sys.Poller) needs { std.sys.Poll, std.Log } {
+    let has_more = !c.output.is_empty()
+    if has_more == c.watches_output { return }
+    let interest: std.sys.Interest = if has_more { std.sys.Interest.of(.Readable).with(.Writable) } else { .of(.Readable) }
+    c.watches_output = has_more
+    std.sys.Poll.modify_fd(mut poller, c.fd.borrow(), std.sys.Token { raw: c.id }, interest) catch { e => {
+        std.Log.debug("an agent client failed: ${io_message(e)}")
+        c.gone = true
+    } }
+}

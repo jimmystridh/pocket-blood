@@ -1,0 +1,230 @@
+/// What the app does: follows the agent, keeps the menu up to date, tells the user what happened and
+/// does what a click asks for.
+namespace pocket_tray
+
+/// How many recent recordings the menu lists.
+priv const HISTORY: u64 = 10
+/// How often the menu is redrawn without news: every second while recording, for the time, and every
+/// half minute otherwise, for "N min ago".
+priv const TICK_RECORDING: u64 = 1_000_000_000
+priv const TICK_IDLE: u64 = 30_000_000_000
+/// How often the agent is asked for news, which is also the least time between two redraws for it.
+priv const SETTLE: u64 = 250_000_000
+/// How long quitting waits for this Mac to be back on its own WiFi.
+priv const WIFI_RESTORE: u64 = 60_000_000_000
+
+/// What the app is started with.
+pub struct TraySetup {
+    /// The recordings folder, if one is configured.
+    pub folder: Option<str>
+    /// Where the app keeps what it remembers: [[prefs_path]] of the device lock.
+    pub prefs_path: str
+    /// Why no agent runs, if none does: the configuration cannot be read, say, or another agent runs.
+    pub problem: Option<str> = .None
+    /// `wifi.backend` is `manual`: the user moves this Mac onto the Pocket's network by hand, which only
+    /// `pocket wifi-transfer` can guide through.
+    pub is_wifi_manual: bool = false
+    pub zone: Zone = .Machine
+}
+
+priv struct Front {
+    priv setup: TraySetup
+    priv snapshot: Snapshot
+    priv prefs: Prefs
+    /// The recordings WiFi was offered for.
+    priv offered: Set<str>
+    /// The number of the next event.
+    priv mark: u64 = 0
+    /// Quitting, at this time at the latest.
+    priv quit_by: Option<u64> = .None
+}
+
+/// Runs the front end until the user quits, then asks the agent to stop.
+pub fn run_front(setup: TraySetup) needs { Shell, pocket.AgentWatch, std.sys.Fs, std.sys.Clock, std.Log, std.tasks.Tasks } {
+    let wanted = std.sync.Channel.unbounded<bool>()
+    let found = std.sync.Channel.unbounded<Vec<Entry>>()
+    scope {
+        let reader = fork { read_histories(setup.folder, wanted, found) }
+        follow_agent(setup, wanted, found)
+        wanted.close()
+        std.tasks.Task.join_ok(move reader)
+    }
+    std.sync.Channel.release(move wanted)
+    std.sync.Channel.release(move found)
+}
+
+/// Reads the history each time it is wanted, on a task of its own: reading the folder can wait on the
+/// user allowing access to it (it is often in Documents), which must not hold up the menu.
+priv fn read_histories(folder: Option<str>, wanted: std.sync.Channel<bool>, found: std.sync.Channel<Vec<Entry>>) needs { std.sys.Fs, std.Log } {
+    let .Some(root) = folder else { return }
+    while true {
+        let _ = wanted.recv() catch { std.sync.ChannelClosed { .. } => return }
+        let _ = found.send(recent_downloads(root, HISTORY))
+    }
+}
+
+priv fn follow_agent(setup: TraySetup, wanted: std.sync.Channel<bool>, found: std.sync.Channel<Vec<Entry>>) needs { Shell, pocket.AgentWatch, std.sys.Fs, std.sys.Clock, std.Log } {
+    let front = start_front(setup)
+    let _ = wanted.send(true)
+    let shown: Option<u64> = .None
+    let next_tick: u64 = 0
+    while true {
+        let version = pocket.AgentWatch.version()
+        if front.take_news() { let _ = wanted.send(true) }
+        let has_history = front.take_history(found)
+        let now = std.sys.Clock.now()
+        if front.is_done(now) { break }
+        if has_history || now >= next_tick || shown != .Some(version) {
+            front.redraw()
+            shown = .Some(version)
+            next_tick = now + front.tick()
+        }
+        if Shell.next_click(SETTLE) is .Some(identifier) {
+            front.act_on(click_of(identifier))
+            next_tick = 0
+        }
+    }
+    Shell.quit()
+    pocket.AgentWatch.ask(.Quit)
+}
+
+priv fn start_front(setup: TraySetup) -> Front needs { std.sys.Fs } {
+    let prefs = load_prefs(setup.prefs_path)
+    Front {
+        setup: setup.clone(),
+        snapshot: Snapshot { remembered: prefs.device.clone(), problem: setup.problem.clone(), has_folder: setup.folder is .Some(_), delete_after: prefs.delete_after },
+        prefs: move prefs,
+        offered: Set.new<str>(),
+    }
+}
+
+/// Tells the user what the agent did since; says whether a recording was saved.
+priv fn Front.take_news(mut f: Front) -> bool needs { Shell, pocket.AgentWatch } {
+    let (events, next) = pocket.AgentWatch.events_from(f.mark)
+    f.mark = next
+    let saved = false
+    for event in events {
+        if event is .Saved { .. } { saved = true }
+        if notice_of(event) is .Some(notice) { Shell.notify(notice) }
+    }
+    saved
+}
+
+priv fn Front.take_history(mut f: Front, found: std.sync.Channel<Vec<Entry>>) -> bool {
+    let got = false
+    while found.try_recv() is .Ok(history) {
+        f.snapshot.history = history.clone()
+        got = true
+    }
+    got
+}
+
+priv fn Front.redraw(mut f: Front) needs { Shell, pocket.AgentWatch, std.sys.Fs, std.sys.Clock, std.Log } {
+    f.snapshot.status = pocket.AgentWatch.status()
+    f.snapshot.login = Shell.login_item()
+    f.remember_device()
+    f.offer_wifi()
+    Shell.show(display_of(f.snapshot, pocket.moment_now(), f.setup.zone))
+}
+
+priv fn Front.tick(f: Front) -> u64 { if f.snapshot.status.recording is .Some(_) { TICK_RECORDING } else { TICK_IDLE } }
+
+/// Saves the device as seen, for the next start, when that changed.
+priv fn Front.remember_device(mut f: Front) needs { std.sys.Fs, std.Log } {
+    if f.snapshot.status.device is .None || f.snapshot.status.device == f.prefs.device { return }
+    f.prefs.device = f.snapshot.status.device.clone()
+    f.save_prefs()
+}
+
+priv fn Front.save_prefs(f: Front) needs { std.sys.Fs, std.Log } {
+    f.prefs.save(f.setup.prefs_path) catch { e => std.Log.warn("could not save ${f.setup.prefs_path}: ${pocket.io_message(e)}") }
+}
+
+/// Offers WiFi for what would take Bluetooth long, once for each recording.
+priv fn Front.offer_wifi(mut f: Front) needs { Shell } {
+    let .Some(offer) = wifi_offer(f.snapshot.status) else { return }
+    let is_new = false
+    for name in offer.names { if f.offered.insert(name.clone()) { is_new = true } }
+    if is_new { Shell.notify(Notice { title: offer.title.clone(), body: offer.body.clone(), click: .DownloadOverWifi }) }
+}
+
+priv fn Front.is_done(f: Front, now: u64) -> bool needs { pocket.AgentWatch } {
+    let .Some(deadline) = f.quit_by else { return false }
+    now >= deadline || !pocket.AgentWatch.status().work.is_over_wifi()
+}
+
+priv fn Front.ask(f: Front, control: pocket.Control) needs { pocket.AgentWatch } { if f.snapshot.problem is .None { pocket.AgentWatch.ask(control) } }
+
+priv fn Front.act_on(mut f: Front, click: Click) needs { Shell, pocket.AgentWatch, std.sys.Fs, std.sys.Clock, std.Log } {
+    match click {
+        .Nothing => {}
+        .Primary => f.ask(.Record { action: f.primary_action() })
+        .StopRecording => f.ask(.Record { action: .Stop })
+        .SyncNow => f.ask(.SyncNow)
+        .DownloadOverWifi => f.download_over_wifi()
+        .Usb => f.ask(.SetUsb { on: !f.snapshot.is_usb_on() })
+        .DeleteAfter => f.toggle_delete_after()
+        .OpenAtLogin => { let _ = Shell.set_login_item(Shell.login_item().is_off()) }
+        .Connection => f.switch_connection()
+        .OpenFolder => f.open_recordings()
+        .Reveal { path } => Shell.reveal(path)
+        .ShowSaved { path } => if pocket.file_exists(path) { Shell.reveal(path) } else { f.open_recordings() }
+        .Delete { id } => f.confirm_delete(id)
+        .DeleteConfirmed { id } => f.ask(.Delete { recording: f.recording_of(id) })
+        .Download { id } => f.ask(.Download { recording: f.recording_of(id) })
+        .SetClock => f.ask(.SetClock)
+        .Quit => f.begin_quitting()
+    }
+}
+
+/// Downloads what waits on the Pocket over WiFi, taking this Mac offline meanwhile.
+priv fn Front.download_over_wifi(f: Front) needs { Shell, pocket.AgentWatch } {
+    if f.setup.is_wifi_manual && f.snapshot.problem is .None { Shell.notify(manual_wifi_notice()) } else { f.ask(.DownloadOverWifi) }
+}
+
+/// The recording as the device lists it. One it lists no more is asked for all the same, so that the
+/// agent says what became of it.
+priv fn Front.recording_of(f: Front, id: pocket.RecordingId) -> pocket.Recording {
+    if f.snapshot.status.on_device is .Some(listed) { for item in listed { if item.recording.id == id { return item.recording.clone() } } }
+    pocket.Recording { id: id.clone() }
+}
+
+priv fn Front.primary_action(f: Front) -> pocket.RecordAction {
+    match f.snapshot.status.recording {
+        .Some(recording) => if recording.paused { .Resume } else { .Pause }
+        .None => .Start
+    }
+}
+
+priv fn Front.toggle_delete_after(mut f: Front) needs { pocket.AgentWatch, std.sys.Fs, std.Log } {
+    let on = !f.snapshot.deletes_after()
+    f.ask(.DeleteAfter { on })
+    f.snapshot.delete_after = on
+    f.prefs.delete_after = on
+    f.save_prefs()
+}
+
+priv fn Front.switch_connection(f: Front) needs { pocket.AgentWatch } {
+    let .Some((_, action)) = link_action(f.snapshot.status.link) else { return }
+    f.ask(match action { .Release => .Release, .Reconnect => .Reconnect })
+}
+
+priv fn Front.open_recordings(f: Front) needs { Shell } { if f.setup.folder is .Some(folder) { Shell.open_folder(folder) } }
+
+priv fn Front.confirm_delete(f: Front, id: pocket.RecordingId) needs { Shell, std.sys.Clock } {
+    let .Some(listed) = f.snapshot.status.on_device else { return }
+    for item in listed {
+        if item.recording.id == id { Shell.ask_to_delete(delete_question(item, pocket.moment_now(), f.setup.zone), .DeleteConfirmed { id: id.clone() }) }
+    }
+}
+
+/// Quits, once this Mac is back on its own WiFi if a download took it off.
+priv fn Front.begin_quitting(mut f: Front) needs { pocket.AgentWatch, std.sys.Fs, std.sys.Clock, std.Log } {
+    if f.quit_by is .Some(_) { return }
+    if f.snapshot.is_connected() && f.prefs.device is .Some(device) {
+        f.prefs.device = .Some(pocket.DeviceInfo { seen_at: pocket.moment_now(), ..device.clone() })
+        f.save_prefs()
+    }
+    if pocket.AgentWatch.status().work.is_over_wifi() { f.ask(.StopWifi) }
+    f.quit_by = .Some(std.sys.Clock.now() + WIFI_RESTORE)
+}

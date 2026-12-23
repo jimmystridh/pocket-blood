@@ -1,0 +1,22 @@
+/// The window server's side of the app, as the front end sees it: it shows what it is told and says
+/// what was clicked. [[run_tray]] provides the real one; tests script their own.
+namespace pocket_tray
+
+pub shareable service Shell {
+    /// Draws the icon, the text beside it and the menu.
+    fn show(display: Display);
+    fn notify(notice: Notice);
+    /// Shows `path` in Finder.
+    fn reveal(path: str);
+    fn open_folder(path: str);
+    /// Asks the user; `confirmed` is clicked if the answer is yes.
+    fn ask_to_delete(question: Question, confirmed: Click);
+    /// Whether the app opens at login.
+    fn login_item() -> LoginItem;
+    /// Makes the app open at login, or stops it; says what is so afterwards.
+    fn set_login_item(on: bool) -> LoginItem;
+    /// The identifier of the next click, waiting up to `ns` nanoseconds for one.
+    fn next_click(ns: u64) -> Option<str>;
+    /// Takes the icon away and ends the app's event loop.
+    fn quit();
+}

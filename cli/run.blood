@@ -1,0 +1,188 @@
+/// From the arguments to the exit code.
+///
+/// [[prepare]] reads the command line and the config, [[execute]] runs the command. Between the two
+/// `main` picks how the command reaches the device, which [[route_of]] tells.
+namespace pocket_cli
+
+/// Everything a command uses from outside.
+pub bundle CommandServices = {
+    pocket.Radio, pocket.Gatt, pocket.TransferSocket, pocket.HostWifi, pocket.HostSystem, RunningAgent, Prompter, Interrupts,
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Random, std.Log
+}
+
+/// Everything a command works with.
+pub struct Ctx {
+    pub ui: Ui
+    pub vars: Vars
+    pub args: Parsed
+    pub file: ConfigFile
+    pub settings: Settings
+    /// Whether the radio is a running agent's, which holds the device and shares it.
+    pub through_agent: bool = false
+}
+
+pub enum Prepared {
+    /// There is nothing left to do.
+    Finished { code: u8 }
+    Ready { ctx: Ctx }
+}
+
+/// How a command reaches the device.
+@derive(Copy, Eq, Show)
+pub enum Route {
+    /// Not at all.
+    Nowhere
+    /// Through this machine's Bluetooth, which a running agent has to let go of meanwhile.
+    Bluetooth
+    /// Through a running agent (the menu bar app or `pocket agent run`) if there is one, else
+    /// through this machine's Bluetooth.
+    AgentOrBluetooth
+    /// It is the agent.
+    AsAgent
+}
+
+pub const EXIT_FAILED: u8 = 1
+pub const EXIT_INTERRUPTED: u8 = 130
+
+/// Reads the command line and the config.
+pub fn prepare(args: Vec<str>, vars: Vars, ui: Ui) -> Prepared needs { std.sys.Fs, std.sys.Stdio } {
+    let parsed = parse_args(pocket_command(), args, ui.width) catch { Stop { text, code } => {
+        if code == 0 { write_out(std.bytes.of_str("${text.trim_end()}\n")) } else { write_err(text) }
+        return .Finished { code }
+    } }
+    let shown = Ui { json: parsed.flag("json"), progress: ui.progress && !parsed.flag("json"), ..ui }
+    let path = config_path_of(parsed, vars) catch { e => return failed_to_start(shown, "$e") }
+    let file = load_config(path) catch { e => {
+        if command_name(parsed) == "doctor" { return .Finished { code: report_broken_config(shown, path, "$e") } }
+        return failed_to_start(shown, "$e")
+    } }
+    let settings = resolve_settings(file, vars, parsed.text("address"), parsed.text("key")) catch { e => return failed_to_start(shown, "in $path: $e") }
+    .Ready { ctx: Ctx { ui: shown, vars: vars.clone(), args: move parsed, file: move file, settings: move settings } }
+}
+
+priv fn failed_to_start(ui: Ui, why: str) -> Prepared needs { std.sys.Stdio } {
+    ui.error(why)
+    .Finished { code: EXIT_FAILED }
+}
+
+priv fn config_path_of(parsed: Parsed, vars: Vars) -> str fails { Failure } { if parsed.text("config") is .Some(path) { vars.expand(path) } else { vars.config_path()? } }
+
+/// The command, without its own subcommands: `time` for `pocket time sync`.
+pub fn command_name(parsed: Parsed) -> str { parsed.commands.get_cloned(1) ?? "" }
+
+/// The subcommand of the command: `sync` for `pocket time sync`.
+pub fn Ctx.subcommand(ctx: Ctx) -> str { ctx.args.commands.get_cloned(2) ?? "" }
+
+pub fn route_of(ctx: Ctx) -> Route {
+    let name = command_name(ctx.args)
+    if name == "agent" { return if ctx.subcommand() == "run" { .AsAgent } else { .Nowhere } }
+    if name == "setup" && ctx.ui.json { return .Nowhere }
+    let nowhere: Vec<str> = ["config", "repair", "completions", "wifi-discover"]
+    let bluetooth: Vec<str> = ["scan", "pair", "setup", "doctor", "wifi-transfer", "explore", "sniff", "probe"]
+    if nowhere.contains(name) { .Nowhere } else if bluetooth.contains(name) { .Bluetooth } else { .AgentOrBluetooth }
+}
+
+/// Runs the command, reports how it failed, and returns the exit code.
+pub fn execute(mut ctx: Ctx) -> u8 needs { CommandServices } {
+    let ui = ctx.ui
+    try {
+        run_command(mut ctx)?
+        0
+    } catch {
+        Failure.Reported => EXIT_FAILED
+        Failure.Interrupted => report_failure(ui, .Interrupted)
+        Failure.Message { text } => report_failure(ui, failure(text))
+        e => report_failure(ui, failure_of(e))
+    }
+}
+
+/// Says why a command failed, if that is not said yet; returns the exit code.
+pub fn report_failure(ui: Ui, why: Failure) -> u8 needs { std.sys.Stdio } {
+    match why {
+        .Reported => EXIT_FAILED
+        .Interrupted => report_interrupted(ui)
+        .Message { text } => {
+            ui.error(text)
+            EXIT_FAILED
+        }
+    }
+}
+
+pub fn report_interrupted(ui: Ui) -> u8 needs { std.sys.Stdio } {
+    ui.warn("interrupted")
+    EXIT_INTERRUPTED
+}
+
+priv fn run_command(mut ctx: Ctx) needs { CommandServices } fails { Failure, pocket.Error } {
+    let name = command_name(ctx.args)
+    Interrupts.set_stopping(if route_of(ctx) == .Nowhere { .AtOnce } else { .Soon })
+    match name {
+        "completions" => ctx.ui.line(completion_script(pocket_command(), ctx.args.text("shell") ?? "").trim_end())
+        "config" => run_config(mut ctx)?
+        "repair" => run_repair(ctx)?
+        "scan" => run_scan(ctx)?
+        "status" => run_status(ctx)?
+        "time" => run_time_sync(ctx)?
+        "usb" => run_usb(ctx)?
+        "list" => run_list(ctx)?
+        "download" => run_download(ctx)?
+        "download-all" => run_download_all(ctx)?
+        "watch" => run_watch(ctx)?
+        "delete" => run_delete(ctx)?
+        "pair" => run_pair(mut ctx)?
+        "setup" => run_setup(mut ctx)?
+        "record" => run_record(ctx)?
+        "events" => run_events(ctx)?
+        "doctor" => run_doctor(ctx)?
+        "wifi-transfer" => run_wifi_transfer(ctx)?
+        "wifi-discover" => run_wifi_discover(ctx)?
+        "explore" => run_explore(ctx)?
+        "sniff" => run_sniff(ctx)?
+        "probe" => run_probe(ctx)?
+        _ => run_agent_request(ctx)?
+    }
+}
+
+/// The device address and session key, or how to set them.
+pub fn Ctx.device(ctx: Ctx) -> (str, pocket.SessionKey) fails { Failure } { (ctx.settings.require_address()?, ctx.settings.require_key()?) }
+
+/// The download store, at `--output-dir` or the configured folder.
+pub fn Ctx.store(ctx: Ctx) -> pocket.Store {
+    let root = if ctx.args.text("output_dir") is .Some(folder) { ctx.vars.expand(folder) } else { ctx.settings.output_dir.clone() }
+    pocket.Store { root, layout: ctx.settings.output_layout }
+}
+
+/// Who holds the device lock while this process runs `command`.
+pub fn holder_text(command: str) -> str needs { std.sys.Process } { "pid ${std.sys.Process.pid()} ($command)" }
+
+/// The device lock of a command, or nothing when a running agent takes turns between its clients.
+pub linear struct Turn { priv lock: Option<pocket.DeviceLock> }
+
+pub fn Ctx.take_turn(ctx: Ctx, command: str) -> Turn needs { std.sys.Fs, std.sys.Process, std.Log } fails { Failure, pocket.Error } {
+    if ctx.through_agent { return Turn { lock: .None } }
+    Turn { lock: .Some(pocket.DeviceLock.acquire(ctx.vars.lock_path()?, holder_text(command))?) }
+}
+
+pub fn Turn.end(move t: Turn) needs { std.sys.Fs } {
+    let Turn { lock } = move t
+    match move lock {
+        .Some(held) => held.release()
+        .None => {}
+    }
+}
+
+/// Connects and authenticates.
+pub fn Ctx.connect(ctx: Ctx) -> pocket.Pocket needs { pocket.Radio, std.sys.Clock, std.sys.Stdio, std.Log } fails { Failure, pocket.Error } {
+    let (address, key) = ctx.device()?
+    if !ctx.through_agent { ctx.ui.note("Connecting to $address...") }
+    pocket.Pocket.connect(address, key)?
+}
+
+/// Runs `work` on the connected device, in this command's turn.
+pub fn Ctx.with_pocket<R>(ctx: Ctx, command: str, work: |mut pocket.Pocket| -> R fails E) -> R needs { CommandServices } fails { Failure, pocket.Error, E } {
+    let turn = ctx.take_turn(command)?
+    defer turn.end()
+    let device = ctx.connect()?
+    defer device.close()
+    work(mut device)?
+}

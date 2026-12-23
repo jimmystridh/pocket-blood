@@ -1,0 +1,146 @@
+/// `pocket`, the command line for the Pocket AI voice recorder.
+namespace pocket_cli
+
+pub const VERSION: str = "0.2.0"
+
+priv const STDIN: i32 = 0
+priv const STDERR: i32 = 2
+priv const USUAL_WIDTH: u64 = 100
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Interrupts.Live } {
+        let vars = vars_from_env()
+        let on_terminal = std.sys.Stdio.is_tty(STDERR)
+        let ui = Ui { color: on_terminal && (std.sys.Env.var("NO_COLOR") ?? "") == "", progress: on_terminal, width: output_width() }
+        let started = prepare(std.os.args(), vars, ui)
+        match move started {
+            .Finished { code } => code
+            .Ready { ctx } => {
+                let level = log_level(ctx.args.count("verbose"), std.sys.Env.var("POCKET_LOG"))
+                let interactive = std.sys.Stdio.is_tty(STDIN) && on_terminal
+                let shown = ctx.ui
+                let agent_path = ctx.vars.agent_socket() catch { _ => "" }
+                provide {
+                    StderrLog(level, ui), Prompter.Terminal(interactive), pocket.HostSystem.Live, ManualPrompt.Terminal(shown), pocket.TransferSocket.Tcp(pocket.transfer_socket_address(), pocket.DIAL_TIMEOUT),
+                    pocket.FileModes, pocket.UnixSockets.Live, RunningAgent.At(agent_path), pocket_ble.Native, pocket_ble.Darwin, pocket_ble.CoreBluetooth
+                } { with_host_wifi(move ctx, agent_path) }
+            }
+        }
+    }
+}
+
+/// How wide the help is: the terminal, or `COLUMNS`, at most 100 characters.
+priv fn output_width() -> u64 needs { std.sys.Tty, std.sys.Env } {
+    for fd in [STDERR, 1i32, STDIN] { if terminal_width(fd) is .Some(columns) { return std.num.min<u64>(columns, HELP_WIDTH) } }
+    std.num.min<u64>(parse_whole(std.sys.Env.var("COLUMNS") ?? "") ?? USUAL_WIDTH, HELP_WIDTH)
+}
+
+priv fn terminal_width(fd: i32) -> Option<u64> needs { std.sys.Tty } {
+    let stream = std.os.from_raw(fd)
+    defer { let _ = std.os.into_raw(move stream) }
+    let size = std.sys.Tty.winsize(stream) catch { _ => return .None }
+    if size.cols > 0 { .Some(size.cols.to_u64()) } else { .None }
+}
+
+/// The services of this machine that commands and radios are built on. The radio is its Bluetooth,
+/// which nothing touches before a command looks for a device.
+pub bundle MachineServices = {
+    pocket.Radio, pocket.Gatt, pocket.TransferSocket, pocket.HostSystem, pocket.ManualPrompt, pocket.UnixSockets, RunningAgent, Prompter, Interrupts,
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Random, std.tasks.Tasks, std.Log
+}
+
+/// Picks how this machine joins the device's WiFi, should the command need that.
+priv fn with_host_wifi(move ctx: Ctx, agent_path: str) -> u8 needs { MachineServices } {
+    let (backend, iface) = wifi_choice(ctx) catch { why => return report_failure(ctx.ui, why) }
+    match backend.resolve() {
+        .Manual => provide { pocket.HostWifi.Manual } { with_radio(move ctx, agent_path) }
+        .NetworkManager | .Netsh => provide { HostWifi.Elsewhere(backend.name()) } { with_radio(move ctx, agent_path) }
+        .NetworkSetup | .Auto => provide { pocket.HostWifi.Networksetup(iface) } { with_radio(move ctx, agent_path) }
+    }
+}
+
+/// Picks how the command reaches the device, and runs it.
+priv fn with_radio(move ctx: Ctx, agent_path: str) -> u8 needs { MachineServices, pocket.HostWifi } {
+    match route_of(ctx) {
+        .AsAgent => run_as_agent(ctx)
+        .Nowhere => provide { pocket.Doorbell.Quiet } { run_stoppable(move ctx) }
+        .Bluetooth => provide { pocket.Doorbell.Quiet } { run_beside_agent(move ctx, agent_path) }
+        .AgentOrBluetooth => {
+            ctx.through_agent = agent_runs()
+            if ctx.through_agent { provide { pocket.Radio.Agent(agent_path), pocket.Doorbell.Quiet } { run_stoppable(move ctx) } } else { provide { pocket.Doorbell.Quiet } { run_stoppable(move ctx) } }
+        }
+    }
+}
+
+/// Runs a command that needs this machine's Bluetooth itself, while a running agent keeps away from
+/// the device.
+priv fn run_beside_agent(move ctx: Ctx, agent_path: str) -> u8 needs { MachineServices, pocket.HostWifi, pocket.Doorbell } {
+    if !agent_runs() { return run_stoppable(move ctx) }
+    let ui = ctx.ui
+    let lease = step_aside(ui, agent_path) catch { e => return report_failure(ui, failure_of(e)) }
+    defer lease.release()
+    run_stoppable(move ctx)
+}
+
+/// Runs the command so that Ctrl-C ends its waits.
+priv fn run_stoppable(move ctx: Ctx) -> u8 needs { MachineServices, pocket.HostWifi, pocket.Doorbell } {
+    let ui = ctx.ui
+    let code: u8 = 0
+    scope {
+        let watching = fork { stop_on_ctrl_c(ui) }
+        code = provide { StoppableRadio, StoppableGatt, StoppableClock } { execute(mut ctx) }
+        std.sys.Process.exit(code)
+        watching.cancel()
+    }
+    code
+}
+
+/// `agent run`: the agent gets this machine's Bluetooth as it is, and is told of Ctrl-C.
+priv fn run_as_agent(ctx: Ctx) -> u8 needs { MachineServices, pocket.HostWifi } {
+    let ui = ctx.ui
+    let poller = std.sys.Poll.open() catch { e => return report_failure(ui, io_failure("could not start the agent", e)) }
+    defer { std.sys.Poll.close(mut poller) catch { _ => {} } }
+    let waker = pocket.doorbell_of(mut poller) catch { e => return report_failure(ui, io_failure("could not start the agent", e)) }
+    defer waker.release()
+    let code: u8 = 0
+    let credentials_path = ctx.file.path()
+    provide {
+        pocket.Doorbell.Waker(waker), pocket.AgentDesk.Live(ctx.args.flag("delete_after"), .None),
+        CredentialSource.Configured(credentials_path, ctx.vars, ctx.args.text("address"), ctx.args.text("key"))
+    } {
+        scope {
+            let watching = fork { stop_on_ctrl_c(ui) }
+            code = try {
+                serve_as_agent(ctx, mut poller)?
+                0
+            } catch { why => report_failure(ui, why) }
+            std.sys.Process.exit(code)
+            watching.cancel()
+        }
+    }
+    code
+}
+
+/// How long a command may take to unwind after Ctrl-C, unless it has something to finish. A second
+/// Ctrl-C ends it at once then.
+priv const UNWIND_SECONDS: u64 = 5
+
+priv fn stop_on_ctrl_c(ui: Ui) needs { std.sys.Process, std.sys.Stdio, pocket.Radio, pocket.Doorbell, Interrupts } {
+    provide { std.sys.Signals.Live } {
+        let signals = std.sys.Signals.open([.Int]) catch { _ => return }
+        defer { std.sys.Signals.close(move signals) catch { _ => {} } }
+        while !ctrl_c_within(signals, .None) || Interrupts.stopping() == .NotAtAll {}
+        if Interrupts.stopping() == .AtOnce { std.sys.Process.exit(EXIT_INTERRUPTED) }
+        Interrupts.press()
+        pocket.Radio.interrupt(true)
+        pocket.Doorbell.ring()
+        let seconds_left = UNWIND_SECONDS
+        while seconds_left > 0 {
+            let again = ctrl_c_within(signals, .Some(pocket.SECOND))
+            if Interrupts.stopping().ends_waits() { seconds_left = if again { 0 } else { seconds_left - 1 } }
+        }
+        std.sys.Process.exit(report_interrupted(ui))
+    }
+}
+
+priv fn ctrl_c_within(signals: std.sys.SignalWatcher, timeout: Option<u64>) -> bool needs { std.sys.Signals } { (std.sys.Signals.wait(signals, timeout) catch { _ => .None }) is .Some }

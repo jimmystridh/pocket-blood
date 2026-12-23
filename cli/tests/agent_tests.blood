@@ -1,0 +1,210 @@
+/// `pocket agent`, and commands that go through a running agent: real sockets in a temporary folder,
+/// and the simulated device.
+namespace pocket_cli
+
+layer SocketMachine = { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.os.Libc, pocket.FileModes, std.Log.Null, std.tasks.PoolTasks, pocket.UnixSockets.Live, Bench.Scripted }
+
+/// Short, as the path of a Unix socket has to be.
+priv fn socket_folder() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("pvc")
+    let folder = "/tmp/pvc-$pid-${nonce % 1_000_000_007}"
+    std.sys.Fs.make_dir_all(folder)?
+    folder
+}
+
+priv fn remove_socket_folder(folder: str) needs { std.os.Libc } { std.os.remove_all(folder) catch { _ => {} } }
+
+priv fn socket_home(folder: str) -> Home needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let home = paired_home(folder)?
+    home.vars.set("POCKET_AGENT_SOCKET", "$folder/a.sock")
+    home
+}
+
+priv fn eventually(done: () -> bool) -> bool needs { std.sys.Clock } {
+    for _ in 0..2000 {
+        if done() { return true }
+        pocket.pause(5 * pocket.MILLISECOND)
+    }
+    false
+}
+
+/// An agent like the menu bar app's.
+priv fn app_config(home: Home) -> pocket.AgentConfig fails { Failure, pocket.Error } {
+    pocket.AgentConfig {
+        credentials: pocket.Credentials { address: pocket.SIM_ADDRESS.clone(), key: pocket.SessionKey.parse(pocket.SIM_KEY)? }
+        store: pocket.Store { root: "${home.root}/rec" }, live_dir: "${home.root}/live", lock_path: .Some(home.vars.lock_path()?)
+    }
+}
+
+priv fn serve_app(desk: std.sync.Channel<std.sys.Poller>, socket: str) needs { pocket.ServerServices, std.sys.Fs } {
+    let poller = desk.recv() catch { _ => return }
+    try {
+        let listener = pocket.listen_for_clients(socket)?
+        pocket.serve_clients(mut poller, move listener) { => }?
+    } catch { _ => {} }
+    std.sys.Poll.close(mut poller) catch { _ => {} }
+}
+
+priv fn close_desk(move desk: std.sync.Channel<std.sys.Poller>) { let _ = std.sync.Channel.into_vec(move desk) }
+
+priv fn end_app(move agent: std.tasks.Task<(), std.tasks.NoError>, move server: std.tasks.Task<(), std.tasks.NoError>) needs { pocket.AgentWatch, std.tasks.Tasks } {
+    pocket.AgentWatch.ask(.Quit)
+    std.tasks.Task.join_ok(move agent)
+    std.tasks.Task.join_ok(move server)
+}
+
+priv fn press_record_after(delay: u64) needs { pocket.SimDevice, std.sys.Clock } {
+    pocket.pause(delay)
+    pocket.SimDevice.press_record()
+}
+
+/// What a second `agent run` is told.
+priv fn refused_as_second_agent(home: Home) -> Run needs { AgentRunServices, std.sys.Stdio.CaptureControl } fails { std.sys.IoError } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    let ui = Ui { json: false, color: false, progress: false }
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) catch { _ => {} } }
+    let started = prepare(["agent", "run"], home.vars, ui)
+    let code: u8 = match move started {
+        .Finished { code } => code
+        .Ready { ctx } => try { serve_as_agent(ctx, mut poller)?; 0 } catch { why => report_failure(ui, why) }
+    }
+    captured(["agent", "run"], code)
+}
+
+test "commands go through a running agent, which is asked, told, and moved aside" {
+    provide { SocketMachine, pocket.Radio.Sim(pocket.SimSetup { poll: 2 * pocket.MILLISECOND }), pocket.Gatt.Sim } {
+        let folder = socket_folder()?
+        defer remove_socket_folder(folder)
+        let home = socket_home(folder)?
+        let socket = "$folder/a.sock"
+        let config = app_config(home)?
+        let poller = std.sys.Poll.open()?
+        let waker = pocket.doorbell_of(mut poller)?
+        defer waker.release()
+        let desk = std.sync.Channel.unbounded<std.sys.Poller>()
+        defer close_desk(move desk)
+        let _ = desk.try_send(move poller)
+        provide { pocket.Doorbell.Waker(waker), pocket.AgentDesk.Live(false, .None), pocket.CredentialSource.Unchanged, RunningAgent.At(socket) } {
+            let nobody = home.run_with_agent(socket, ["agent", "status"])
+            assert nobody.code == 1 && nobody.err.contains("no agent is running") && nobody.err.contains(socket)
+            scope {
+                let agent = fork { pocket.run_agent(config) }
+                let server = fork { serve_app(desk, socket) }
+                defer end_app(move agent, move server)
+                assert eventually { => pocket.agent_answers(socket, pocket.SECOND) }
+                assert eventually { => pocket.AgentWatch.status().link is .Connected { .. } }
+
+                let status = home.run_with_agent(socket, ["status", "--json"])
+                assert status.code == 0 && values_of(status.out, "battery") == ["80"] && values_of(status.out, "mode") == ["CON"]
+                assert home.run_with_agent(socket, ["record", "start"]).code == 0 && pocket.SimDevice.doing() == .Recording
+                assert home.run_with_agent(socket, ["record", "pause"]).code == 0 && home.run_with_agent(socket, ["record", "resume"]).code == 0
+                let stopped = home.run_with_agent(socket, ["record", "stop"])
+                assert stopped.code == 0 && stopped.out.contains("The agent downloads it now")
+                assert pocket.SimDevice.is_connected()
+                assert (try { let lock = pocket.DeviceLock.acquire(home.lock_path(), "test")?; lock.release(); "free" } catch { _ => "held" }) == "held"
+
+                let told = home.run_with_agent(socket, ["agent", "status", "--json"])
+                assert told.code == 0 && value_at(told.out, "link/state") == "connected"
+                assert home.run_with_agent(socket, ["agent", "status"]).out.contains("Link:      connected for")
+                assert home.run_with_agent(socket, ["agent", "sync"]).code == 0
+                let second = refused_as_second_agent(home)?
+                assert second.code == 1 && second.err.contains("already running")
+
+                let scan = home.run_with_agent(socket, ["scan", "--timeout", "1"])
+                assert scan.code == 0 && scan.err.contains("let go of the Pocket") && scan.out.contains(pocket.SIM_ADDRESS)
+                assert eventually { => pocket.SimDevice.is_connected() }
+
+                assert home.run_with_agent(socket, ["agent", "release"]).code == 0
+                assert eventually { => !pocket.SimDevice.is_connected() }
+                assert home.run_with_agent(socket, ["agent", "reconnect"]).code == 0
+                assert eventually { => pocket.SimDevice.is_connected() }
+            }
+        }
+    }
+}
+
+test "listen --from-start joins the agent's live copy" {
+    provide { SocketMachine, pocket.Radio.Sim(pocket.SimSetup { poll: 2 * pocket.MILLISECOND }), pocket.Gatt.Sim } {
+        let folder = socket_folder()?
+        defer remove_socket_folder(folder)
+        let home = socket_home(folder)?
+        let socket = "$folder/a.sock"
+        let config = app_config(home)?
+        let poller = std.sys.Poll.open()?
+        let waker = pocket.doorbell_of(mut poller)?
+        defer waker.release()
+        let desk = std.sync.Channel.unbounded<std.sys.Poller>()
+        defer close_desk(move desk)
+        let _ = desk.try_send(move poller)
+        provide { pocket.Doorbell.Waker(waker), pocket.AgentDesk.Live(false, .None), pocket.CredentialSource.Unchanged, RunningAgent.At(socket) } {
+            scope {
+                let agent = fork { pocket.run_agent(config) }
+                let server = fork { serve_app(desk, socket) }
+                defer end_app(move agent, move server)
+                assert eventually { => pocket.agent_answers(socket, pocket.SECOND) }
+                assert eventually { => pocket.AgentWatch.status().link is .Connected { .. } }
+                pocket.SimDevice.set_mode(.Call)
+                pocket.SimDevice.press_record()
+                pocket.pause(1500 * pocket.MILLISECOND)
+                let (name, _) = pocket.SimDevice.current_recording().get()?
+                let stops = fork { press_record_after(3 * pocket.SECOND) }
+                let run = home.run_with_agent(socket, ["record", "listen", "--from-start", "-o", "$folder/heard.mp3"])
+                std.tasks.Task.join_ok(move stops)
+                assert run.code == 0 && !run.err.contains("needs a running agent")
+                let heard = file_bytes("$folder/heard.mp3")
+                assert heard.len() > 10_000 && heard == recorded(name)
+            }
+        }
+    }
+}
+
+test "an agent follows the config, but not over a flag" {
+    provide { TestMachine } {
+        let home = home_at("/home/me")
+        let path = home.config_path()
+        let flag: Option<str> = .Some("FLAGKEY000000000")
+        for key in ["FIRSTKEY00000000", "OTHERKEY00000000"] {
+            home.write_config("[device]\naddress = \"A\"\nsession_key = \"$key\"\n")?
+            provide { CredentialSource.Configured(path, home.vars, .None, .None) } { assert pocket.CredentialSource.credentials().get()?.key.expose() == key }
+            provide { CredentialSource.Configured(path, home.vars, .None, flag) } { assert pocket.CredentialSource.credentials().get()?.key.expose() == "FLAGKEY000000000" }
+        }
+        home.write_config("[device\n")?
+        provide { CredentialSource.Configured(path, home.vars, .None, .None) } { assert pocket.CredentialSource.credentials() is .None }
+    }
+}
+
+priv fn ring_after(delay: u64) needs { pocket.Doorbell, std.sys.Clock } {
+    pocket.pause(delay)
+    pocket.Doorbell.ring()
+}
+
+test "agent run downloads and reports until interrupted" {
+    provide { SocketMachine, pocket.Radio.Sim(pocket.SimSetup { poll: 2 * pocket.MILLISECOND, ..one_recording(3) }), pocket.Gatt.Sim } {
+        let folder = socket_folder()?
+        defer remove_socket_folder(folder)
+        let home = socket_home(folder)?
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) catch { _ => {} } }
+        let waker = pocket.doorbell_of(mut poller)?
+        defer waker.release()
+        let ui = Ui { json: false, color: false, progress: false }
+        let started = prepare(["agent", "run", "--delete-after"], home.vars, ui)
+        let .Ready { ctx } = move started else { fail failure("did not start") }
+        assert route_of(ctx) == .AsAgent
+        Bench.press_ctrl_c_after(.Some(6 * pocket.SECOND))
+        provide { pocket.Doorbell.Waker(waker), pocket.AgentDesk.Live(true, .None), CredentialSource.Configured(home.config_path(), home.vars, .None, .None) } {
+            scope {
+                let ctrl_c = fork { ring_after(6100 * pocket.MILLISECOND) }
+                defer std.tasks.Task.join_ok(move ctrl_c)
+                serve_as_agent(ctx, mut poller)?
+            }
+        }
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("Agent for ${pocket.SIM_ADDRESS}") && out.contains("] connected") && out.contains("saved $NAME (0:03): ") && !out.contains("battery")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("stopped")
+        assert pocket.SimDevice.recording_ids().is_empty() && !pocket.SimDevice.is_connected() && !pocket.file_exists("$folder/a.sock")
+        assert home.saved_files() == ["$DATE/$NAME.mp3", "$DATE/$NAME.mp3.json"]
+    }
+}

@@ -1,0 +1,245 @@
+namespace pocket
+
+/// One `MCU&F&<date>&<name>&<duration>` line of a listing, as received.
+///
+/// The date and name are not validated here: a listing counts every well-formed line,
+/// including ones skipped later for an unsafe name, so such a name cannot make its date's
+/// listing look incomplete for good. `duration_s` is 0 when the field was not a number.
+@derive(Eq, Show)
+pub struct FileEntry { pub date: str, pub name: str, pub duration_s: u32 }
+
+/// A reply or event from the device: one `MCU&…` message, parsed.
+///
+/// Parsing never fails: anything not recognised is kept verbatim as `Other`.
+@derive(Eq, Show)
+pub enum Message {
+    /// `SK&OK`: the session key was accepted.
+    KeyAccepted
+    /// `SK&ERR`: the session key was refused; the device then drops the connection.
+    KeyRejected
+    /// `BAT&<n>`: battery percentage.
+    Battery { percent: u8 }
+    /// `FW&<version>`.
+    Firmware { version: str }
+    /// `WF&<version>`: the WiFi module's firmware.
+    WifiFirmware { version: str }
+    /// `SPA&<free>&<total>`, in MB.
+    Space { free_mb: u64, total_mb: u64 }
+    /// `STE&<n>`.
+    State { code: i64 }
+    /// `T&OK`: the clock was set.
+    TimeSet
+    /// `MAC&<hex>`.
+    Mac { address: str }
+    /// `USB&<0|1>`.
+    Usb { on: bool }
+    /// `REC&<position>`: the side switch's position, in answer to `REC&SECEN` or `STA`, or on
+    /// its own when the switch is moved.
+    SwitchPosition { mode: Mode }
+    /// `DIRS&<date>`: one date with recordings.
+    Date { date: str }
+    /// `DIRS_SUM&<n>`: the end of a date listing.
+    DatesEnd { count: u32 }
+    /// `F&<date>&<name>&<duration>`: one recording of a listing.
+    File { entry: FileEntry }
+    /// An `F&` line with too few fields. It makes its listing incomplete.
+    MalformedFile { text: str }
+    /// `LIST&<n>`: the end of a listing, with the number of `F` lines before it (`None` if the
+    /// count was not a number).
+    ListEnd { count: Option<u32> }
+    /// `D`: answer to a delete. It carries no status.
+    Deleted
+    /// `U&<size>`: a transfer is starting; the file has this many bytes.
+    TransferSize { size: u64 }
+    /// `U&WIFI`: the transfer was switched to WiFi.
+    SwitchedToWifi
+    /// `OFF`: a transfer ended.
+    TransferEnd
+    /// `WIFIO`: the access point is being raised.
+    WifiUp
+    /// `WIFIC`: the access point was lowered.
+    WifiDown
+    /// `WIFI&<ssid>&<password>`: the access point's (hidden) SSID and WPA2 password.
+    WifiCredentials { ssid: str, password: str }
+    /// `WIFIS&<n>`.
+    WifiStatus { status: WifiStatus }
+    /// `WPING`: heartbeat answer.
+    WifiPing
+    /// `STA&<name>`: a recording started and will be listed under this name.
+    RecordingStarted { name: str }
+    /// `STO`: the recording stopped.
+    RecordingStopped
+    /// `PAU`: the recording was paused, from the app or on the device.
+    RecordingPaused
+    /// `RESU`: the recording was resumed.
+    RecordingResumed
+    /// `RT&<name>&<seconds>`: sent after the session key when a recording is under way, with
+    /// the name it will be listed under and how long it has run.
+    RecordingInProgress { name: str, elapsed_s: u32 }
+    /// `UNKNOWN`: the device does not know the command (`VER`, `FEAT` on firmware 1.8).
+    UnknownCommand
+    /// `SHUT`.
+    Shutdown
+    /// Anything else, verbatim (including the `MCU&` prefix).
+    Other { text: str }
+}
+
+/// Parses one message, e.g. `MCU&BAT&58`.
+pub fn Message.parse(text: view str) -> Message {
+    let text: view str = text.trim_view()
+    if !text.starts_with(REPLY_PREFIX) { return .Other { text: text.to_owned() } }
+    let body: view str = text[REPLY_PREFIX.len()..]
+    let parsed = match find_byte(body, 0, '&') {
+        .Some(at) => parse_valued(body[0..at], body[at + 1..].trim_view())
+        .None => parse_bare(body)
+    }
+    match move parsed { .Some(message) => message, .None => .Other { text: text.to_owned() } }
+}
+
+/// A message with nothing after its name.
+priv fn parse_bare(name: view str) -> Option<Message> {
+    if name == "F" { return .Some(.MalformedFile { text: "" }) }
+    if name == "D" { return .Some(.Deleted) }
+    if name == "OFF" { return .Some(.TransferEnd) }
+    if name == "WIFIO" { return .Some(.WifiUp) }
+    if name == "WIFIC" { return .Some(.WifiDown) }
+    if name == "WPING" { return .Some(.WifiPing) }
+    if name == "STO" { return .Some(.RecordingStopped) }
+    if name == "PAU" { return .Some(.RecordingPaused) }
+    if name == "RESU" { return .Some(.RecordingResumed) }
+    if name == "UNKNOWN" { return .Some(.UnknownCommand) }
+    if name == "SHUT" { return .Some(.Shutdown) }
+    .None
+}
+
+/// A message with a value after its name.
+priv fn parse_valued(name: view str, v: view str) -> Option<Message> {
+    if name == "F" { return .Some(parse_file(v)) }
+    if name == "BAT" { return if parse_unsigned(v, 255) is .Some(n) { .Some(.Battery { percent: n.to_u8() }) } else { .None } }
+    if name == "SK" { return if v == "OK" { .Some(.KeyAccepted) } else if v == "ERR" { .Some(.KeyRejected) } else { .None } }
+    if name == "FW" { return .Some(.Firmware { version: v.to_owned() }) }
+    if name == "WF" { return .Some(.WifiFirmware { version: v.to_owned() }) }
+    if name == "SPA" {
+        if find_byte(v, 0, '&') is .Some(at) {
+            if parse_digits(v[0..at], std.u64.MAX) is .Some(free_mb) {
+                if parse_digits(v[at + 1..], std.u64.MAX) is .Some(total_mb) { return .Some(.Space { free_mb, total_mb }) }
+            }
+        }
+        return .None
+    }
+    if name == "STE" { return if parse_signed(v) is .Some(code) { .Some(.State { code }) } else { .None } }
+    if name == "T" { return if v == "OK" { .Some(.TimeSet) } else { .None } }
+    if name == "MAC" { return .Some(.Mac { address: v.to_owned() }) }
+    if name == "USB" { return if v == "1" { .Some(.Usb { on: true }) } else if v == "0" { .Some(.Usb { on: false }) } else { .None } }
+    if name == "REC" { return .Some(.SwitchPosition { mode: Mode.from_code(v.to_owned()) }) }
+    if name == "DIRS" { return .Some(.Date { date: v.to_owned() }) }
+    if name == "DIRS_SUM" { return if parse_digits(v, MAX_U32) is .Some(n) { .Some(.DatesEnd { count: n.to_u32() }) } else { .None } }
+    if name == "LIST" { return .Some(.ListEnd { count: if parse_digits(v, MAX_U32) is .Some(n) { .Some(n.to_u32()) } else { .None } }) }
+    if name == "D" { return .Some(.Deleted) }
+    if name == "U" {
+        if v == "WIFI" { return .Some(.SwitchedToWifi) }
+        return if parse_digits(v, std.u64.MAX) is .Some(size) { .Some(.TransferSize { size }) } else { .None }
+    }
+    if name == "WIFI" {
+        return if find_byte(v, 0, '&') is .Some(at) { .Some(.WifiCredentials { ssid: owned(v[0..at]), password: owned(v[at + 1..]) }) } else { .None }
+    }
+    if name == "WIFIS" { return if parse_unsigned(v, 255) is .Some(n) { .Some(.WifiStatus { status: WifiStatus.from_code(n.to_u8()) }) } else { .None } }
+    if name == "STA" { return .Some(.RecordingStarted { name: v.to_owned() }) }
+    if name == "RT" {
+        if rfind_byte(v, '&') is .Some(at) {
+            if parse_digits(v[at + 1..], MAX_U32) is .Some(n) { return .Some(.RecordingInProgress { name: owned(v[0..at]), elapsed_s: n.to_u32() }) }
+        }
+        return .None
+    }
+    .None
+}
+
+priv const MAX_U32: u64 = 4294967295
+
+/// `<date>&<name>&<duration>[&…]`: fewer than three fields is malformed, a duration that is not
+/// a number reads as 0, and fields past the third are ignored (as upstream does).
+priv fn parse_file(v: view str) -> Message {
+    if find_byte(v, 0, '&') is .Some(first) {
+        if find_byte(v, first + 1, '&') is .Some(second) {
+            let end = find_byte(v, second + 1, '&') ?? v.len()
+            let duration = parse_digits(v[second + 1..end], MAX_U32) ?? 0
+            return .File { entry: FileEntry { date: owned(v[0..first]), name: owned(v[first + 1..second]), duration_s: duration.to_u32() } }
+        }
+    }
+    .MalformedFile { text: v.to_owned() }
+}
+
+/// The number `text` spells with digits alone (surrounding space aside), if it is at most `max`.
+pub fn parse_digits(text: view str, max: u64) -> Option<u64> {
+    let text: view str = text.trim_view()
+    if text.len() == 0 { return .None }
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !is_ascii_digit(b) { return .None }
+        let digit: u64 = (b - '0').to_u64()
+        if value > (max - digit) / 10 { return .None }
+        value = value * 10 + digit
+    }
+    .Some(value)
+}
+
+/// Like [[parse_digits]] but as Rust's integers parse: no space, one `+` allowed.
+priv fn parse_unsigned(text: view str, max: u64) -> Option<u64> {
+    let digits: view str = if text.starts_with("+") { text[1..] } else { text }
+    if all_digits(digits) { parse_digits(digits, max) } else { .None }
+}
+
+priv const MAX_I64: u64 = 9223372036854775807
+
+priv fn parse_signed(text: view str) -> Option<i64> {
+    if !text.starts_with("-") { return if parse_unsigned(text, MAX_I64) is .Some(n) { .Some(n.to_i64()) } else { .None } }
+    let digits: view str = text[1..]
+    if !all_digits(digits) { return .None }
+    if parse_digits(digits, MAX_I64 + 1) is .Some(n) { .Some((0u64).wrapping_sub(n).to_i64()) } else { .None }
+}
+
+pub fn owned(text: view str) -> str { text.to_owned() }
+
+pub fn find_byte(text: view str, from: u64, wanted: u8) -> Option<u64> {
+    for i in from..text.len() { if text.byte(i) == wanted { return .Some(i) } }
+    .None
+}
+
+pub fn rfind_byte(text: view str, wanted: u8) -> Option<u64> {
+    let i = text.len()
+    while i > 0 {
+        i -= 1
+        if text.byte(i) == wanted { return .Some(i) }
+    }
+    .None
+}
+
+/// Splits one notification into its messages.
+///
+/// A notification can carry several replies back to back (`MCU&WIFIOMCU&OFF`), and is
+/// sometimes padded with NULs. Text before the first `MCU&` is kept as a message of its own,
+/// so nothing received is lost.
+pub fn split_messages(text: str) -> Vec<view str> {
+    let parts: Vec<view str> = []
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 0 {
+            push_trimmed(mut parts, text[from..i])
+            from = i + 1
+        } else if b == 'M' && i > from && text.matches_at(i, REPLY_PREFIX) {
+            push_trimmed(mut parts, text[from..i])
+            from = i
+        }
+        i += 1
+    }
+    push_trimmed(mut parts, text[from..])
+    parts
+}
+
+priv fn push_trimmed(mut parts: Vec<view str>, text: view str) {
+    let text: view str = text.trim_view()
+    if text.len() > 0 { parts.push(text) }
+}

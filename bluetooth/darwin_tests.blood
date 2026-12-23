@@ -1,0 +1,338 @@
+/// The parts that touch macOS, without the adapter: no central manager is made here, so nothing is
+/// sent or received over the air. Devices are stand-ins; UUIDs, services and characteristics are
+/// CoreBluetooth's own.
+namespace pocket_ble
+
+priv shareable extern service Bench {
+    @objc_class("NSString") fn string_class() -> objc.ObjcClass
+    @objc_class("NSUUID") fn uuid_class() -> objc.ObjcClass
+    @objc_class("NSArray") fn array_class() -> objc.ObjcClass
+    @objc_class("NSError") fn error_class() -> objc.ObjcClass
+    @objc_class("CBUUID") fn attribute_uuid_class() -> objc.ObjcClass
+    @objc_class("CBMutableService") fn service_class() -> objc.ObjcClass
+    @objc_class("CBMutableCharacteristic") fn characteristic_class() -> objc.ObjcClass
+    @objc("stringWithUTF8String:") fn string(class: objc.ObjcClass, text: std.ffi.CStr) -> Object
+    @objc("initWithUUIDString:") fn init_uuid(uuid: Uninit, text: Object) -> Object
+    @objc("arrayWithObject:") fn array(class: objc.ObjcClass, item: Object) -> Object
+    @objc("errorWithDomain:code:userInfo:") fn error(class: objc.ObjcClass, domain: Object, code: i64, info: Option<Object>) -> Object
+    @objc("UUIDWithString:") fn attribute_uuid_with(class: objc.ObjcClass, text: Object) -> Object
+    @objc("initWithType:primary:") fn init_service(service: Uninit, uuid: Object, is_primary: bool) -> Object
+    @objc("setCharacteristics:") fn set_characteristics(service: Object, characteristics: Object)
+    @objc("initWithType:properties:value:permissions:") fn init_characteristic(characteristic: Uninit, uuid: Object, properties: u64, value: Option<Object>, permissions: u64) -> Object
+    @objc("centralManagerDidUpdateState:") fn tell_state(delegate: Object, manager: Object)
+    @objc("centralManager:didDiscoverPeripheral:advertisementData:RSSI:") fn tell_discovered(delegate: Object, manager: Object, device: Object, advertisement: Object, rssi: Object)
+    @objc("centralManager:didFailToConnectPeripheral:error:") fn tell_failed(delegate: Object, manager: Object, device: Object, error: Option<Object>)
+    @objc("centralManager:didDisconnectPeripheral:error:") fn tell_disconnected(delegate: Object, manager: Object, device: Object, error: Option<Object>)
+    @objc("peripheral:didDiscoverServices:") fn tell_services(delegate: Object, device: Object, error: Option<Object>)
+    @objc("peripheral:didUpdateValueForCharacteristic:error:") fn tell_value(delegate: Object, device: Object, characteristic: Object, error: Option<Object>)
+    @objc("peripheral:didModifyServices:") fn tell_gone(delegate: Object, device: Object, services: Object)
+    @objc("peripheralIsReadyToSendWriteWithoutResponse:") fn tell_ready(delegate: Object, device: Object)
+    @objc("centralManager:didConnectPeripheral:") fn tell_connected(delegate: Object, manager: Object, device: Object)
+    @objc("peripheral:didDiscoverCharacteristicsForService:error:") fn tell_characteristics(delegate: Object, device: Object, service: Object, error: Option<Object>)
+    @objc("peripheral:didDiscoverDescriptorsForCharacteristic:error:") fn tell_descriptors(delegate: Object, device: Object, characteristic: Object, error: Option<Object>)
+    @objc("peripheral:didUpdateNotificationStateForCharacteristic:error:") fn tell_notify(delegate: Object, device: Object, characteristic: Object, error: Option<Object>)
+    @objc("peripheral:didWriteValueForCharacteristic:error:") fn tell_written(delegate: Object, device: Object, characteristic: Object, error: Option<Object>)
+    @objc("numberWithInt:") fn number(class: objc.ObjcClass, value: i32) -> Object
+    fn dispatch(queue: Queue, context: Address, work: std.ffi.CFn<fn(Address) -> ()>) = "dispatch_async_f"
+    @c_symbol("pocket_ble_test_scan") fn scan_imp() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Option<Object>, Object) -> ()>
+    @c_symbol("pocket_ble_test_stop") fn stop_imp() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel) -> ()>
+    @c_symbol("pocket_ble_test_connect") fn connect_imp() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Object, Option<Object>) -> ()>
+    @c_symbol("pocket_ble_test_cancel") fn cancel_imp() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Object) -> ()>
+    @c_symbol("pocket_ble_test_services") fn services_imp() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Option<Object>) -> ()>
+    @c_symbol("pocket_ble_test_characteristics") fn characteristics_imp() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Option<Object>, Object) -> ()>
+    @c_symbol("pocket_ble_test_descriptors") fn descriptors_imp() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Object) -> ()>
+    @c_symbol("pocket_ble_test_notify") fn notify_imp() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, bool, Object) -> ()>
+    @c_symbol("pocket_ble_test_read") fn read_imp() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Object) -> ()>
+    @c_symbol("pocket_ble_test_write") fn write_imp() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Object, Object, i64) -> ()>
+    @c_symbol("pocket_ble_test_can_send") fn can_send_imp() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel) -> bool>
+    @c_symbol("pocket_ble_test_state") fn state_imp() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel) -> i64>
+    @c_symbol("pocket_ble_test_identifier") fn identifier_imp() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel) -> Object>
+    @c_symbol("pocket_ble_test_name") fn name_imp() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel) -> Object>
+    @c_symbol("pocket_ble_test_tell") fn tell_work() -> std.ffi.CFn<fn(Address) -> ()>
+}
+
+@c_fn("pocket_ble_test_state")
+pub fn stand_in_state(_this: std.ffi.Ptr<u8>, _cmd: objc.ObjcSel) -> i64 { 5 }
+
+@c_fn("pocket_ble_test_identifier")
+pub fn stand_in_identifier(_this: std.ffi.Ptr<u8>, _cmd: objc.ObjcSel) -> Object {
+    provide { Native, Bench } { Bench.init_uuid(Native.alloc(Bench.uuid_class()), Bench.string(Bench.string_class(), std.ffi.cstr_static("11111111-2222-3333-4444-555555555555"))) }
+}
+
+@c_fn("pocket_ble_test_name")
+pub fn stand_in_name(_this: std.ffi.Ptr<u8>, _cmd: objc.ObjcSel) -> Object { provide { Bench } { Bench.string(Bench.string_class(), std.ffi.cstr_static("PKT01")) } }
+
+// What a stand-in is asked, posted to its inbox as the event that looks most like it.
+
+@c_fn("pocket_ble_test_scan")
+pub fn stand_in_scan(this: std.ffi.Ptr<u8>, _cmd: objc.ObjcSel, services: Option<Object>, options: Object) {
+    provide { Native } {
+        let duplicates = if Native.object_for(options, constant(Native.allow_duplicates_key())) is .Some(value) { Native.int_value(value) } else { 0 }
+        post(this, .PowerChanged { state: if services is .None { duplicates.to_i64() } else { 0 - 1 } })
+    }
+}
+
+@c_fn("pocket_ble_test_stop")
+pub fn stand_in_stop(this: std.ffi.Ptr<u8>, _cmd: objc.ObjcSel) { provide { Native } { post(this, .PowerChanged { state: 0 }) } }
+
+@c_fn("pocket_ble_test_connect")
+pub fn stand_in_connect(this: std.ffi.Ptr<u8>, _cmd: objc.ObjcSel, device: Object, _options: Option<Object>) { provide { Native } { post(this, .Connected { address: device_address(device) }) } }
+
+@c_fn("pocket_ble_test_cancel")
+pub fn stand_in_cancel(this: std.ffi.Ptr<u8>, _cmd: objc.ObjcSel, device: Object) { provide { Native } { post(this, .Disconnected { address: device_address(device) }) } }
+
+@c_fn("pocket_ble_test_services")
+pub fn stand_in_services(this: std.ffi.Ptr<u8>, _cmd: objc.ObjcSel, uuids: Option<Object>) { provide { Native } { post(this, .ServicesFound { address: if uuids is .None { "all" } else { "some" }, error: .None }) } }
+
+@c_fn("pocket_ble_test_characteristics")
+pub fn stand_in_characteristics(this: std.ffi.Ptr<u8>, _cmd: objc.ObjcSel, uuids: Option<Object>, service: Object) { provide { Native } { post(this, .CharacteristicsFound { address: if uuids is .None { "all" } else { "some" }, service: attribute_uuid(service) }) } }
+
+@c_fn("pocket_ble_test_descriptors")
+pub fn stand_in_descriptors(this: std.ffi.Ptr<u8>, _cmd: objc.ObjcSel, characteristic: Object) { provide { Native } { post(this, .DescriptorsFound { address: "", place: place_of(characteristic) }) } }
+
+@c_fn("pocket_ble_test_notify")
+pub fn stand_in_notify(this: std.ffi.Ptr<u8>, _cmd: objc.ObjcSel, on: bool, characteristic: Object) { provide { Native } { post(this, .NotifyChanged { address: if on { "on" } else { "off" }, place: place_of(characteristic), error: .None }) } }
+
+@c_fn("pocket_ble_test_read")
+pub fn stand_in_read(this: std.ffi.Ptr<u8>, _cmd: objc.ObjcSel, characteristic: Object) { provide { Native } { post(this, .Value { address: "", place: place_of(characteristic), data: [], error: .None }) } }
+
+@c_fn("pocket_ble_test_write")
+pub fn stand_in_write(this: std.ffi.Ptr<u8>, _cmd: objc.ObjcSel, data: Object, characteristic: Object, kind: i64) { provide { Native } { post(this, .Value { address: "type $kind", place: place_of(characteristic), data: bytes_of(data), error: .None }) } }
+
+@c_fn("pocket_ble_test_can_send")
+pub fn stand_in_can_send(_this: std.ffi.Ptr<u8>, _cmd: objc.ObjcSel) -> bool { true }
+
+priv fn add_answer<F>(class: objc.ObjcClass, selector: std.ffi.CStr, callback: std.ffi.CFn<F>, types: std.ffi.CStr) needs { Native } {
+    let .Some(method) = objc.Imp.from_c_fn(callback) else { return }
+    assert Native.add_method(class, Native.selector(selector), method, types)
+}
+
+/// Stands in for a `CBPeripheral` and a `CBCentralManager` that is on.
+priv fn stand_in() -> Object needs { Native, Bench } {
+    let name = std.ffi.cstr_static("PocketBluetoothStandIn")
+    if Native.class_named(name) is .Some(known) { return Native.new(known) }
+    let .Some(class) = Native.new_class(Native.object_class(), name, 0) else { return Native.new(Native.object_class()) }
+    let _ = Native.add_slot(class, std.ffi.cstr_static("_inbox"), 8, 3, std.ffi.cstr_static("Q"))
+    add_answer(class, std.ffi.cstr_static("state"), Bench.state_imp(), std.ffi.cstr_static("q@:"))
+    add_answer(class, std.ffi.cstr_static("identifier"), Bench.identifier_imp(), std.ffi.cstr_static("@@:"))
+    add_answer(class, std.ffi.cstr_static("name"), Bench.name_imp(), std.ffi.cstr_static("@@:"))
+    add_answer(class, std.ffi.cstr_static("scanForPeripheralsWithServices:options:"), Bench.scan_imp(), std.ffi.cstr_static("v@:@@"))
+    add_answer(class, std.ffi.cstr_static("stopScan"), Bench.stop_imp(), std.ffi.cstr_static("v@:"))
+    add_answer(class, std.ffi.cstr_static("connectPeripheral:options:"), Bench.connect_imp(), std.ffi.cstr_static("v@:@@"))
+    add_answer(class, std.ffi.cstr_static("cancelPeripheralConnection:"), Bench.cancel_imp(), std.ffi.cstr_static("v@:@"))
+    add_answer(class, std.ffi.cstr_static("discoverServices:"), Bench.services_imp(), std.ffi.cstr_static("v@:@"))
+    add_answer(class, std.ffi.cstr_static("discoverCharacteristics:forService:"), Bench.characteristics_imp(), std.ffi.cstr_static("v@:@@"))
+    add_answer(class, std.ffi.cstr_static("discoverDescriptorsForCharacteristic:"), Bench.descriptors_imp(), std.ffi.cstr_static("v@:@"))
+    add_answer(class, std.ffi.cstr_static("setNotifyValue:forCharacteristic:"), Bench.notify_imp(), std.ffi.cstr_static("v@:B@"))
+    add_answer(class, std.ffi.cstr_static("readValueForCharacteristic:"), Bench.read_imp(), std.ffi.cstr_static("v@:@"))
+    add_answer(class, std.ffi.cstr_static("writeValue:forCharacteristic:type:"), Bench.write_imp(), std.ffi.cstr_static("v@:@@q"))
+    add_answer(class, std.ffi.cstr_static("canSendWriteWithoutResponse"), Bench.can_send_imp(), std.ffi.cstr_static("B@:"))
+    Native.register_class(class)
+    Native.new(class)
+}
+
+priv fn text(value: std.ffi.CStr) -> Object needs { Bench } { Bench.string(Bench.string_class(), value) }
+
+/// The command characteristic of a Pocket, in its service, with a value.
+priv fn command_characteristic() -> Object needs { Native, Bench } {
+    let uuid = Bench.attribute_uuid_with(Bench.attribute_uuid_class(), text(std.ffi.cstr_static("001120A3-2233-4455-6677-889912345678")))
+    let value = Native.data_with(Native.data_class(), std.bytes.of_str("MCU&OK"), 6)
+    let characteristic = Bench.init_characteristic(Native.alloc(Bench.characteristic_class()), uuid, 0x02, .Some(value), 1)
+    let owner = Bench.attribute_uuid_with(Bench.attribute_uuid_class(), text(std.ffi.cstr_static("180F")))
+    Bench.set_characteristics(Bench.init_service(Native.alloc(Bench.service_class()), owner, true), Bench.array(Bench.array_class(), characteristic))
+    characteristic
+}
+
+/// Tells the delegate at `context` everything CoreBluetooth would, on the thread of a queue.
+@c_fn("pocket_ble_test_tell")
+pub fn tell_everything(context: Address) {
+    provide { Native, Bench } {
+        let delegate = Object.at(context.number())
+        let device = stand_in()
+        let characteristic = command_characteristic()
+        let advertisement = Native.dictionary_with(Native.dictionary_class(), text(std.ffi.cstr_static("PKT02")), constant(Native.local_name_key()))
+        let nameless = Native.dictionary_with(Native.dictionary_class(), text(std.ffi.cstr_static("x")), text(std.ffi.cstr_static("y")))
+        let strength = Bench.number(Native.number_class(), -52)
+        let error = Bench.error(Bench.error_class(), text(std.ffi.cstr_static("PocketTest")), 7, .None)
+        Bench.tell_state(delegate, device)
+        Bench.tell_discovered(delegate, device, device, advertisement, strength)
+        Bench.tell_discovered(delegate, device, device, nameless, strength)
+        Bench.tell_connected(delegate, device, device)
+        let problems: Vec<Option<Object>> = [.None, .Some(error)]
+        for problem in problems {
+            Bench.tell_failed(delegate, device, device, problem)
+            Bench.tell_services(delegate, device, problem)
+            if Native.service_of(characteristic) is .Some(service) { Bench.tell_characteristics(delegate, device, service, problem) }
+            Bench.tell_descriptors(delegate, device, characteristic, problem)
+            Bench.tell_notify(delegate, device, characteristic, problem)
+            Bench.tell_value(delegate, device, characteristic, problem)
+            Bench.tell_written(delegate, device, characteristic, problem)
+            Bench.tell_disconnected(delegate, device, device, problem)
+        }
+        Bench.tell_ready(delegate, device)
+        if Native.service_of(characteristic) is .Some(service) { Bench.tell_gone(delegate, device, Bench.array(Bench.array_class(), service)) }
+    }
+}
+
+/// Takes events until there are `count` or two seconds have passed.
+priv fn collect(inbox: Inbox, count: u64) -> Vec<CentralEvent> needs { Native, std.sys.Clock } {
+    let events: Vec<CentralEvent> = []
+    let deadline = std.sys.Clock.now() + 2 * pocket.SECOND
+    while events.len() < count && std.sys.Clock.now() < deadline {
+        let taken = inbox.take()
+        let seen = taken.seen
+        for posted in taken.events { events.push(posted.event.clone()) }
+        if events.len() < count { inbox.wait(seen, pocket.SECOND) }
+    }
+    events
+}
+
+priv fn handle_of(event: CentralEvent) -> u64 { if event is .Discovered { device, .. } { device } else { 0 } }
+
+test "the delegate reports from its queue's thread what CoreBluetooth tells it" {
+    provide { Native, Bench, std.sys.Clock.Live } {
+        let inbox = new_inbox()
+        let delegate = new_delegate(inbox)
+        let queue = Native.queue_create(std.ffi.cstr_static("pocket.bluetooth.test"), .None)
+        Bench.dispatch(queue, Address.at(delegate.address()), Bench.tell_work())
+        let events = collect(inbox, 22)
+        let devices = [handle_of(event) for event in events if event is .Discovered { .. }]
+        assert devices.len() == 2 && devices[0] != 0 && devices[0] == devices[1]
+        let device = devices[0]
+        let place = Place { service: pocket.UUID_BATTERY_SERVICE, characteristic: pocket.UUID_COMMAND }
+        let expected: Vec<CentralEvent> = [
+            .PowerChanged { state: 5 },
+            .Discovered { device, address: FAKE_ADDRESS, name: .Some("PKT02"), rssi: -52 },
+            .Discovered { device, address: FAKE_ADDRESS, name: .Some("PKT01"), rssi: -52 },
+            .Connected { address: FAKE_ADDRESS },
+        ]
+        let problems: Vec<Option<str>> = [.None, .Some("The operation couldn’t be completed. (PocketTest error 7.)")]
+        for error in problems {
+            expected.push(.ConnectFailed { address: FAKE_ADDRESS, error: error.clone() })
+            expected.push(.ServicesFound { address: FAKE_ADDRESS, error: error.clone() })
+            expected.push(.CharacteristicsFound { address: FAKE_ADDRESS, service: pocket.UUID_BATTERY_SERVICE })
+            expected.push(.DescriptorsFound { address: FAKE_ADDRESS, place: place.clone() })
+            expected.push(.NotifyChanged { address: FAKE_ADDRESS, place: place.clone(), error: error.clone() })
+            expected.push(.Value { address: FAKE_ADDRESS, place: place.clone(), data: std.bytes.of_str("MCU&OK"), error: error.clone() })
+            expected.push(.Written { address: FAKE_ADDRESS, place: place.clone(), error: error.clone() })
+            expected.push(.Disconnected { address: FAKE_ADDRESS })
+        }
+        expected.push(.WriteReady { address: FAKE_ADDRESS })
+        expected.push(.ServicesGone { address: FAKE_ADDRESS, services: [pocket.UUID_BATTERY_SERVICE] })
+        assert events == expected
+    }
+}
+
+test "the parts of a service are described from CoreBluetooth's own objects" {
+    provide { Native, Bench } {
+        provide { Darwin } {
+            let characteristic = command_characteristic()
+            let service = if Native.service_of(characteristic) is .Some(owner) { owner.address() } else { 0 }
+            assert System.characteristics_of(service) == [Discovered { object: characteristic.address(), uuid: pocket.UUID_COMMAND, flags: 0x02 }]
+            assert System.descriptors_of(characteristic.address()) == []
+        }
+    }
+}
+
+test "every call to the system arrives with its arguments in place" {
+    provide { Native, Bench, std.sys.Clock.Live } {
+        provide { Darwin } {
+            let inbox = new_inbox()
+            let stand = stand_in()
+            let _ = Native.set_slot(stand, std.ffi.cstr_static("_inbox"), inbox.block)
+            let device = stand.address()
+            let characteristic = command_characteristic()
+            let service = if Native.service_of(characteristic) is .Some(owner) { owner.address() } else { 0 }
+            let place = Place { service: pocket.UUID_BATTERY_SERVICE, characteristic: pocket.UUID_COMMAND }
+
+            scan_everything(stand)
+            Native.stop_scan_of(stand)
+            Native.connect_to(stand, stand, .None)
+            Native.cancel(stand, stand)
+            System.discover_services(device)
+            System.discover_characteristics(device, service)
+            System.discover_descriptors(device, characteristic.address())
+            System.set_notify(device, characteristic.address(), true)
+            System.set_notify(device, characteristic.address(), false)
+            System.read_from(device, characteristic.address())
+            System.write_to(device, characteristic.address(), std.bytes.of_str("APP&BAT"), false)
+            System.write_to(device, characteristic.address(), std.bytes.of_str("APP&T"), true)
+            assert System.can_write(device)
+
+            let expected: Vec<CentralEvent> = [
+                .PowerChanged { state: 1 },
+                .PowerChanged { state: 0 },
+                .Connected { address: FAKE_ADDRESS },
+                .Disconnected { address: FAKE_ADDRESS },
+                .ServicesFound { address: "all", error: .None },
+                .CharacteristicsFound { address: "all", service: pocket.UUID_BATTERY_SERVICE },
+                .DescriptorsFound { address: "", place: place.clone() },
+                .NotifyChanged { address: "on", place: place.clone(), error: .None },
+                .NotifyChanged { address: "off", place: place.clone(), error: .None },
+                .Value { address: "", place: place.clone(), data: [], error: .None },
+                .Value { address: "type 1", place: place.clone(), data: std.bytes.of_str("APP&BAT"), error: .None },
+                .Value { address: "type 0", place: place.clone(), data: std.bytes.of_str("APP&T"), error: .None },
+            ]
+            assert collect(inbox, expected.len()) == expected
+        }
+    }
+}
+
+test "the queue of events is there before the adapter is" {
+    provide { Native, Darwin, std.sys.Clock.Live } {
+        let before = System.take_events()
+        assert before.events.is_empty()
+        System.wake()
+        let started = std.sys.Clock.now()
+        System.wait(before.seen, 10 * pocket.SECOND)
+        assert std.sys.Clock.now() - started < pocket.SECOND
+        assert System.take_events().seen == before.seen + 1
+    }
+}
+
+test "events carry the time of the clock the waits use" {
+    provide { Native, std.sys.Clock.Live } {
+        let before = std.sys.Clock.now()
+        let at = uptime()
+        let after = std.sys.Clock.now()
+        assert before <= at && at <= after
+    }
+}
+
+priv fn post_after(inbox: Inbox, delay: u64) needs { Native, std.sys.Clock } {
+    pocket.pause(delay)
+    inbox.post(Posted.frame(Posted { at: 1, event: .WriteReady { address: "A" } }))
+}
+
+priv fn wake_after(inbox: Inbox, delay: u64) needs { Native, std.sys.Clock } {
+    pocket.pause(delay)
+    inbox.wake()
+}
+
+test "a wait on the inbox sleeps until something is posted or woken, or its limit" {
+    provide { Native, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let inbox = new_inbox()
+        let seen = inbox.take().seen
+        let started = std.sys.Clock.now()
+        inbox.wait(seen, 30 * pocket.MILLISECOND)
+        assert std.sys.Clock.now() - started >= 25 * pocket.MILLISECOND
+
+        scope {
+            let posting = fork { post_after(inbox, 30 * pocket.MILLISECOND) }
+            inbox.wait(seen, 10 * pocket.SECOND)
+            std.tasks.Task.join_ok(move posting)
+        }
+        let taken = inbox.take()
+        assert taken.events == [Posted { at: 1, event: .WriteReady { address: "A" } }]
+        // What was posted before the wait began ends it at once.
+        inbox.wait(seen, 10 * pocket.SECOND)
+
+        scope {
+            let waking = fork { wake_after(inbox, 30 * pocket.MILLISECOND) }
+            inbox.wait(taken.seen, 10 * pocket.SECOND)
+            std.tasks.Task.join_ok(move waking)
+        }
+        assert inbox.take().events == []
+        assert std.sys.Clock.now() - started < 5 * pocket.SECOND
+    }
+}

@@ -1,0 +1,47 @@
+namespace spec
+
+@derive(Copy, Eq, Show)
+pub struct Pair { pub key: u64, pub place: u64 }
+impl std.Ord for Pair { @inline fn cmp(a: Self, b: Self) -> std.Ordering { a.key.cmp(b.key) }
+    @inline fn unordered(_a: Self) -> bool { false }
+}
+
+@overflow(wrap)
+priv fn next(mut x: u64) -> u64 { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x }
+priv fn pairs(n: u64) -> Vec<Pair> { let x: u64 = 88172645463325252; let v: Vec<Pair> = []; for i in 0..n { v.push(Pair { key: next(mut x), place: i }) }; v }
+priv fn least(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+@inline(never)
+priv fn apply(v: [u64], f: |u64| -> u64) -> u64 { let s: u64 = 0; for x in v { s ^= f(x) }; s }
+@inline
+priv fn apply_inline(v: [u64], f: |u64| -> u64) -> u64 { let s: u64 = 0; for x in v { s ^= f(x) }; s }
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let sizes: Vec<u64> = [200, 1000, 10_000, 100_000, 1_000_000]
+        for n in sizes {
+            let best: Vec<u64> = Vec.filled(5, std.u64.MAX)
+            for _ in 0..7 {
+                for way in 0..4u64 {
+                    let a = pairs(n)
+                    let t = std.perf.now_ns()
+                    match way { 0 => a.sort(), 1 => a.sort_by(|x, y| x.key.cmp(y.key)), 2 => a.sort_unstable(), _ => a.sort_unstable_by(|x, y| x.key.cmp(y.key)) }
+                    best[way] = least(best[way], std.perf.now_ns() - t)
+                }
+            }
+            std.sys.Stdio.eprintln("$n: sort ${best[0] * 100 / n}, sort_by closure ${best[1] * 100 / n}, sort_unstable ${best[2] * 100 / n}, sort_unstable_by closure ${best[3] * 100 / n}")
+        }
+        let v = [p.key for p in pairs(100_000)]
+        let slow: u64 = std.u64.MAX
+        let fast: u64 = std.u64.MAX
+        for _ in 0..50 {
+            let t = std.perf.now_ns()
+            let _ = apply(v, |x: u64| -> u64 { x >> 3 }).black_box()
+            slow = least(slow, std.perf.now_ns() - t)
+            t = std.perf.now_ns()
+            let _ = apply_inline(v, |x: u64| -> u64 { x >> 3 }).black_box()
+            fast = least(fast, std.perf.now_ns() - t)
+        }
+        std.sys.Stdio.eprintln("closure per item: called ${slow / 100}, inlined ${fast / 100} (thousandths of ns)")
+    }
+}

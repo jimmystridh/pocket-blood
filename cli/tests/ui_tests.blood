@@ -1,0 +1,64 @@
+/// Tables, JSON, and other output that no command is needed for.
+namespace pocket_cli
+
+test "tables pad their columns" {
+    assert table(["Date", "Name"], [["2026-12-01", "a"], ["x", "longer"]]) == ["Date        Name", "2026-12-01  a", "x           longer"]
+}
+
+test "JSON mode keeps text off stdout" {
+    provide { std.sys.Stdio.Capture } {
+        let ui = Ui { json: true, color: false, progress: false }
+        ui.line("human")
+        ui.note("note")
+        ui.emit(Json.object([("ok", Json.bool(true))]))
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\n  \"ok\": true\n}\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "note\n"
+    }
+}
+
+@derive(std.Json)
+priv struct Unsorted { zebra: Option<u8>, ape: Vec<str>, middle: str }
+
+test "JSON from std comes out with sorted keys, at every depth" {
+    let value = Unsorted { zebra: .None, ape: ["a,b", "}\"]"], middle: "x: {" }
+    assert Json.of(value).compact() == "{\"ape\":[\"a,b\",\"}\\\"]\"],\"middle\":\"x: {\",\"zebra\":null}"
+    let several: Vec<Unsorted> = [value.clone()]
+    assert Json.of(several).compact().starts_with("[{\"ape\"")
+    assert Json.of(pocket.LinkStatus.Busy { holder: "pid 1" }).compact() == "{\"holder\":\"pid 1\",\"state\":\"busy\"}"
+    let nothing: Vec<u8> = []
+    assert Json.of(nothing).compact() == "[]"
+}
+
+priv fn position_in(copy: str, packet: str) -> Option<u64> { position_of(std.bytes.of_str(copy), std.bytes.of_str(packet)) }
+
+test "a packet is found where it last occurs" {
+    assert position_in("abcabc", "bc") == .Some(4)
+    assert position_in("abc", "x") is .None && position_in("ab", "abc") is .None && position_in("abc", "") is .None
+}
+
+test "durations read as a clock" { assert [clock_text(s) for s in [0u64, 75, 3725]] == ["0:00", "1:15", "1:02:05"] }
+
+test "the log shows warnings, more with -v, and what POCKET_LOG says" {
+    assert log_level(0, .None) == .Some(.Warn) && log_level(1, .None) == .Some(.Info) && log_level(2, .None) == .Some(.Debug) && log_level(5, .None) == .Some(.Trace)
+    assert log_level(0, .Some("debug")) == .Some(.Debug) && log_level(2, .Some("off")) is .None
+    assert log_level(0, .Some("btleplug=trace,pocket_voice_recorder=info")) == .Some(.Info) && log_level(1, .Some("nonsense")) == .Some(.Info)
+}
+
+test "the progress bar fits its terminal and shows only on one" {
+    let ui = Ui { json: false, color: false, progress: true, width: 80 }
+    let line = progress_line(ui, "rec", 1024, .Some(4096), pocket.SECOND)
+    assert line.starts_with("  rec ") && line.ends_with(" 1.00 KiB/4.00 KiB 1.00 KiB/s 3s") && line.contains("█") && line.contains("░")
+    for width in [20u64, 40, 60, 100] { assert char_count(progress_line(Ui { width, ..ui }, "rec", 1024, .Some(4096), pocket.SECOND)) <= std.num.max<u64>(width, 38) }
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let quiet = Progress.of(Ui { progress: false, ..ui })
+        quiet.start("rec")
+        quiet.update(10, .Some(20))
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let shown = Progress.of(ui)
+        shown.start("rec")
+        shown.update(10, .Some(20))
+        shown.clear()
+        let drawn = std.sys.Stdio.Capture.stderr_text()?
+        assert drawn.starts_with("${ERASE_LINE}  rec ") && drawn.ends_with(ERASE_LINE)
+    }
+}

@@ -1,0 +1,252 @@
+namespace pocket_tray
+
+pub fn at(text: str) -> pocket.Moment fails { Malformed } { pocket.Moment { ns: std.time.parse_rfc3339(text)?.ns } }
+
+pub fn test_device() -> pocket.DeviceInfo fails { Malformed } {
+    pocket.DeviceInfo {
+        seen_at: at("2026-12-07T17:00:00Z")?, battery: .Some(82), free_mb: .Some(59_600), total_mb: .Some(61_032), firmware: .Some("1.8.9"),
+        usb: .Some(false), mode: .Some(.Call),
+    }
+}
+
+pub fn connected_snapshot() -> Snapshot fails { Malformed } {
+    Snapshot { status: pocket.AgentStatus { link: .Connected { since: at("2026-12-07T17:00:00Z")? }, device: .Some(test_device()?) } }
+}
+
+pub fn test_recording(paused: bool) -> pocket.RecordingStatus fails { Malformed } {
+    pocket.RecordingStatus {
+        name: "PH261207174500", paused, elapsed_s: 75, as_of: at("2026-12-07T17:46:15Z")?, live_bytes: 3 * 1024 * 1024 / 2, live_path: .None, partial: false,
+    }
+}
+
+/// A connected Pocket with recordings of these lengths, none downloaded.
+pub fn waiting_snapshot(seconds: [u32]) -> Snapshot fails { Malformed, pocket.Error } {
+    let s = connected_snapshot()?
+    let listed: Vec<pocket.OnDevice> = []
+    for i in 0..seconds.len() {
+        listed.push(pocket.OnDevice { recording: pocket.Recording { id: pocket.RecordingId.parse("2026-12-07", "2026120709000$i")?, duration_s: seconds[i] }, downloaded: false })
+    }
+    s.status.on_device = .Some(listed)
+    s
+}
+
+test "the icon follows the link, the recording and the battery" {
+    let s = Snapshot {}
+    assert face_of(s) == Face { level: .None, look: .Offline }
+    s.remembered = .Some(test_device()?)
+    assert face_of(s).level == .Some(82)
+    let c = connected_snapshot()?
+    assert face_of(c).look == .Idle
+    c.status.recording = .Some(test_recording(false)?)
+    assert face_of(c).look == .Recording
+    c.status.recording = .Some(test_recording(true)?)
+    assert face_of(c).look == .Paused
+}
+
+test "details start with a capital, unless the first letter has none to give" {
+    let device = pocket.DeviceInfo { seen_at: at("2026-12-07T17:00:00Z")?, usb: .Some(false), mode: .Some(.Call) }
+    assert detail_line(device) == .Some("Call mode, USB storage off")
+    let odd = pocket.DeviceInfo { firmware: .Some("1.8.9"), usb: .None, mode: .Some(.Other { code: "\u{e5}" }), ..device.clone() }
+    let line = detail_line(odd).get()?
+    assert line.contains("\u{e5}") && line.ends_with(" mode, firmware 1.8.9")
+}
+
+test "the title is the recording's time" {
+    let now = at("2026-12-07T17:47:00Z")?
+    let s = connected_snapshot()?
+    assert title_line(s, now) == .None
+    s.status.recording = .Some(test_recording(false)?)
+    assert title_line(s, now) == .Some("2:00")
+    assert headline(s, now) == "Recording 2:00"
+    s.status.recording = .Some(test_recording(true)?)
+    assert title_line(s, now) == .Some("\u{275a}\u{275a} 1:15")
+    assert headline(s, now) == "Paused at 1:15"
+    assert recording_lines(s) == .Some(("PH261207174500, call", "Live copy: 1.5 MB"))
+    let r = test_recording(false)?
+    r.live_bytes = 0
+    r.partial = true
+    s.status.recording = .Some(r)
+    assert recording_lines(s) == .Some(("PH261207174500, call", "Live copy: nothing yet, from partway through"))
+}
+
+test "headlines say where the link is" {
+    let now = at("2026-12-07T18:00:00Z")?
+    let searching = pocket.LinkStatus.Searching { next_try_at: at("2026-12-07T18:00:25Z")? }
+    let s = Snapshot {}
+    let cases: Vec<(pocket.LinkStatus, str)> = [
+        (.Starting, "Pocket: connecting..."),
+        (searching.clone(), "Pocket: not in range"),
+        (.Released, "Pocket: disconnected, the phone app can connect"),
+        (.KeyRefused, "Pocket: the session key was refused"),
+        (.Busy { holder: "pid 7 (download-all)" }, "Pocket: in use by pid 7 (download-all)"),
+        (.Unavailable { reason: "Bluetooth is off" }, "Pocket: Bluetooth is off"),
+    ]
+    for (link, expected) in cases {
+        s.status.link = link.clone()
+        assert headline(s, now) == expected
+    }
+    s.status.link = searching.clone()
+    assert seen_line(s, now) == "Looking again in 25s, never seen"
+    s.remembered = .Some(test_device()?)
+    assert seen_line(s, now) == "Looking again in 25s, last seen 1 h ago"
+    s.problem = .Some("no device configured; run `pocket setup`")
+    assert headline(s, now) == "Pocket: no device configured; run `pocket setup`"
+    s.problem = .Some("this problem is told at such length, and with such an ü, that it does not fit\nat all")
+    assert headline(s, now) == "Pocket: this problem is told at such length, and with such an ü, ..."
+    assert seen_line(connected_snapshot()?, at("2026-12-07T18:05:00Z")?) == "Connected for 1 h 5 min"
+}
+
+test "device lines" {
+    let device = test_device()?
+    assert battery_and_storage(device) == "Battery 82%, 58.2 GB free of 59.6 GB"
+    assert detail_line(device) == .Some("Call mode, USB storage off, firmware 1.8.9")
+    let bare = pocket.DeviceInfo { seen_at: device.seen_at, total_mb: .Some(61_032) }
+    assert battery_and_storage(bare) == "Battery unknown"
+    assert detail_line(bare) == .None
+    bare.free_mb = .Some(1280)
+    bare.total_mb = .Some(900)
+    assert battery_and_storage(bare) == "Battery unknown, 1.2 GB free of 900 MB"
+}
+
+test "activity lines" {
+    let now = at("2026-12-07T18:00:00Z")?
+    let ended = at("2026-12-07T17:55:00Z")?
+    let s = connected_snapshot()?
+    assert activity_line(s, now) == "Not synced yet"
+    let cases: Vec<(pocket.SyncSummary, str)> = [
+        (pocket.SyncSummary { at: ended }, "Up to date (5 min ago)"),
+        (pocket.SyncSummary { at: ended, saved: 1 }, "Downloaded 1 recording (5 min ago)"),
+        (pocket.SyncSummary { at: ended, saved: 2, failed: 1, deleted: 2 }, "Downloaded 2 recordings, 1 failed, 2 deleted from the Pocket (5 min ago)"),
+        (pocket.SyncSummary { at: ended, error: .Some("line one\nline two") }, "Sync failed: line one (5 min ago)"),
+    ]
+    for (sync, expected) in cases {
+        s.status.last_sync = .Some(sync.clone())
+        assert activity_line(s, now) == expected
+    }
+    s.status.work = .Downloading { index: 2, total: 5, name: "x", received: 50, size: .Some(200) }
+    assert activity_line(s, now) == "Downloading 2 of 5, 25%..."
+    s.status.work = .Downloading { index: 2, total: 5, name: "x", received: 50, size: .None }
+    assert activity_line(s, now) == "Downloading 2 of 5..."
+}
+
+test "wifi is offered for what takes Bluetooth long" {
+    let offer = wifi_offer(waiting_snapshot([18_000])?.status).get()?
+    assert offer == WifiOffer {
+        title: "A long recording is on the Pocket (5:00:00)",
+        body: "Click to download over WiFi: about 2 min, with this Mac offline meanwhile. Otherwise Bluetooth takes about 27 min.",
+        names: ["20261207090000"],
+    }
+    assert (wifi_offer(waiting_snapshot([1800, 1800])?.status).get()?).title == "2 recordings are on the Pocket (1:00:00)"
+    assert wifi_offer(waiting_snapshot([3599])?.status) == .None
+}
+
+test "the wifi item can be clicked when something waits and wifi works" {
+    let waiting = waiting_snapshot([18_000, 5836])?
+    assert wifi_line(waiting.status) == ("Download 2 over WiFi (about 3 min offline)", true)
+    assert wifi_line(waiting_snapshot([60])?.status).1
+    assert !wifi_line(connected_snapshot()?.status).1
+
+    let downloaded = waiting.clone()
+    downloaded.status.on_device = .Some([pocket.OnDevice { recording: item.recording.clone(), downloaded: true } for item in waiting.status.on_device.clone() ?? []])
+    assert !wifi_line(downloaded.status).1
+    let old = waiting.clone()
+    let device = test_device()?
+    device.firmware = .Some("1.3.3")
+    old.status.device = .Some(device)
+    assert !wifi_line(old.status).1
+    let busy = waiting.clone()
+    busy.status.recording = .Some(test_recording(false)?)
+    assert !wifi_line(busy.status).1
+    let away = waiting.clone()
+    away.status.link = .Released
+    assert !wifi_line(away.status).1
+}
+
+test "a wifi download shows instead of the agent having let go" {
+    let now = at("2026-12-07T18:00:00Z")?
+    let s = connected_snapshot()?
+    s.status.link = .Released
+    s.status.work = .JoiningWifi
+    assert headline(s, now) == "Pocket: downloading over its WiFi"
+    assert activity_line(s, now) == "Joining the Pocket's WiFi..."
+    s.status.work = .DownloadingOverWifi { index: 1, total: 2, name: "x", received: 50, size: .Some(200) }
+    assert activity_line(s, now) == "Downloading 1 of 2 over WiFi, 25%..."
+}
+
+test "what can be done follows the state" {
+    assert what_can_be_done(Snapshot {}) == Enabled {}
+    let s = connected_snapshot()?
+    assert what_can_be_done(s) == Enabled { start: true, sync: true, clock: true, usb: true }
+    s.status.recording = .Some(test_recording(false)?)
+    assert what_can_be_done(s) == Enabled { pause: true, stop: true }
+    s.status.recording = .Some(test_recording(true)?)
+    assert what_can_be_done(s) == Enabled { resume: true, stop: true }
+}
+
+priv const BERLIN: Zone = .East { seconds: 3600 }
+
+test "lines name the day in local time" {
+    provide { std.sys.Clock.Test } {
+        let now = at("2026-12-07T20:00:00Z")?
+        let cases: Vec<(str, u32, str)> = [
+            ("2026-12-07T17:10:15Z", 58, "Today 18:10, 0:58"),
+            ("2026-12-06T08:00:00Z", 605, "Yesterday 09:00, 10:05"),
+            ("2026-12-03T08:00:00Z", 1, "Thursday 09:00, 0:01"),
+            ("2026-12-02T08:00:00Z", 1, "Wednesday 09:00, 0:01"),
+            ("2026-12-01T08:00:00Z", 1, "1 Dec 09:00, 0:01"),
+            ("2026-11-20T08:00:00Z", 1, "20 Nov 09:00, 0:01"),
+            ("2026-12-06T23:30:00Z", 1, "Today 00:30, 0:01"),
+        ]
+        for (recorded, seconds, expected) in cases {
+            let entry = Entry { name: "x", path: "x.mp3", recorded_at: .Some(at(recorded)?), duration_s: seconds, downloaded_at: now }
+            assert history_line(entry, now, BERLIN) == expected
+        }
+        let unnamed = Entry { name: "x", path: "x.mp3", recorded_at: .None, duration_s: 1, downloaded_at: now }
+        assert history_line(unnamed, now, BERLIN) == "Today 21:00, 0:01"
+        let item = pocket.OnDevice { recording: pocket.Recording { id: pocket.RecordingId.parse("2026-12-07", "PH261207171015")?, duration_s: 3725 }, downloaded: true }
+        assert on_device_line(item, now, BERLIN) == "Today 18:10, 1:02:05 (downloaded)"
+        item.recording.id.name = "notes"
+        assert on_device_line(item, now, BERLIN) == "notes, 1:02:05 (downloaded)"
+    }
+}
+
+test "deleting says what it costs" {
+    provide { std.sys.Clock.Test } {
+        let now = at("2026-12-07T20:00:00Z")?
+        let item = pocket.OnDevice { recording: pocket.Recording { id: pocket.RecordingId.parse("2026-12-07", "PH261207171015")?, duration_s: 58 }, downloaded: false }
+        let question = delete_question(item, now, BERLIN)
+        assert question.text == "Delete the recording from the Pocket? (Today 18:10, 0:58)"
+        assert question.cost.contains("only copy")
+        item.downloaded = true
+        let again = delete_question(item, now, BERLIN)
+        assert again.text == question.text && !again.cost.contains("only copy")
+    }
+}
+
+test "ages" {
+    let now = at("2026-12-07T18:00:00Z")?
+    assert age(at("2026-12-07T17:59:30Z")?, now) == "just now"
+    assert age(at("2026-12-07T17:48:00Z")?, now) == "12 min ago"
+    assert age(at("2026-12-07T15:00:00Z")?, now) == "3 h ago"
+    assert age(at("2026-12-06T17:00:00Z")?, now) == "1 day ago"
+    assert age(at("2026-12-01T18:00:00Z")?, now) == "6 days ago"
+    assert age(at("2026-12-08T18:00:00Z")?, now) == "just now"
+}
+
+test "disconnect is offered only with a connection and reconnect otherwise" {
+    let moment = at("2026-12-14T18:00:00Z")?
+    assert (link_action(.Connected { since: moment }).get()?).1 == .Release
+    assert (link_action(.Connecting).get()?).1 == .Release
+    assert link_action(.Searching { next_try_at: moment }) == .Some(("Reconnect", .Reconnect))
+    assert link_action(.Released) == .Some(("Reconnect", .Reconnect))
+    assert link_action(.Starting) == .None
+}
+
+test "open at login is checked once asked for and says when it waits for approval" {
+    assert login_line(.Off) == ("Open at login", true, false)
+    assert login_line(.On) == ("Open at login", true, true)
+    assert login_line(.NeedsApproval) == ("Open at login (allow it in System Settings)", true, true)
+    assert login_line(.Unavailable) == ("Open at login (needs the app bundle)", false, false)
+    assert [login_item_of(status) for status in [0i64, 1, 2, 3]] == [LoginItem.Off, .On, .NeedsApproval, .Off]
+    assert LoginItem.Off.is_off() && LoginItem.Unavailable.is_off() && !LoginItem.On.is_off() && !LoginItem.NeedsApproval.is_off()
+}

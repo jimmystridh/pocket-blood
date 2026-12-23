@@ -1,0 +1,199 @@
+/// `agent run`, `status`, `sync`, `release`, `reconnect`.
+namespace pocket_cli
+
+/// What `agent run` works with.
+pub bundle AgentRunServices = { pocket.AgentServices, pocket.ServerServices, pocket.CredentialSource, pocket.TransferSocket, pocket.HostWifi, RunningAgent, Interrupts, std.sys.Stdio, std.tasks.Tasks }
+
+/// `agent run`: the agent runs beside, and this serves the commands that come to its socket until it
+/// has quit.
+pub fn serve_as_agent(ctx: Ctx, mut poller: std.sys.Poller) needs { AgentRunServices } fails { Failure } {
+    if agent_runs() { fail failure("an agent (the menu bar app or `pocket agent run`) is already running") }
+    let ui = ctx.ui
+    let (address, key) = ctx.device()?
+    let config = pocket.AgentConfig { credentials: pocket.Credentials { address: address.clone(), key }, store: ctx.store(), live_dir: ctx.vars.live_dir()?, lock_path: .Some(ctx.vars.lock_path()?) }
+    let socket = ctx.vars.agent_socket()?
+    ui.line(ui.paint("Agent for $address", .Bold))
+    ui.line("  Output:   ${config.store.root}")
+    ui.line("  Live:     ${config.live_dir}")
+    if ctx.args.flag("delete_after") { ui.line("  Deletes recordings from the device once saved.") }
+    ui.line("  Press Ctrl-C to stop.\n")
+
+    Interrupts.set_stopping(.WhenDone)
+    let listener = pocket.listen_for_clients(socket) catch { e => fail failure("the agent's socket failed: $e") }
+    let view = AgentView { ui }
+    let broken: Option<Failure> = .None
+    scope {
+        let agent = fork { pocket.run_agent(config) }
+        pocket.serve_clients(mut poller, move listener) { => view.look() } catch { e => {
+            broken = .Some(io_failure("the agent's socket failed", e))
+            pocket.AgentWatch.ask(.Quit)
+        } }
+        std.tasks.Task.join_ok(move agent)
+    }
+    pocket.remove_quietly(socket)
+    if broken is .Some(why) { fail why.clone() }
+    ui.warn("stopped")
+}
+
+/// What was shown of the agent so far.
+priv struct AgentView {
+    priv ui: Ui
+    priv link: pocket.LinkStatus = .Starting
+    priv position: Option<pocket.Mode> = .None
+    /// The number of the next event.
+    priv mark: u64 = 0
+    priv asked_to_quit: bool = false
+}
+
+/// Shows what is new, and passes Ctrl-C on to the agent.
+priv fn AgentView.look(mut v: AgentView) needs { pocket.AgentWatch, Interrupts, std.sys.Stdio, std.sys.Clock } {
+    if Interrupts.pending() && !v.asked_to_quit {
+        v.asked_to_quit = true
+        pocket.AgentWatch.ask(.Quit)
+    }
+    let link = pocket.AgentWatch.status().link
+    if link_kind(link) != link_kind(v.link) {
+        show_agent_link(v.ui, link)
+        v.link = link.clone()
+    }
+    let (events, next) = pocket.AgentWatch.events_from(v.mark)
+    v.mark = next
+    for event in events { show_agent_event(v.ui, event, mut v.position) }
+}
+
+/// Tells states of the connection apart, whatever they carry.
+priv fn link_kind(link: pocket.LinkStatus) -> u64 {
+    match link {
+        .Starting => 0
+        .Searching { .. } => 1
+        .Connecting => 2
+        .Connected { .. } => 3
+        .Released => 4
+        .KeyRefused => 5
+        .Busy { .. } => 6
+        .Unavailable { .. } => 7
+    }
+}
+
+/// `agent status`, `sync`, `release`, `reconnect`.
+pub fn run_agent_request(ctx: Ctx) needs { RunningAgent, std.sys.Stdio, std.sys.Clock } fails { Failure, pocket.Error } {
+    let what = ctx.subcommand()
+    let (request, done): (pocket.Request, str) = match what {
+        "sync" => (.SyncNow, "The agent is downloading what is new.")
+        "release" => (.Release, "The agent let go of the device. `pocket agent reconnect` takes it back.")
+        "reconnect" => (.Reconnect, "The agent is looking for the device.")
+        _ => (.Status, "")
+    }
+    let .Some(answer) = RunningAgent.ask(request)? else { fail failure("no agent is running; start the menu bar app or `pocket agent run` (looked for ${ctx.vars.agent_socket()?})") }
+    match answer {
+        .Status(status) => show_agent_status(ctx.ui, status, pocket.moment_now())
+        .Done => {
+            ctx.ui.line(done)
+            ctx.ui.emit(Json.object([("done", Json.text(what))]))
+        }
+        .Failed(why) => fail failure("the agent could not $what: $why")
+        other => fail failure("the agent answered $other")
+    }
+}
+
+/// Prints a change of the connection.
+pub fn show_agent_link(ui: Ui, link: pocket.LinkStatus) needs { std.sys.Stdio, std.sys.Clock } {
+    let text = match link {
+        .Starting => return
+        .Searching { .. } => "not in range; looking"
+        .Connecting => "found the device; connecting"
+        .Connected { .. } => "connected"
+        .Released => "let go of the device"
+        .KeyRefused => "the device refused the session key"
+        .Busy { holder } => "waiting: $holder is using the device"
+        .Unavailable { reason } => "cannot look for the device: $reason"
+    }
+    ui.line("[${clock_time()}] $text")
+    ui.emit_line(Json.object([("event", Json.text("link")), ("link", Json.of(link))]))
+}
+
+/// Prints what the agent tells, leaving out the device's answers to its questions (battery, state),
+/// which `pocket agent status` shows, and the side switch unless it moved from `position`.
+pub fn show_agent_event(ui: Ui, event: pocket.AgentEvent, mut position: Option<pocket.Mode>) needs { std.sys.Stdio, std.sys.Clock } {
+    let (text, value): (str, Json) = match event {
+        .Device { event: device } => {
+            if device is .Battery { .. } | .State { .. } { return }
+            if device is .Mode { mode } {
+                if position == .Some(mode.clone()) { return }
+                position = .Some(mode.clone())
+            }
+            (describe_event(device), event_json(device))
+        }
+        .Saved { name, path, duration_s, verified } => (
+            "saved $name (${clock_text(duration_s.to_u64())})${if verified { "" } else { ", unverified" }}: $path",
+            Json.object([
+                ("event", Json.text("saved"))
+                ("name", Json.text(name))
+                ("path", Json.text(path))
+                ("duration_s", Json.number(duration_s.to_u64()))
+                ("verified", Json.bool(verified))
+            ])
+        )
+        .Problem { text } => problem_told(text)
+        .Failed { what, why } => problem_told("$what: $why")
+        .LowBattery { percent } => ("battery low: $percent%", Json.object([("event", Json.text("low_battery")), ("percent", Json.number(percent.to_u64()))]))
+    }
+    ui.line("[${clock_time()}] $text")
+    ui.emit_line(value)
+}
+
+priv fn problem_told(problem: str) -> (str, Json) { ("problem: $problem", Json.object([("event", Json.text("problem")), ("message", Json.text(problem))])) }
+
+/// Prints what a running agent knows.
+pub fn show_agent_status(ui: Ui, status: pocket.AgentStatus, now: pocket.Moment) needs { std.sys.Stdio } {
+    ui.line("Link:      ${link_label(status.link, now)}")
+    if status.device is .Some(device) {
+        ui.line("Battery:   ${if device.battery is .Some(percent) { "$percent%" } else { ui.paint("?", .Dim) }}")
+        if device.free_mb is .Some(free) && device.total_mb is .Some(total) { ui.line("Storage:   ${pocket.group_thousands(free)} of ${pocket.group_thousands(total)} MB free") }
+        if device.mode is .Some(mode) { ui.line("Switch:    $mode") }
+        if device.usb is .Some(on) { ui.line("USB:       ${if on { "on" } else { "off" }}") }
+    }
+    if status.recording is .Some(recording) { ui.line("Recording: ${recording_label(recording, now)}") }
+    if work_label(status.work) is .Some(work) { ui.line("Working:   $work") }
+    if status.last_sync is .Some(sync) { ui.line("Last sync: ${sync.saved} saved, ${sync.failed} failed, ${sync.deleted} deleted${if sync.error is .Some(why) { " ($why)" } else { "" }}") }
+    if status.on_device is .Some(listed) {
+        let waiting: u64 = 0
+        for r in listed { if !r.downloaded { waiting += 1 } }
+        ui.line("On device: ${listed.len()} recording(s), $waiting not downloaded")
+    }
+    ui.emit(Json.of(status))
+}
+
+priv fn link_label(link: pocket.LinkStatus, now: pocket.Moment) -> str {
+    match link {
+        .Starting => "starting"
+        .Searching { next_try_at } => "not in range; looking again in ${next_try_at.seconds_since(now)}s"
+        .Connecting => "connecting"
+        .Connected { since } => "connected for ${clock_text(now.seconds_since(since))}"
+        .Released => "let go (`pocket agent reconnect` takes it back)"
+        .KeyRefused => "the device refused the session key"
+        .Busy { holder } => "waiting for $holder"
+        .Unavailable { reason } => reason.clone()
+    }
+}
+
+priv fn recording_label(recording: pocket.RecordingStatus, now: pocket.Moment) -> str {
+    let text = "${recording.name}, ${clock_text(recording.elapsed_at(now).to_u64())} in"
+    if recording.paused { text.push(", paused") }
+    if recording.live_bytes > 0 { text.push("; live copy ${pocket.group_thousands(recording.live_bytes / 1024)} KB") }
+    if recording.partial { text.push(" (partial: heard from partway through)") }
+    text
+}
+
+priv fn work_label(work: pocket.Work) -> Option<str> {
+    match work {
+        .Idle => .None
+        .Listing => .Some("listing the device")
+        .Downloading { index, total, name, received, size } => .Some("downloading $name ($index of $total), ${share_received(received, size)}")
+        .JoiningWifi => .Some("joining the device's WiFi")
+        .DownloadingOverWifi { index, total, name, received, size } => .Some("downloading $name over WiFi ($index of $total), ${share_received(received, size)}")
+        .Deleting => .Some("deleting downloaded recordings")
+    }
+}
+
+priv fn share_received(received: u64, size: Option<u64>) -> str { if size is .Some(whole) && whole > 0 { "${received * 100 / whole}%" } else { "${pocket.group_thousands(received / 1024)} KB" } }

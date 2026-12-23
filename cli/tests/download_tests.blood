@@ -1,0 +1,169 @@
+/// `download`, `download-all`, `watch`, and `--exec`.
+namespace pocket_cli
+
+test "download saves into the store with a record" {
+    provide { TestMachine, pocket.Radio.Sim(two_recordings()), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        let run = home.run(["download", "--date", DATE, "--timestamp", NAME])
+        let path = home.recording_path(DATE, NAME)
+        assert run.code == 0 && run.text().contains(path)
+        assert file_bytes(path) == recorded(NAME)
+        let sidecar = pocket.read_sidecar(path).get()?
+        assert sidecar.verified && sidecar.duration_s == 3
+
+        let elsewhere = home.run(["download", "--date", LATER_DATE, "--timestamp", LATER, "-o", "/here.mp3", "--json"])
+        assert elsewhere.code == 0 && value_at(elsewhere.out, "saved/path") == "/here.mp3"
+        assert file_bytes("/here.mp3") == recorded(LATER) && pocket.read_sidecar("/here.mp3") is .Some
+        assert home.saved_files() == ["$DATE/$NAME.mp3", "$DATE/$NAME.mp3.json"]
+    }
+}
+
+test "download of what is not there, or not a name, saves nothing" {
+    provide { TestMachine, pocket.Radio.Sim(two_recordings()), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        let unsafe_name = home.run(["download", "--date", "../x", "--timestamp", NAME])
+        assert unsafe_name.code == 1 && unsafe_name.err.contains("plain identifiers") && pocket.SimDevice.commands().is_empty()
+        let missing = home.run(["download", "--date", DATE, "--timestamp", OTHER])
+        assert missing.code == 1 && missing.err.contains("not on the device")
+        pocket.SimDevice.set_faults(pocket.Faults { drop_link_after: [1000, 1000, 1000] })
+        let failing = home.run(["download", "--date", DATE, "--timestamp", NAME])
+        assert failing.code == 1 && failing.err.contains("nothing saved")
+        assert home.saved_files().is_empty()
+    }
+}
+
+test "download-all fetches everything once" {
+    provide { TestMachine, pocket.Radio.Sim(two_recordings()), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        let run = home.run(["download-all"])
+        assert run.code == 0 && run.out.contains("2 recording(s) to download") && run.out.contains("2 downloaded, 0 failed")
+        assert home.saved_files() == ["$DATE/$NAME.mp3", "$DATE/$NAME.mp3.json", "$LATER_DATE/$LATER.mp3", "$LATER_DATE/$LATER.mp3.json"]
+        let again = home.run(["sync"])
+        assert again.code == 0 && again.out.contains("2 recording(s) to consider, all already downloaded")
+    }
+}
+
+test "download-all into a flat folder, as the config or the environment says" {
+    provide { TestMachine, pocket.Radio.Sim(two_recordings()), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        assert home.run(["config", "set", "output.layout", "flat"]).code == 0
+        assert home.run(["download-all"]).code == 0
+        assert home.saved_files() == ["$NAME.mp3", "$NAME.mp3.json", "$LATER.mp3", "$LATER.mp3.json"]
+        assert home.run(["sync"]).out.contains("all already downloaded")
+        assert home.run(["doctor", "--no-scan"]).out.contains("2 recording(s)")
+    }
+    provide { TestMachine, pocket.Radio.Sim(two_recordings()), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        home.vars.set("POCKET_OUTPUT_LAYOUT", "flat")
+        assert home.run(["download", "--date", DATE, "--timestamp", NAME]).code == 0
+        assert home.saved_files() == ["$NAME.mp3", "$NAME.mp3.json"]
+        home.vars.set("POCKET_OUTPUT_LAYOUT", "by-month")
+        let run = home.run(["list"])
+        assert run.code == 1 && run.err.contains("output.layout")
+    }
+}
+
+test "a copy another tool took is not downloaded again nor deleted" {
+    provide { TestMachine, pocket.Radio.Sim(two_recordings()), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        assert home.run(["download-all"]).code == 0
+        std.sys.Fs.remove(home.recording_path(DATE, NAME))?
+        assert home.run(["download-all"]).out.contains("all already downloaded")
+        assert values_of(home.run(["list", "--json"]).out, "local") == ["handed off", "verified"] && value_at(home.run(["list", "--json"]).out, "recordings/0/local") == "handed off"
+        assert home.run(["delete", "--downloaded", "--yes"]).code == 0
+        assert pocket.SimDevice.recording_ids() == ["$DATE/$NAME"]
+    }
+}
+
+test "download-all counts only what it downloaded" {
+    provide { TestMachine, pocket.Radio.Sim(pocket.SimSetup { recordings: [pocket.sim_file(DATE, NAME, 3), pocket.sim_file(DATE, OTHER, 2), pocket.sim_file(LATER_DATE, LATER, 2)] }), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        let existing = home.recording_path(DATE, NAME)
+        std.sys.Fs.make_dir_all(pocket.parent_folder(existing))?
+        std.sys.Fs.write(existing, std.bytes.of_str("put here by another tool"))?
+        let run = home.run(["download-all"])
+        assert run.code == 0 && run.out.contains("2 recording(s) to download (1 already downloaded)") && run.out.contains("2 downloaded, 0 failed")
+        assert std.sys.Fs.read_text(existing)? == "put here by another tool"
+    }
+}
+
+test "download-all says when there is nothing, and starts at --since" {
+    provide { TestMachine, pocket.Radio.Sim(empty_device()), pocket.Gatt.Sim } {
+        let run = paired_home("/home/me")?.run(["download-all"])
+        assert run.code == 0 && run.out.contains("No recordings on the device.")
+    }
+    provide { TestMachine, pocket.Radio.Sim(two_recordings()), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        let none = home.run(["download-all", "--since", "2027-01-01"])
+        assert none.code == 0 && none.out.contains("No recordings from 2027-01-01 on (2 on the device).")
+        assert home.run(["download-all", "--since", LATER_DATE]).code == 0
+        assert home.saved_files() == ["$LATER_DATE/$LATER.mp3", "$LATER_DATE/$LATER.mp3.json"]
+    }
+}
+
+test "download-all goes on after a failed download and keeps that recording" {
+    provide { TestMachine, pocket.Radio.Sim(pocket.SimSetup { faults: pocket.Faults { drop_link_after: [2000, 2000, 2000] }, ..two_recordings() }), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        let run = home.run(["download-all", "--delete-after", "--json"])
+        assert run.code == 1
+        assert value_at(run.out, "downloads/failed") == "1 item(s)" && value_at(run.out, "downloads/failed/0/name") == NAME
+        assert value_at(run.out, "downloads/saved") == "1 item(s)" && value_at(run.out, "downloads/saved/0/path") == home.recording_path(LATER_DATE, LATER)
+        assert values_of(run.out, "deleted")[1] == "1"
+        assert home.saved_files() == ["$LATER_DATE/$LATER.mp3", "$LATER_DATE/$LATER.mp3.json"]
+        assert pocket.SimDevice.recording_ids() == ["$DATE/$NAME"]
+    }
+}
+
+test "download-all survives a dropped link by retrying" {
+    provide { TestMachine, pocket.Radio.Sim(pocket.SimSetup { faults: pocket.Faults { drop_link_after: [2000] }, ..two_recordings() }), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        let run = home.run(["download-all"])
+        assert run.code == 0 && run.err.contains("attempt 1")
+        assert file_bytes(home.recording_path(DATE, NAME)) == recorded(NAME)
+    }
+}
+
+test "download-all with --delete-after clears what was saved" {
+    provide { TestMachine, pocket.Radio.Sim(two_recordings()), pocket.Gatt.Sim } {
+        let run = paired_home("/home/me")?.run(["download-all", "--delete-after", "--json"])
+        assert run.code == 0 && values_of(run.out, "deleted")[1] == "2"
+        assert pocket.SimDevice.recording_ids().is_empty()
+    }
+}
+
+test "an unannounced download is kept unverified and fetched again" {
+    provide { TestMachine, pocket.Radio.Sim(pocket.SimSetup { faults: pocket.Faults { unannounced_transfers: 3 }, ..one_recording(2) }), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        let path = home.recording_path(DATE, NAME)
+        let run = home.run(["download-all"])
+        assert run.code == 0 && run.text().contains("not verified") && !pocket.read_sidecar(path).get()?.verified
+        let again = home.run(["download-all"])
+        assert again.code == 0 && again.out.contains("1 recording(s) to download") && pocket.read_sidecar(path).get()?.verified
+    }
+}
+
+test "watch downloads new recordings until stopped" {
+    provide { TestMachine, pocket.Radio.Sim(two_recordings()), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        assert home.run(["watch", "--interval", "0"]).code == 1
+        let run = home.run_stopped_after(90 * pocket.SECOND, ["watch", "--interval", "30"])
+        assert run.code == 0 && run.out.contains("Watching for ${pocket.SIM_ADDRESS}") && run.err.contains("stopped") && run.err.contains("2 recordings saved.")
+        assert home.saved_files().len() == 4
+    }
+}
+
+test "--exec runs after each saved recording and its failure does not fail the run" {
+    provide { RealFilesMachine, pocket.Radio.Sim(two_recordings()), pocket.Gatt.Sim } {
+        let dir = std.r#test.TempDir.with_prefix("pocket")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = paired_home(dir.path())?
+        let log = "${dir.path()}/hook.log"
+        let command = "echo \"$$POCKET_DATE $$POCKET_TIMESTAMP $$POCKET_VERIFIED $$POCKET_TRANSPORT $$POCKET_DURATION_S\" >> '$log'"
+        let run = home.run(["download-all", "--json", "--exec", command])
+        assert run.code == 0 && run.out.starts_with("{")
+        assert std.sys.Fs.read_text(log)? == "$DATE $NAME 1 ble 3\n$LATER_DATE $LATER 1 ble 2\n"
+
+        let failing = home.run(["download", "--date", DATE, "--timestamp", NAME, "-o", "${dir.path()}/again.mp3", "--exec", "exit 3"])
+        assert failing.code == 0 && failing.err.contains("--exec failed") && failing.err.contains("exit status: 3")
+    }
+}

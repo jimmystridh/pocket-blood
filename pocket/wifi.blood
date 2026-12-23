@@ -1,0 +1,46 @@
+/// Downloading over the device's WiFi access point, at about 1 MB/s instead of Bluetooth's tens of
+/// KB/s. Decoded on firmware 1.8 (WiFi firmware V9) and confirmed on 1.7.
+///
+/// Over Bluetooth, `APP&WIFIO` raises a hidden WPA2 access point whose password is the first 8
+/// characters of the session key, and `APP&WIFI` reports its SSID and password. This machine joins
+/// it (a [[HostWifi]] layer does that), and the device reports `WIFIS=1`. For each file: open a TCP
+/// connection to `192.168.200.1:8475`, request the file as a normal Bluetooth transfer, switch it to
+/// WiFi with `APP&U&WIFI`, and read exactly the announced number of bytes followed by a fixed
+/// 10-byte end marker. The device serves two transfer connections per access point session on 1.8
+/// and one on 1.7; restarting the access point resets the count.
+namespace pocket
+
+/// Names one open transfer connection.
+@derive(Copy, Eq)
+pub struct SocketId { pub raw: u64 }
+
+/// What a read of a transfer connection gave: some bytes, the end of the stream, or nothing by the
+/// deadline.
+pub enum SocketRead { Data { bytes: Vec<u8> }, Closed, TimedOut }
+
+/// Opens connections to the device's transfer socket.
+pub shareable service TransferSocket {
+    fn dial() -> SocketId fails { std.sys.IoError };
+    /// Up to `max` bytes, waiting for the first until `deadline`.
+    fn read(socket: SocketId, max: u64, deadline: u64) -> SocketRead fails { std.sys.IoError };
+    fn close(socket: SocketId);
+}
+
+/// A way of moving this machine onto the device's access point and back.
+pub shareable service HostWifi {
+    /// A short name for messages, e.g. `networksetup`.
+    fn name() -> str;
+    /// Finds the WiFi interface and remembers the network it is on.
+    fn setup() fails { Error };
+    /// Creates the temporary profile for the device's network.
+    fn prepare(ssid: str, password: str) fails { Error };
+    /// Joins the device's network, trying until `deadline`. True once this machine has an address on
+    /// the device's subnet. After `false` it may be called again, to go on with the same join: a session
+    /// does so many times a second, to do other things in between.
+    fn join(ssid: str, deadline: u64) -> bool fails { Error };
+    /// Leaves the device's network but keeps the profile, to join again after the access point
+    /// restarts.
+    fn leave() fails { Error };
+    /// Rejoins the original network and removes the temporary profile.
+    fn restore() fails { Error };
+}

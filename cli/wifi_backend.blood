@@ -1,0 +1,39 @@
+/// How this machine joins the device's WiFi.
+namespace pocket_cli
+
+@derive(Copy, Eq, Show)
+pub enum WifiBackend { Auto, NetworkManager, Netsh, NetworkSetup, Manual }
+
+pub fn WifiBackend.name(b: WifiBackend) -> str {
+    match b {
+        .Auto => "auto"
+        .NetworkManager => "networkmanager"
+        .Netsh => "netsh"
+        .NetworkSetup => "networksetup"
+        .Manual => "manual"
+    }
+}
+
+pub fn parse_wifi_backend(name: str) -> WifiBackend fails { Failure } {
+    let all: Vec<WifiBackend> = [.Auto, .NetworkManager, .Netsh, .NetworkSetup, .Manual]
+    for b in all { if b.name() == name { return b } }
+    fail failure("unknown WiFi backend $name")
+}
+
+/// The backend `Auto` stands for on macOS.
+pub fn WifiBackend.resolve(b: WifiBackend) -> WifiBackend { if b == .Auto { .NetworkSetup } else { b } }
+
+/// A backend for another system: it can be named in a config shared with one, but not used here.
+pub layer HostWifi.Elsewhere(backend: str): pocket.HostWifi {
+    fn name() -> str { backend.clone() }
+    fn setup() fails { pocket.Error } { fail .HostWifi { message: "$backend is not usable on macOS" } }
+    fn prepare(_ssid: str, _password: str) fails { pocket.Error } {}
+    fn join(_ssid: str, _deadline: u64) -> bool fails { pocket.Error } { false }
+    fn leave() fails { pocket.Error } {}
+    fn restore() fails { pocket.Error } {}
+}
+
+/// Tells the user on the terminal what to do by hand with `--wifi manual`.
+pub layer ManualPrompt.Terminal(ui: Ui): pocket.ManualPrompt needs { std.sys.Stdio } {
+    fn tell(step: pocket.ManualStep) { ui.line(ui.paint("$step", .Bold)) }
+}

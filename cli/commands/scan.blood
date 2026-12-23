@@ -1,0 +1,41 @@
+/// `scan`.
+namespace pocket_cli
+
+/// Every device seen within `seconds`.
+pub fn scan_for(ctx: Ctx, seconds: f64) -> Vec<pocket.Advertisement> needs { pocket.Radio, std.sys.Stdio } fails { Failure, pocket.Error } {
+    if !(seconds.is_finite() && seconds > 0.0) { fail failure("--timeout must be a positive number of seconds") }
+    ctx.ui.note("Scanning for ${std.text.fmt_f64_fixed(seconds, 0)}s... (press the button to wake the device)")
+    pocket.Radio.scan(nanoseconds(seconds))?
+}
+
+pub fn nanoseconds(seconds: f64) -> u64 { (seconds * 1e9).to_u64() }
+
+pub fn run_scan(ctx: Ctx) needs { pocket.Radio, std.sys.Stdio } fails { Failure, pocket.Error } {
+    let everything = ctx.args.flag("all")
+    let found = scan_for(ctx, ctx.args.seconds("timeout"))?
+    let shown: Vec<pocket.Advertisement> = [a.clone() for a in found if everything || a.is_likely_pocket()]
+    let ui = ctx.ui
+    if shown.len() == 0 { ui.line(if everything { "No devices found." } else { "No Pocket found (${found.len()} other device(s); --all lists them). Wake it with its button and close the vendor app: it takes one connection at a time." }) } else {
+        for line in table(["Name", "Address", "Signal"], [scan_row(ui, a) for a in shown]) { ui.line(line) }
+        if (shown.find_index { a => a.is_likely_pocket() }) is .Some { ui.note("Use the address with --address, or save it: pocket setup") }
+    }
+    ui.emit(Json.object([("devices", Json.list([advertisement_json(a) for a in shown]))]))
+}
+
+priv fn scan_row(ui: Ui, a: pocket.Advertisement) -> Vec<str> {
+    let name = a.name.clone() ?? "(no name)"
+    [
+        if a.is_likely_pocket() { ui.paint(name, .Green) } else { name }
+        a.address.clone()
+        if a.rssi is .Some(strength) { "$strength dBm" } else { "?" }
+    ]
+}
+
+priv fn advertisement_json(a: pocket.Advertisement) -> Json {
+    Json.object([
+        ("name", Json.text_or_null(a.name))
+        ("address", Json.text(a.address))
+        ("rssi", if a.rssi is .Some(strength) { Json.signed(strength.to_i64()) } else { JSON_NULL.clone() })
+        ("pocket", Json.bool(a.is_likely_pocket()))
+    ])
+}

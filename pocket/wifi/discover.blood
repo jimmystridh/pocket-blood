@@ -1,0 +1,185 @@
+/// Sweeping the access point for listening sockets: a diagnostic for firmware other than 1.7 and 1.8, on
+/// which the only listener is the transfer socket.
+///
+/// Probing anything outside the device's subnet would report the user's own network, so [[on_subnet]]
+/// says whether this machine is actually on it. Running out of file descriptors looks exactly like a
+/// closed port, so a sweep that hits that is marked unreliable rather than reported as a clean negative.
+namespace pocket
+
+/// Whether `a` and `b` share their /24.
+pub fn same_subnet24(a: std.sys.Ipv4Addr, b: std.sys.Ipv4Addr) -> bool { a.bits() >> 8 == b.bits() >> 8 }
+
+/// Where this machine stands relative to the device's subnet.
+@derive(Copy, Eq, Show)
+pub enum SubnetCheck {
+    /// No route to the host at all.
+    NoRoute
+    /// This machine reaches the host from outside its /24: something else answers for it.
+    Outside { address: std.sys.Ipv4Addr }
+    /// This machine has an address in the host's /24.
+    On { address: std.sys.Ipv4Addr }
+}
+
+/// Whether this machine holds an address in `host`'s /24.
+pub fn on_subnet(host: std.sys.Ipv4Addr) -> SubnetCheck needs { HostSystem } {
+    match HostSystem.local_address_for(host) {
+        .None => .NoRoute
+        .Some(address) => if same_subnet24(address, host) { .On { address } } else { .Outside { address } }
+    }
+}
+
+/// What a sweep found.
+@derive(Eq, Show)
+pub struct PortScan {
+    /// The host swept.
+    pub host: std.sys.Ipv4Addr
+    /// Ports that accepted a connection, ascending.
+    pub open: Vec<u16> = []
+    /// How many ports were to be swept.
+    pub scanned: u64
+    /// False if the sweep ran out of file descriptors, so closed ports cannot be trusted.
+    pub reliable: bool = true
+    /// What went wrong, if it was not reliable.
+    pub error: Option<str> = .None
+}
+
+/// How a sweep runs.
+@derive(Copy, Eq)
+pub struct ScanOptions {
+    /// Ports to try: the first and the last.
+    pub first: u16 = 1
+    pub last: u16 = 65_535
+    /// How long one connection attempt may take.
+    pub timeout: u64 = 350_000_000
+    /// Connection attempts in flight at once. Kept well inside the usual descriptor limit (256 on
+    /// macOS).
+    pub workers: u64 = 64
+}
+
+/// macOS's numbers for running out of descriptors or buffers: EMFILE, ENFILE, ENOBUFS.
+priv const EXHAUSTION_CODES: [i32; 3] = [24, 23, 55]
+
+/// Whether `error` means this process ran out of descriptors or buffers.
+pub fn is_resource_exhaustion(error: std.sys.IoError) -> bool {
+    if error.kind is .Other { code } { for exhausted in EXHAUSTION_CODES { if code == exhausted { return true } } }
+    false
+}
+
+/// A connection attempt in flight. `socket` is given up by [[std.os.into_raw]] while it waits.
+@derive(Copy)
+priv struct Probe { port: u16, socket: i32, gives_up_at: u64 }
+
+/// The state of a sweep.
+priv struct Sweep { scan: PortScan, probes: Vec<Probe> = [] }
+
+/// Sweeps `host` for listening TCP sockets, calling `on_open` for each as it is found. `should_stop` is
+/// asked throughout; once it says so the sweep fails with [[WifiStopped]].
+pub fn scan_ports(host: std.sys.Ipv4Addr, options: ScanOptions, on_open: u16 -> (), should_stop: () -> bool) -> PortScan needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WifiStopped } {
+    let scanned: u64 = if options.first <= options.last { (options.last - options.first).to_u64() + 1 } else { 0 }
+    let sweep = Sweep { scan: PortScan { host, scanned } }
+    let poller = std.sys.Poll.open() catch { e => return sweep.failed("could not watch for connections: ${io_message(e)}") }
+    defer { std.sys.Poll.close(mut poller) catch { _ => {} } }
+    defer sweep.abandon_probes()
+    let workers = std.num.max<u64>(options.workers, 1)
+    let next: u64 = 0
+    let ready: Vec<std.sys.PollEvent> = []
+    while next < scanned || sweep.probes.len() > 0 {
+        if should_stop() { fail WifiStopped {} }
+        while next < scanned && sweep.probes.len() < workers {
+            sweep.probe(mut poller, options.first + next.to_u16(), options.timeout, on_open)
+            if !sweep.scan.reliable { return sweep.finished() }
+            next += 1
+        }
+        let now = std.sys.Clock.now()
+        let wake = now + 200 * MILLISECOND
+        for probe in sweep.probes { wake = std.num.min<u64>(wake, probe.gives_up_at) }
+        if sweep.probes.len() > 0 {
+            let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(wake.saturating_sub(now))) catch { e => return sweep.failed("could not watch for connections: ${io_message(e)}") }
+            for event in ready { sweep.settle(mut poller, event.token.raw, on_open) }
+        }
+        sweep.drop_expired(mut poller, std.sys.Clock.now())
+    }
+    sweep.finished()
+}
+
+priv fn Sweep.failed(mut s: Sweep, reason: str) -> PortScan {
+    s.scan.reliable = false
+    s.scan.error = .Some(reason.clone())
+    s.finished()
+}
+
+priv fn Sweep.finished(mut s: Sweep) -> PortScan {
+    s.scan.open.sort()
+    s.scan.clone()
+}
+
+priv fn Sweep.accepted(mut s: Sweep, port: u16, on_open: u16 -> ()) {
+    on_open(port)
+    s.scan.open.push(port)
+}
+
+priv fn Sweep.refused(mut s: Sweep, port: u16, error: std.sys.IoError) {
+    if !is_resource_exhaustion(error) { return }
+    s.scan.reliable = false
+    if s.scan.error is .None { s.scan.error = .Some("out of file descriptors while probing port $port: ${io_message(error)}") }
+}
+
+/// Starts connecting to `port`.
+priv fn Sweep.probe(mut s: Sweep, mut poller: std.sys.Poller, port: u16, timeout: u64, on_open: u16 -> ()) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let started = std.sys.Net.connect_start(std.sys.SocketAddr.v4(s.scan.host, port)) catch { e => {
+        s.refused(port, e)
+        return
+    } }
+    match move started {
+        .Connected { fd } => {
+            std.sys.Net.close_quiet(move fd)
+            s.accepted(port, on_open)
+        }
+        .InProgress { fd } => {
+            let socket = std.os.into_raw(move fd)
+            std.sys.Poll.register(mut poller, socket, std.sys.Token { raw: port.to_u64() }, std.sys.Interest.of(.Writable)) catch { e => {
+                std.sys.Net.close_quiet(std.os.from_raw(socket))
+                s.refused(port, e)
+                return
+            } }
+            s.probes.push(Probe { port, socket, gives_up_at: std.sys.Clock.now() + timeout })
+        }
+    }
+}
+
+/// Takes the probe of `port` out of the sweep, its socket no longer watched.
+priv fn Sweep.take_probe(mut s: Sweep, mut poller: std.sys.Poller, port: u64) -> Option<std.os.Fd> needs { std.sys.Poll } {
+    for i in 0..s.probes.len() {
+        if s.probes[i].port.to_u64() == port {
+            let socket = s.probes[i].socket
+            let _ = s.probes.try_remove(i)
+            std.sys.Poll.deregister(mut poller, socket) catch { _ => {} }
+            return .Some(std.os.from_raw(socket))
+        }
+    }
+    .None
+}
+
+/// The attempt at `port` succeeded or failed.
+priv fn Sweep.settle(mut s: Sweep, mut poller: std.sys.Poller, port: u64, on_open: u16 -> ()) needs { std.sys.Net, std.sys.Poll } {
+    match s.take_probe(mut poller, port) {
+        .Some(fd) => {
+            let refusal: Option<std.sys.IoError> = try { std.sys.Net.connect_finish(fd)?; .None } catch { e => .Some(e) }
+            std.sys.Net.close_quiet(move fd)
+            match refusal {
+                .None => s.accepted(port.to_u16(), on_open)
+                .Some(error) => s.refused(port.to_u16(), error)
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn Sweep.drop_expired(mut s: Sweep, mut poller: std.sys.Poller, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let expired: Vec<u16> = [probe.port for probe in s.probes if probe.gives_up_at <= now]
+    for port in expired { match s.take_probe(mut poller, port.to_u64()) { .Some(fd) => std.sys.Net.close_quiet(move fd), .None => {} } }
+}
+
+priv fn Sweep.abandon_probes(mut s: Sweep) needs { std.sys.Net } {
+    while s.probes.try_pop() is .Some(probe) { std.sys.Net.close_quiet(std.os.from_raw(probe.socket)) }
+}

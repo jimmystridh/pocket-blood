@@ -1,0 +1,115 @@
+/// `--exec`: a command run after each saved recording.
+namespace pocket_cli
+
+/// Runs the command with its output on stderr, so `--json` output on stdout stays parseable.
+priv const SHELL_TO_STDERR: str = "exec sh -c \"$$1\" 1>&2"
+priv const LOOK_EVERY_NS: u64 = 100_000_000
+
+/// The environment the command gets, as `NAME=value`.
+pub fn hook_environment(recording: pocket.Recording, saved: pocket.Saved) -> Vec<str> {
+    [
+        "POCKET_FILE=${saved.path}"
+        "POCKET_DATE=${recording.id.date}"
+        "POCKET_TIMESTAMP=${recording.id.name}"
+        "POCKET_DURATION_S=${recording.duration_s}"
+        "POCKET_SHA256=${saved.sidecar.sha256}"
+        "POCKET_VERIFIED=${if saved.sidecar.verified { "1" } else { "0" }}"
+        "POCKET_TRANSPORT=${via_name(saved.sidecar.transport)}"
+    ]
+}
+
+pub fn via_name(via: pocket.Via) -> str { if via == .Ble { "ble" } else { "wifi" } }
+
+priv struct HookJob { priv environment: Vec<str>, priv file: str }
+priv linear struct HookRun { priv child: std.sys.IoChild, priv file: str }
+
+/// The hooks of a run, one after the other and in the background, so downloads go on meanwhile.
+/// Without a command it does nothing.
+pub linear struct Hooks {
+    priv command: Option<str>
+    priv ui: Ui
+    priv waiting: Vec<HookJob>
+    /// At most one.
+    priv running: Vec<HookRun>
+    priv failures: u64
+}
+
+pub fn Hooks.start(command: Option<str>, ui: Ui) -> Hooks { Hooks { command: command.clone(), ui, waiting: [], running: Vec.new(), failures: 0 } }
+
+/// Queues the hook for `saved`.
+pub fn Hooks.submit(mut h: Hooks, recording: pocket.Recording, saved: pocket.Saved) needs { std.sys.Process, std.sys.Stdio } {
+    if h.command is .None { return }
+    h.waiting.push(HookJob { environment: hook_environment(recording, saved), file: saved.path.clone() })
+    h.keep_going()
+}
+
+/// Starts the next hook if none runs: to be called every now and then.
+pub fn Hooks.keep_going(mut h: Hooks) needs { std.sys.Process, std.sys.Stdio } { let _ = h.advance(0) }
+
+/// Whether anything is left to run after waiting up to `wait_ns` for the one that runs.
+priv fn Hooks.advance(mut h: Hooks, wait_ns: u64) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    match h.running.try_pop() {
+        .Some(run) => {
+            let HookRun { child, file } = move run
+            let exit: Option<std.sys.Exit> = child.wait_within(wait_ns) catch { _ => .Some(.Unknown) }
+            if exit is .Some(how) {
+                let _ = child.close_exit() catch { _ => std.sys.Exit.Unknown }
+                if !(how is .Code { code: 0 }) {
+                    h.ui.warn("--exec failed for $file (${exit_status(how)})")
+                    h.failures += 1
+                }
+            } else { h.running.push(HookRun { child: move child, file }) }
+        }
+        .None => {
+            let .Some(job) = h.waiting.try_remove(0) else { return false }
+            h.launch(job)
+        }
+    }
+    h.running.len() > 0 || h.waiting.len() > 0
+}
+
+priv fn Hooks.launch(mut h: Hooks, job: HookJob) needs { std.sys.Process, std.sys.Stdio } {
+    let command = std.sys.command("/usr/bin/env")
+    for variable in job.environment { std.sys.arg(mut command, variable) }
+    let shell: Vec<str> = ["sh", "-c", SHELL_TO_STDERR, "sh", h.command.clone() ?? ""]
+    for word in shell { std.sys.arg(mut command, word) }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let started: Option<std.sys.IoChild> = try { .Some(std.sys.spawn_io(command, options)?) } catch { e => {
+        h.ui.warn("--exec could not start: ${pocket.io_message(e)}")
+        h.failures += 1
+        .None
+    } }
+    match move started {
+        .Some(child) => h.running.push(HookRun { child: move child, file: job.file.clone() })
+        .None => {}
+    }
+}
+
+/// Waits for the queued hooks, after Ctrl-C too; returns how many failed. A Ctrl-C meanwhile ends the
+/// hook that runs, not the command.
+pub fn Hooks.finish(move h: Hooks) -> u64 needs { std.sys.Process, std.sys.Stdio, Interrupts } {
+    Interrupts.set_stopping(.NotAtAll)
+    while h.advance(LOOK_EVERY_NS) {}
+    Interrupts.set_stopping(.Soon)
+    let failures = h.failures
+    h.abandon()
+    failures
+}
+
+/// Stops the hook that runs and forgets the others.
+pub fn Hooks.abandon(move h: Hooks) needs { std.sys.Process } {
+    let Hooks { command: _, ui: _, waiting: _, running, failures: _ } = move h
+    for run in move running {
+        let HookRun { child, file: _ } = move run
+        child.abort()
+    }
+}
+
+/// As the system words it: `exit status: 3`.
+pub fn exit_status(exit: std.sys.Exit) -> str {
+    match exit {
+        .Code { code } => "exit status: $code"
+        .Signal { number } => "signal: $number"
+        .Unknown => "exit status unknown"
+    }
+}

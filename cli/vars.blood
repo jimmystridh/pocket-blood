@@ -1,0 +1,67 @@
+/// The environment, and where things live according to it.
+namespace pocket_cli
+
+/// The application's folder name under the config and state directories.
+priv const APP: str = "pocket-voice-recorder"
+
+/// The environment, as far as this program reads it. Tests pass their own.
+pub struct Vars { priv values: Map<str, str> = Map.new() }
+
+priv const VARIABLES: [str; 10] = ["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "POCKET_CONFIG", "POCKET_AGENT_SOCKET", "POCKET_ADDRESS", "POCKET_SESSION_KEY", "POCKET_OUTPUT_DIR", "POCKET_OUTPUT_LAYOUT"]
+
+/// What the process environment says.
+pub fn vars_from_env() -> Vars needs { std.sys.Env } {
+    let vars = Vars {}
+    for name in VARIABLES { if std.sys.Env.var(name) is .Some(value) { vars.set(name, value) } }
+    vars
+}
+
+/// A variable that is set and not empty.
+pub fn Vars.get(v: Vars, name: str) -> Option<str> {
+    let value = v.values.get_cloned(name)
+    if value is .Some(text) && text.len() > 0 { .Some(text.clone()) } else { .None }
+}
+
+pub fn Vars.set(mut v: Vars, name: str, value: str) { v.values.insert(name.clone(), value.clone()) }
+
+/// `~` and `~/…` expanded.
+pub fn Vars.expand(v: Vars, path: str) -> str {
+    if path != "~" && !path.starts_with("~/") { return path.clone() }
+    let .Some(home) = v.home() else { return path.clone() }
+    let rest: str = path[1..].clone()
+    while rest.starts_with("/") { rest = rest[1..].clone() }
+    "$home/$rest"
+}
+
+priv fn Vars.home(v: Vars) -> Option<str> { if v.get("HOME") is .Some(home) { .Some(without_trailing_slashes(home)) } else { v.get("USERPROFILE") } }
+
+priv fn without_trailing_slashes(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+    path[0..end].clone()
+}
+
+priv fn Vars.base(v: Vars, xdg: str, fallback: str) -> str fails { Failure } {
+    if v.get(xdg) is .Some(folder) && folder.starts_with("/") { return folder.clone() }
+    let .Some(home) = v.home() else { fail failure("cannot tell the home folder: HOME is not set") }
+    "$home/$fallback"
+}
+
+/// `$$XDG_CONFIG_HOME/pocket-voice-recorder/config.toml` (`~/.config` on macOS too), or
+/// `POCKET_CONFIG`.
+pub fn Vars.config_path(v: Vars) -> str fails { Failure } {
+    if v.get("POCKET_CONFIG") is .Some(path) { return v.expand(path) }
+    std.path.join(v.base("XDG_CONFIG_HOME", ".config")?, "$APP/config.toml")
+}
+
+/// `$$XDG_STATE_HOME/pocket-voice-recorder/device.lock`.
+pub fn Vars.lock_path(v: Vars) -> str fails { Failure } { std.path.join(v.base("XDG_STATE_HOME", ".local/state")?, "$APP/device.lock") }
+
+/// Where a running agent listens: `POCKET_AGENT_SOCKET`, or `agent.sock` beside the device lock.
+pub fn Vars.agent_socket(v: Vars) -> str fails { Failure } {
+    if v.get("POCKET_AGENT_SOCKET") is .Some(path) { return v.expand(path) }
+    std.path.join(pocket.parent_folder(v.lock_path()?), "agent.sock")
+}
+
+/// Where an agent writes the live copy of a recording under way: `live/` beside the device lock.
+pub fn Vars.live_dir(v: Vars) -> str fails { Failure } { std.path.join(pocket.parent_folder(v.lock_path()?), "live") }

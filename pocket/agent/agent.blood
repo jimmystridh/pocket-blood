@@ -1,0 +1,192 @@
+/// An agent that keeps a connection to one Pocket.
+///
+/// It looks for the device, stays connected, follows what it does, writes a live copy of what it
+/// records, downloads what is new, and lets other processes share the connection. It lets go of the
+/// device when asked. What it knows is an [[AgentStatus]] at the [[AgentDesk]].
+namespace pocket
+
+/// How a look for the device ended.
+priv enum Attempt {
+    /// It was connected until the link was lost.
+    Lost { recording: bool }
+    /// The agent was told something that ends it, connected or not.
+    Told
+    NotReached
+    Unavailable { reason: str }
+    Refused
+    Busy { holder: str }
+}
+
+/// The hub as the sessions it is lent to hold it.
+priv fn lend(move hub: Hub) -> std.sync.Shared<std.sync.Mutex<Hub>> { std.sync.Shared.new_mutex<Hub>(move hub) }
+
+/// Runs an agent until [[Control.Quit]].
+pub fn run_agent(config: AgentConfig) needs { AgentServices, CredentialSource, TransferSocket, HostWifi } {
+    let hub = lend(hub_for(config.clone()))
+    look_after_device(hub)
+    std.sync.Shared.release_mutex(move hub)
+    AgentDesk.close()
+}
+
+priv fn look_after_device(hub: std.sync.Shared<std.sync.Mutex<Hub>>) needs { AgentServices, CredentialSource, TransferSocket, HostWifi } {
+    let gone_since: Option<u64> = .None
+    let recording_dropped = false
+    let refusal_told = false
+    while true {
+        if std.sync.Shared.with_mutex<Hub, bool>(hub, { (mut h: Hub) -> bool => h.catch_up(); h.is_away() }) {
+            if !std.sync.Shared.with_mutex<Hub, bool>(hub, { (mut h: Hub) -> bool => h.stay_away() }) { return }
+            gone_since = .None
+            recording_dropped = false
+        }
+        if wants_wifi(hub) {
+            download_over_wifi(hub)
+            continue
+        }
+        std.sync.Shared.with_mutex<Hub, ()>(hub, { (mut h: Hub) -> () => h.fail_errands(); h.read_credentials() })
+        let link: Option<LinkStatus> = match attempt(hub) {
+            .Told => continue
+            .Lost { recording } => {
+                gone_since = .None
+                recording_dropped = recording
+                refusal_told = false
+                .None
+            }
+            .Refused => {
+                if !refusal_told { AgentDesk.tell(.Problem { text: "the Pocket refused the session key; run `pocket setup` or `pocket pair`" }) }
+                refusal_told = true
+                .Some(.KeyRefused)
+            }
+            .Busy { holder } => .Some(.Busy { holder })
+            .Unavailable { reason } => .Some(.Unavailable { reason })
+            .NotReached => .None
+        }
+        let now = std.sys.Clock.now()
+        let since = gone_since ?? now
+        gone_since = .Some(since)
+        std.sync.Shared.with_mutex<Hub, ()>(hub, { (mut h: Hub) -> () =>
+            let delay = h.config.retry.delay(now - since, recording_dropped)
+            h.set_link(link ?? .Searching { next_try_at: moment_now().after(delay) })
+            h.wait_to_look(now + delay)
+        })
+    }
+}
+
+/// Hears everything asked so far.
+pub fn Hub.catch_up(mut h: Hub) needs { AgentServices } { while AgentDesk.next(0) is .Some(message) { h.hear(move message) } }
+
+pub fn Hub.set_link(mut h: Hub, link: LinkStatus) needs { AgentDesk } {
+    h.status.link = link.clone()
+    h.changed = true
+    h.publish()
+}
+
+/// Leaves the device alone until nothing keeps the agent away from it any more; false if it is to
+/// quit.
+priv fn Hub.stay_away(mut h: Hub) -> bool needs { AgentServices } {
+    h.status.recording = .None
+    if h.quit { return false }
+    h.set_link(.Released)
+    while h.is_away() {
+        h.fail_errands()
+        if AgentDesk.next(FOREVER) is .Some(message) { h.hear(move message) }
+        if h.quit { return false }
+    }
+    // A client that asks for a lease now has to wait for it again.
+    h.set_link(.Starting)
+    true
+}
+
+/// Waits for the next look for the device. Asking for a sync, a refresh or a reconnection all mean:
+/// look for it now.
+priv fn Hub.wait_to_look(mut h: Hub, deadline: u64) needs { AgentServices } {
+    h.look_now = false
+    while !h.look_now && !h.gives_way() {
+        h.fail_errands()
+        match AgentDesk.next(deadline) { .Some(message) => h.hear(move message), .None => return }
+    }
+}
+
+priv fn Hub.read_credentials(mut h: Hub) needs { CredentialSource, std.Log } {
+    if CredentialSource.credentials() is .Some(credentials) && credentials != h.credentials {
+        std.Log.info("the Pocket's address or key changed")
+        h.credentials = credentials.clone()
+    }
+}
+
+/// Takes the device lock if there is one to take; `None` if it cannot be had for another reason than
+/// that somebody has it, which is no reason not to go on.
+pub fn lock_device(path: Option<str>, purpose: str) -> Option<DeviceLock> needs { std.sys.Fs, std.Log } fails { Error } {
+    let .Some(at) = path else { return .None }
+    let (pid, _) = std.sys.Fs.temp_seed(at)
+    let holder = "pid $pid ($purpose)"
+    .Some(DeviceLock.acquire(at, holder)?)
+}
+
+pub fn unlock_device(move lock: Option<DeviceLock>) needs { std.sys.Fs } { match move lock { .Some(held) => held.release(), .None => {} } }
+
+/// One look for the device, and following it if found, with the device lock held.
+priv fn attempt(hub: std.sync.Shared<std.sync.Mutex<Hub>>) -> Attempt needs { AgentServices } {
+    let path = std.sync.Shared.with_mutex<Hub, Option<str>>(hub, { (mut h: Hub) -> Option<str> => h.config.lock_path.clone() })
+    let lock: Option<DeviceLock> = lock_device(path, "agent") catch {
+        Error.Locked { holder } => return .Busy { holder }
+        e => {
+            std.Log.warn("could not take the device lock: $e")
+            .None
+        }
+    }
+    let ended = try {
+        std.sync.Shared.with_mutex<Hub, ()>(hub, { (mut h: Hub) -> () => h.connect()? })
+        Attempt.Lost { recording: follow(hub) }
+    } catch {
+        Error.KeyRejected => Attempt.Refused
+        Error.NoAdapter { reason } => Attempt.Unavailable { reason }
+        e => {
+            std.Log.debug("the Pocket was not reached: $e")
+            Attempt.NotReached
+        }
+    }
+    unlock_device(move lock)
+    if std.sync.Shared.with_mutex<Hub, bool>(hub, { (mut h: Hub) -> bool => h.catch_up(); h.gives_way() }) { .Told } else { ended }
+}
+
+/// Finds the device and takes its connection over.
+priv fn Hub.connect(mut h: Hub) needs { AgentServices } fails { Error } {
+    let address = h.credentials.address.clone()
+    let not_found: Error = .DeviceNotFound { address: address.clone() }
+    let begun = std.sys.Clock.now()
+    let found = Radio.find(address, h.config.find_timeout)?
+    h.catch_up()
+    if h.gives_way() { fail not_found }
+    // What an interruption was for can be over by now.
+    if found is .None && std.sys.Clock.now() - begun < h.config.find_timeout / 2 { found = Radio.find(address, h.config.find_timeout)? }
+    let .Some(advertisement) = found else { fail not_found }
+    h.set_link(.Connecting)
+    let link = Radio.connect(address, h.config.timing.connect)?
+    h.attach(link, advertisement)?
+    std.Log.info("connected to the Pocket")
+}
+
+/// Follows the device until the connection ends. True if that cut a recording's live copy short.
+priv fn follow(hub: std.sync.Shared<std.sync.Mutex<Hub>>) -> bool needs { AgentServices } {
+    while !std.sync.Shared.with_mutex<Hub, bool>(hub, { (mut h: Hub) -> bool => h.go_on(); h.is_over() }) {
+        provide { Radio.Shared(hub) } {
+            run_errands(hub)
+            if std.sync.Shared.with_mutex<Hub, bool>(hub, { (mut h: Hub) -> bool => h.monitor.sync_due && !h.is_over() }) { sync_device(hub) }
+        }
+    }
+    std.sync.Shared.with_mutex<Hub, bool>(hub, { (mut h: Hub) -> bool => h.let_go() })
+}
+
+/// Lets go of the device; true if it was lost while it recorded.
+priv fn Hub.let_go(mut h: Hub) -> bool needs { AgentServices } {
+    let cut_short = h.is_recording() && !h.gives_way()
+    h.monitor.close_live()
+    h.detach()
+    let now = moment_now()
+    h.note_device(now) { mut d => d.seen_at = now }
+    h.status.work = .Idle
+    if cut_short { h.note_recording { mut r => r.partial = true } } else { h.status.recording = .None }
+    h.changed = true
+    h.publish()
+    cut_short
+}

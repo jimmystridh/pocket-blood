@@ -1,0 +1,163 @@
+/// `pair` and `setup`.
+namespace pocket_cli
+
+/// A device that takes the first key it is sent.
+priv fn reset_device() -> pocket.SimSetup { pocket.SimSetup { key: .None } }
+
+priv fn configured_key(home: Home) -> str needs { std.sys.Fs } fails { Failure } { load_config(home.config_path())?.get(.SessionKey) ?? "" }
+
+test "pairs a reset device with a new key and saves it" {
+    provide { TestMachine, pocket.Radio.Sim(reset_device()), pocket.Gatt.Sim } {
+        let home = home_at("/home/me")
+        let run = home.run(["pair"])
+        assert run.code == 0 && run.out.contains("Found PKT01_GREY_SIM00001") && run.out.contains("Paired") && run.out.contains("Battery: 80%")
+        let key = configured_key(home)?
+        assert pocket.SessionKey.parse(key)?.is_canonical() && pocket.SimDevice.key() == .Some(key)
+        assert pocket.SimDevice.clock() is .Some && home.config().contains(pocket.SIM_ADDRESS)
+    }
+}
+
+test "pairs with a given key, if it is one" {
+    provide { TestMachine, pocket.Radio.Sim(reset_device()), pocket.Gatt.Sim } {
+        let home = home_at("/home/me")
+        let short = home.run(["pair", "--new-key", "short"])
+        assert short.code == 1 && short.err.contains("16 letters and digits") && pocket.SimDevice.commands().is_empty() && !pocket.file_exists(home.config_path())
+        assert home.run(["pair", "--new-key", "ABCDEFGH12345678", "--address", pocket.SIM_ADDRESS]).code == 0
+        assert pocket.SimDevice.key() == .Some("ABCDEFGH12345678") && configured_key(home)? == "ABCDEFGH12345678"
+    }
+}
+
+test "a device that already has a key is left alone, and so is the config" {
+    provide { TestMachine, pocket.Radio.Sim(empty_device()), pocket.Gatt.Sim } {
+        let home = paired_home("/home/me")?
+        let before = home.config()
+        let declined = home.run_answering(["pair"], [.No])
+        let asked = Bench.asked()
+        assert declined.code == 1 && asked[0].contains("replaces the configured device") && asked[0].contains("and its session key")
+        assert home.config() == before && pocket.SimDevice.commands().is_empty()
+
+        let run = home.run(["pair", "--yes"])
+        assert run.code == 1 && run.err.contains("already has a session key")
+        assert home.config() == before && home.backups().is_empty() && pocket.SimDevice.key() == .Some(pocket.SIM_KEY)
+    }
+}
+
+test "a device that does not answer keeps the new key in the config, with a backup of the old one" {
+    provide { TestMachine, pocket.Radio.Sim(pocket.SimSetup { faults: pocket.Faults { silent_logins: 1 }, ..reset_device() }), pocket.Gatt.Sim } {
+        let home = home_at("/home/me")
+        home.write_config("[device]\naddress = \"OLD\"\n")?
+        let run = home.run_answering(["pair"], [.Yes])
+        let asked = Bench.asked()
+        assert asked[0].contains("(OLD)") && !asked[0].contains("session key")
+        assert run.code == 1 && run.err.contains("did not answer") && configured_key(home)? != "" && home.backups().len() == 1
+
+        home.write_config("[device]\naddress = \"OLD\"\nsession_key = \"OLDKEY0123456789\"\n")?
+        let again = home.run(["pair", "--yes"])
+        let backups = home.backups()
+        assert again.code == 0 && backups.len() == 2 && again.out.contains(backups[1])
+        assert std.sys.Fs.read_text(backups[1])?.contains("OLDKEY0123456789")
+    }
+}
+
+test "a configured address without a key is replaced once agreed to" {
+    provide { TestMachine, pocket.Radio.Sim(reset_device()), pocket.Gatt.Sim } {
+        let home = home_at("/home/me")
+        home.write_config("[device]\naddress = \"OLD\"\n")?
+        assert home.run_answering(["pair"], [.Yes]).code == 0
+        assert home.config().contains(pocket.SIM_ADDRESS) && pocket.SimDevice.key() == .Some(configured_key(home)?)
+    }
+}
+
+test "backups made in the same second are both kept" {
+    provide { TestMachine } {
+        let home = home_at("/home/me")
+        home.write_config("")?
+        let first = write_backup(home.config_path(), "one")?
+        let second = write_backup(home.config_path(), "two")?
+        assert home.backups().len() == 2 && first != second
+        assert std.sys.Fs.read_text(first)? == "one" && std.sys.Fs.read_text(second)? == "two"
+    }
+}
+
+test "the backup is private" {
+    provide { RealFilesMachine, pocket.Radio.Sim(reset_device()), pocket.Gatt.Sim } {
+        let dir = std.r#test.TempDir.with_prefix("pocket")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = home_at(dir.path())
+        home.write_config("[device]\naddress = \"OLD\"\nsession_key = \"OLDKEY0123456789\"\n")?
+        assert home.run(["pair", "--yes"]).code == 0
+        assert std.sys.Fs.stat(home.backups()[0])?.mode & 511 == 384 && std.sys.Fs.stat(home.config_path())?.mode & 511 == 384
+    }
+}
+
+test "a refused reconnect is a failed pairing" {
+    provide { TestMachine, pocket.Radio.Sim(reset_device()), pocket.Gatt.Sim } {
+        let home = home_at("/home/me")
+        // Another app pairs the device between the two connections.
+        Bench.after(1500 * pocket.MILLISECOND, .SetKey { key: "ZZZZZZZZ99999999" })
+        let run = home.run(["pair", "--new-key", "ABCDEFGH12345678", "--address", pocket.SIM_ADDRESS])
+        assert run.code == 1 && run.err.contains("refused the new key when reconnecting") && configured_key(home)? == "ABCDEFGH12345678"
+    }
+}
+
+test "pairing without one Pocket to pair changes nothing" {
+    let other = pocket.Advertisement { address: "11111111-2222-3333-4444-555555555555", name: .Some("PKT01_BLUE_OTHER001"), rssi: .Some(-70) }
+    provide { TestMachine, pocket.Radio.Sim(pocket.SimSetup { neighbours: [other.clone()], ..reset_device() }), pocket.Gatt.Sim } {
+        let home = home_at("/home/me")
+        let run = home.run(["pair"])
+        assert run.code == 1 && run.err.contains("several Pockets") && run.err.contains(pocket.SIM_ADDRESS) && run.err.contains(other.address)
+        assert pocket.SimDevice.commands().is_empty() && pocket.SimDevice.key() is .None && !pocket.file_exists(home.config_path())
+    }
+    provide { TestMachine, pocket.Radio.Sim(reset_device()), pocket.Gatt.Sim } {
+        let home = home_at("/home/me")
+        pocket.SimDevice.set_advertising(false)
+        let none = home.run(["pair"])
+        assert none.code == 1 && none.err.contains("no Pocket found") && !pocket.file_exists(home.config_path())
+    }
+}
+
+test "a failed connection restores the config" {
+    provide { TestMachine, pocket.Radio.Sim(pocket.SimSetup { faults: pocket.Faults { failed_connects: 1 }, ..reset_device() }), pocket.Gatt.Sim } {
+        let home = home_at("/home/me")
+        home.write_config("[device]\naddress = \"OLD\"\n")?
+        let run = home.run(["pair", "--yes", "--address", pocket.SIM_ADDRESS])
+        assert run.code == 1 && run.err.contains("config is unchanged")
+        assert home.config() == "[device]\naddress = \"OLD\"\n" && home.backups().is_empty()
+    }
+}
+
+test "Ctrl-C before the key is sent restores the config, after it keeps the key" {
+    provide { TestMachine, pocket.Radio.Sim(pocket.SimSetup { faults: pocket.Faults { connect_delay: 2 * pocket.SECOND }, ..reset_device() }), pocket.Gatt.Sim } {
+        let home = home_at("/home/me")
+        let run = home.run_stopped_after(pocket.SECOND, ["pair", "--address", pocket.SIM_ADDRESS])
+        assert run.code == 130 && !pocket.file_exists(home.config_path()) && pocket.SimDevice.key() is .None
+    }
+    provide { TestMachine, pocket.Radio.Sim(reset_device()), pocket.Gatt.Sim } {
+        let home = home_at("/home/me")
+        // The device takes the key at once and drops the link a second later.
+        let run = home.run_stopped_after(500 * pocket.MILLISECOND, ["pair", "--address", pocket.SIM_ADDRESS, "--new-key", "NEWKEY0123456789"])
+        assert run.code == 130 && pocket.SimDevice.key() == .Some("NEWKEY0123456789") && configured_key(home)? == "NEWKEY0123456789"
+    }
+}
+
+test "setup finds the device and saves the answers" {
+    provide { TestMachine, pocket.Radio.Sim(empty_device()), pocket.Gatt.Sim } {
+        let home = home_at("/home/me")
+        assert home.run(["setup", "--json"]).code == 1
+        let run = home.run_answering(["setup"], [.Text { text: "" }, .Text { text: pocket.SIM_KEY.clone() }, .Text { text: "~/Recordings" }, .Yes])
+        assert run.code == 0 && run.out.contains("Found PKT01_GREY_SIM00001") && run.err.contains("Connected. Battery: 80%")
+        let config = home.config()
+        assert config.contains(pocket.SIM_ADDRESS) && config.contains(pocket.SIM_KEY) && config.contains("directory = \"~/Recordings\"")
+    }
+}
+
+test "setup keeps what is there and says when a key is missing" {
+    provide { TestMachine, pocket.Radio.Sim(empty_device()), pocket.Gatt.Sim } {
+        let home = home_at("/home/me")
+        home.write_config("[device]\naddress = \"KEEP-ME\"\n\n[other]\nx = 1\n")?
+        pocket.SimDevice.set_advertising(false)
+        let run = home.run_answering(["setup"], [.Text { text: "" }, .Text { text: "" }, .Text { text: "" }])
+        assert run.code == 0 && run.err.contains("no session key configured")
+        assert home.config().contains("KEEP-ME") && home.config().contains("x = 1")
+    }
+}

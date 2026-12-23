@@ -1,0 +1,84 @@
+/// Downloads over WiFi that an agent makes, against the simulated device.
+namespace pocket
+
+test "a WiFi download takes over from Bluetooth and hands back" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.Log.Null, std.tasks.PoolTasks, Stage.Of(2), Radio.Sim(SimSetup { recordings: [sim_file("2026-12-01", "20261201093000", 120), sim_file("2026-12-01", "20261201103000", 120), sim_file("2026-12-01", "20261201113000", 120)], poll: STEP }), Doorbell.Quiet, AgentDesk.Live(false, .Some(STEP)), CredentialSource.Unchanged } {
+        let config = staged_config(SIM_KEY)?
+        scope {
+            let agent = fork { act_out(config) }
+            defer finish(move agent)
+            let _ = until("downloading", is_downloading)?
+            std.sys.Fs.make_dir_all("/pocket/live")?
+            std.sys.Fs.write("/pocket/live/20261201093000.mp3", std.bytes.of_str("live"))?
+            let mark: u64 = 0
+            AgentWatch.ask(.DownloadOverWifi)
+            let status = until("over WiFi", is_over_wifi_status)?
+            assert status.link == .Released
+            AgentWatch.ask(.DownloadOverWifi)
+            let refused = event_after(mut mark, "refusal") { e => e is .Failed { .. } }?
+            if refused is .Failed { what, why } { assert what == "Could not download over WiFi" && why.contains("a WiFi download under way") }
+            let back = until("back", is_connected_status)?
+            assert !back.work.is_over_wifi()
+            assert transports() == "Via.Wifi Via.Wifi Via.Wifi"
+            assert last_host_call() == "restore"
+            assert files_in("/pocket/live").is_empty()
+            assert events_since(0) { e => if e is .Saved { verified, .. } { verified } else { false } } == 3
+            assert until_synced()?.last_sync.get()?.saved == 0
+        }
+    }
+}
+
+test "a WiFi download stopped part way puts WiFi back and Bluetooth goes on" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.Log.Null, std.tasks.PoolTasks, Stage.Of(2), Radio.Sim(SimSetup { recordings: [sim_file("2026-12-01", "20261201093000", 120)], faults: Faults { silent_wifi_transfers: 1 }, poll: STEP }), Doorbell.Quiet, AgentDesk.Live(false, .Some(STEP)), CredentialSource.Unchanged } {
+        let config = staged_config(SIM_KEY)?
+        scope {
+            let agent = fork { act_out(config) }
+            defer finish(move agent)
+            let _ = until("downloading", is_downloading)?
+            AgentWatch.ask(.DownloadOverWifi)
+            let _ = until("over WiFi", is_over_wifi_status)?
+            pause(2 * SECOND)
+            AgentWatch.ask(.StopWifi)
+            let _ = until("off WiFi") { s => !s.work.is_over_wifi() }?
+            assert last_host_call() == "restore"
+            let _ = until_synced()?
+            assert transports() == "Via.Ble"
+            assert events_since(0) { e => e is .Failed { .. } } == 0
+        }
+    }
+}
+
+test "a WiFi download that cannot start leaves WiFi alone" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.Log.Null, std.tasks.PoolTasks, Stage.Of(2), Radio.Sim(SimSetup { recordings: [sim_file("2026-12-01", "20261201093000", 120)], battery: 5, poll: STEP }), Doorbell.Quiet, AgentDesk.Live(false, .Some(STEP)), CredentialSource.Unchanged } {
+        let config = staged_config(SIM_KEY)?
+        scope {
+            let agent = fork { act_out(config) }
+            defer finish(move agent)
+            let _ = until("downloading", is_downloading)?
+            let mark: u64 = 0
+            AgentWatch.ask(.DownloadOverWifi)
+            let failed = event_after(mut mark, "failure") { e => e is .Failed { .. } }?
+            if failed is .Failed { why, .. } { assert why.contains("battery") }
+            assert SimDevice.host_calls().is_empty()
+            let _ = until_synced()?
+            assert transports() == "Via.Ble"
+        }
+    }
+}
+
+test "a recording WiFi fails on is told of and downloaded over Bluetooth" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.Log.Null, std.tasks.PoolTasks, Stage.Of(2), Radio.Sim(SimSetup { recordings: [sim_file("2026-12-01", "20261201093000", 120)], faults: Faults { lost_wifi_bytes: [493, 493] }, poll: STEP }), Doorbell.Quiet, AgentDesk.Live(false, .Some(STEP)), CredentialSource.Unchanged } {
+        let config = staged_config(SIM_KEY)?
+        scope {
+            let agent = fork { act_out(config) }
+            defer finish(move agent)
+            let _ = until("downloading", is_downloading)?
+            let mark: u64 = 0
+            AgentWatch.ask(.DownloadOverWifi)
+            let _ = event_after(mut mark, "problem") { e => if e is .Problem { text } { text.contains("Bluetooth downloads it instead") } else { false } }?
+            let _ = until_synced()?
+            assert transports() == "Via.Ble"
+            assert events_since(0) { e => e is .Failed { .. } } == 0
+        }
+    }
+}

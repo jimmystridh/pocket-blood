@@ -1,0 +1,145 @@
+/// `status`, `time sync`, `usb`, `list`.
+namespace pocket_cli
+
+/// What `status` asks the device.
+priv struct StatusAnswers {
+    priv status: pocket.DeviceStatus
+    priv mode: Option<pocket.Mode>
+    priv recording: Option<(str, u64)>
+}
+
+pub fn run_status(ctx: Ctx) needs { CommandServices } fails { Failure, pocket.Error } {
+    let sync_time = ctx.args.flag("sync_time")
+    let answers: StatusAnswers = ctx.with_pocket("status") { mut device => {
+        let connected_at = std.sys.Clock.now()
+        let status = device.status()?
+        let mode: Option<pocket.Mode> = try { .Some(device.mode()?) } catch { _ => .None }
+        let under_way = recording_under_way(mut device)
+        if sync_time { device.set_time(std.sys.Clock.wall())? }
+        let since = if status.state == .Some(.Recording) { (std.sys.Clock.now() - connected_at) / pocket.SECOND } else { 0 }
+        let still_recording = if status.state is .Some(state) { state.is_recording() } else { true }
+        let recording: Option<(str, u64)> = match under_way {
+            .Some((name, elapsed_s)) if still_recording => .Some((name.clone(), elapsed_s + since))
+            _ => .None
+        }
+        StatusAnswers { status, mode, recording }
+    } }?
+    check_not_interrupted()?
+    show_status(ctx.ui, answers, sync_time)
+}
+
+/// The recording the device said was under way when the connection came up.
+priv fn recording_under_way(mut device: pocket.Pocket) -> Option<(str, u64)> {
+    let mark: u64 = 0
+    let found: Option<(str, u64)> = .None
+    while device.taken_event(mut mark) is .Some(event) {
+        match event {
+            .RecordingInProgress { name, elapsed_s } => found = .Some((name.clone(), elapsed_s.to_u64()))
+            .RecordingStopped => found = .None
+            _ => {}
+        }
+    }
+    found
+}
+
+priv fn show_status(ui: Ui, answers: StatusAnswers, synced: bool) needs { std.sys.Stdio } {
+    let StatusAnswers { status, mode, recording } = answers
+    let unknown = ui.paint("?", .Dim)
+    ui.line("Battery:   ${if status.battery is .Some(percent) { "$percent%" } else { unknown.clone() }}")
+    ui.line("Firmware:  ${if status.firmware is .Some(firmware) { "$firmware (${support_text(firmware.support())})" } else { unknown.clone() }}")
+    ui.line("Storage:   ${if status.storage is .Some(s) { "${pocket.group_thousands(s.used_mb())} of ${pocket.group_thousands(s.total_mb)} MB used (${s.used_percent()}%)" } else { unknown.clone() }}")
+    ui.line("State:     ${if status.state is .Some(state) { "$state" } else { unknown.clone() }}")
+    ui.line("Switch:    ${if mode is .Some(m) { "$m" } else { unknown.clone() }}")
+    if recording is .Some((name, elapsed_s)) { ui.line("Recording: $name, ${clock_text(elapsed_s)} in") }
+    if synced { ui.line("Clock:     set to this machine's (UTC)") }
+    ui.emit(Json.object([
+        ("battery", if status.battery is .Some(percent) { Json.number(percent.to_u64()) } else { JSON_NULL.clone() })
+        ("firmware", if status.firmware is .Some(firmware) { Json.text("$firmware") } else { JSON_NULL.clone() })
+        ("storage", if status.storage is .Some(s) { Json.object([("free_mb", Json.number(s.free_mb)), ("total_mb", Json.number(s.total_mb)), ("used_mb", Json.number(s.used_mb()))]) } else { JSON_NULL.clone() })
+        ("state", if status.state is .Some(state) { state_json(state) } else { JSON_NULL.clone() })
+        ("mode", if mode is .Some(m) { Json.text(m.code()) } else { JSON_NULL.clone() })
+        ("recording", if recording is .Some((name, elapsed_s)) { Json.object([("name", Json.text(name)), ("elapsed_s", Json.number(elapsed_s))]) } else { JSON_NULL.clone() })
+        ("clock_set", Json.bool(synced))
+    ]))
+}
+
+priv fn support_text(support: pocket.FirmwareSupport) -> str {
+    match support {
+        .Full => "Bluetooth and WiFi transfer"
+        .BleOnly => "Bluetooth; WiFi transfer untested"
+        .Untested => "untested"
+    }
+}
+
+/// `m:ss`, or `h:mm:ss` from an hour.
+pub fn clock_text(seconds: u64) -> str {
+    let minutes = seconds / 60
+    let rest = two_digit_text(seconds % 60)
+    if minutes >= 60 { "${minutes / 60}:${two_digit_text(minutes % 60)}:$rest" } else { "$minutes:$rest" }
+}
+
+priv fn two_digit_text(n: u64) -> str { pocket.two_digits(n.to_u32()) }
+
+pub fn run_time_sync(ctx: Ctx) needs { CommandServices } fails { Failure, pocket.Error } {
+    let now: std.time.Timestamp = ctx.with_pocket("time sync") { mut device => {
+        let now = std.sys.Clock.wall()
+        device.set_time(now)?
+        now
+    } }?
+    ctx.ui.line("Device clock set to ${std.time.format_civil(std.time.utc(now), "%Y-%m-%d %H:%M:%S")} UTC.")
+    ctx.ui.emit(Json.object([("clock", Json.text(std.time.format_rfc3339(now)))]))
+}
+
+pub fn run_usb(ctx: Ctx) needs { CommandServices } fails { Failure, pocket.Error } {
+    let wanted: Option<bool> = match ctx.args.text("mode") ?? "" {
+        "on" => .Some(true)
+        "off" => .Some(false)
+        _ => .None
+    }
+    let state: Option<bool> = ctx.with_pocket("usb") { mut device => {
+        // The set reply does not always carry the state.
+        let told: Option<bool> = if wanted is .Some(on) { device.set_usb(on)? } else { .None }
+        if told is .None { device.usb()? } else { told }
+    } }?
+    let .Some(on) = state else { fail failure("the device did not report a USB state") }
+    ctx.ui.line("USB mass storage: ${if on { "on" } else { "off" }}")
+    ctx.ui.emit(Json.object([("usb", Json.bool(on))]))
+    if wanted is .Some(asked) && asked != on { fail failure("the device did not switch USB mass storage ${if on { "off" } else { "on" }}") }
+}
+
+pub fn run_list(ctx: Ctx) needs { CommandServices } fails { Failure, pocket.Error } {
+    let only: Option<str> = if ctx.args.text("date") is .Some(date) { .Some(date_from_flag(date, "--date")?) } else { .None }
+    let store = ctx.store()
+    let ui = ctx.ui
+    let listings: Vec<(str, pocket.Listing)> = ctx.with_pocket("list") { mut device => {
+        let dates: Vec<str> = if only is .Some(date) { [date.clone()] } else { (device.list_dates()?).0 }
+        let found: Vec<(str, pocket.Listing)> = []
+        for date in dates { found.push((date.clone(), device.list(date)?)) }
+        check_not_interrupted()?
+        found
+    } }?
+    let recordings: Vec<pocket.Recording> = []
+    let incomplete: Vec<str> = []
+    for (date, listing) in listings {
+        if !listing.complete {
+            ui.warn("the listing of $date did not finish; it may be missing recordings")
+            incomplete.push(date.clone())
+        }
+        for skipped in listing.skipped { ui.warn("skipped $skipped: its name is not safe to use as a file name") }
+        recordings.append_cloned(listing.recordings)
+    }
+    pocket.sort_chronologically(mut recordings)
+    if recordings.len() == 0 { ui.line("No recordings on the device.") } else {
+        for line in table(["Date", "Name", "Duration", "~Size", "Local"], [list_row(store, r) for r in recordings]) { ui.line(line) }
+        ui.line("\n${recordings.len()} recording(s)")
+    }
+    let listed: Vec<Json> = []
+    for r in recordings {
+        let fields = recording_fields(r)
+        fields.push(("local", Json.text(local_state(store, r))))
+        listed.push(Json.object(fields))
+    }
+    ui.emit(Json.object([("recordings", Json.list(listed)), ("incomplete_dates", Json.texts(incomplete))]))
+}
+
+priv fn list_row(store: pocket.Store, r: pocket.Recording) -> Vec<str> needs { std.sys.Fs, std.Log } { [r.id.date.clone(), r.id.name.clone(), r.duration_label(), "${pocket.group_thousands(r.estimated_bytes() / 1024)} KB", local_state(store, r)] }

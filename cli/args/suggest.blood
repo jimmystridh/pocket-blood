@@ -1,0 +1,58 @@
+/// Finding what the user probably meant.
+namespace pocket_cli
+
+/// How alike `a` and `b` are, from 0 to 1: the Jaro similarity.
+pub fn similarity(a: str, b: str) -> f64 {
+    let (left, right) = (a.len(), b.len())
+    if left == 0 && right == 0 { return 1.0 }
+    if left == 0 || right == 0 { return 0.0 }
+    let half: u64 = std.num.max<u64>(left, right) / 2
+    let reach: u64 = if half > 0 { half - 1 } else { 0 }
+    let left_matched: Vec<bool> = Vec.filled(left, false)
+    let right_matched: Vec<bool> = Vec.filled(right, false)
+    let matches: u64 = 0
+    for i in 0..left {
+        let from: u64 = if i > reach { i - reach } else { 0 }
+        for j in from..std.num.min<u64>(right, i + reach + 1) {
+            if !right_matched[j] && a.byte(i) == b.byte(j) {
+                left_matched[i] = true
+                right_matched[j] = true
+                matches += 1
+                break
+            }
+        }
+    }
+    if matches == 0 { return 0.0 }
+    let out_of_order: u64 = 0
+    let j: u64 = 0
+    for i in 0..left {
+        if !left_matched[i] { continue }
+        while !right_matched[j] { j += 1 }
+        if a.byte(i) != b.byte(j) { out_of_order += 1 }
+        j += 1
+    }
+    let shared = matches.to_f64()
+    (shared / left.to_f64() + shared / right.to_f64() + (matches - out_of_order / 2).to_f64() / shared) / 3.0
+}
+
+/// The `known` words like `given`, the most alike last.
+pub fn similar_to(given: str, known: Vec<str>) -> Vec<str> {
+    let scores: Vec<f64> = []
+    let found: Vec<str> = []
+    for word in known {
+        let score = similarity(given, word)
+        if score <= 0.7 { continue }
+        let at = scores.len()
+        while at > 0 && scores[at - 1] > score { at -= 1 }
+        try {
+            scores.insert(at, score)?
+            found.insert(at, word.clone())?
+        } catch { NotFound { .. } => {} }
+    }
+    found
+}
+
+pub fn most_similar_to(given: str, known: Vec<str>) -> Option<str> {
+    let found = similar_to(given, known)
+    found.try_pop()
+}

@@ -1,0 +1,103 @@
+/// `delete`, and the `--delete-after` of `download-all` and `wifi-transfer`.
+namespace pocket_cli
+
+/// What a deletion run did.
+pub struct Deleted {
+    /// Every recording asked for was deleted and confirmed.
+    pub complete: bool
+    pub deleted: u64
+    pub json: Json
+}
+
+/// Says what became of `r`; returns the word for it in JSON.
+priv fn report_deletion(ui: Ui, r: pocket.Recording, outcome: pocket.Deletion) -> str needs { std.sys.Stdio } {
+    match outcome {
+        .Deleted => {
+            ui.success("  Deleted ${r.id}")
+            "deleted"
+        }
+        .StillListed => {
+            ui.error("  ${r.id} is still on the device.")
+            "still_listed"
+        }
+        .Unconfirmed => {
+            ui.warn("could not confirm that ${r.id} was deleted; check with `pocket list`")
+            "unconfirmed"
+        }
+        .NotListed => {
+            ui.error("  Could not list ${r.id.date}; kept ${r.id}.")
+            "not_listed"
+        }
+        .NotOnDevice => {
+            ui.error("  ${r.id} is not on the device.")
+            "not_on_device"
+        }
+        .Changed { listed_s } => {
+            ui.warn("keeping ${r.id}: the device now lists ${listed_s}s, the copy is of ${r.duration_s}s")
+            "changed"
+        }
+    }
+}
+
+priv fn deleted_json(deleted: u64, outcomes: Vec<Json>) -> Json { Json.object([("deleted", Json.number(deleted)), ("outcomes", Json.list(outcomes))]) }
+
+priv fn delete_each(ctx: Ctx, recordings: Vec<pocket.Recording>) -> Deleted needs { CommandServices } fails { Failure, pocket.Error } {
+    let (address, key) = ctx.device()?
+    let ui = ctx.ui
+    let outcomes: Vec<Json> = []
+    let report = pocket.delete_recordings(address, key, recordings, pocket.Timing {}) { r, outcome => if !Interrupts.pending() {
+        let fields = recording_fields(r)
+        fields.push(("outcome", Json.text(report_deletion(ui, r, outcome))))
+        outcomes.push(Json.object(fields))
+    } }?
+    check_not_interrupted()?
+    Deleted { complete: report.all_deleted(), deleted: report.deleted(), json: deleted_json(report.deleted(), outcomes) }
+}
+
+/// Deletes from the device every recording with a complete, verified copy in `store`.
+pub fn delete_downloaded(ctx: Ctx, store: pocket.Store, since: Option<str>, assume_yes: bool) -> Deleted needs { CommandServices } fails { Failure, pocket.Error } {
+    let (address, key) = ctx.device()?
+    let turn = ctx.take_turn("delete")?
+    defer turn.end()
+    let ui = ctx.ui
+    ui.line(ui.paint("\nRemoving downloaded recordings from the device...", .Bold))
+    let options = pocket.CleanupOptions { since: since.clone() }
+    let candidates = pocket.find_downloaded(address, key, store, options) catch {
+        pocket.Error.KeyRejected => fail pocket.Error.KeyRejected
+        e => {
+            check_not_interrupted()?
+            ui.error("could not reach the device to delete recordings: $e")
+            ui.warn("nothing was deleted; run `pocket delete --downloaded` once it connects again")
+            fail Failure.Reported
+        }
+    }
+    check_not_interrupted()?
+    for r in candidates.kept { ui.warn("keeping ${r.id} (no copy in ${store.root} that its download verified for this size and duration)") }
+    let count = candidates.deletable.len()
+    if count == 0 {
+        ui.note("Nothing to delete.")
+        return Deleted { complete: true, deleted: 0, json: deleted_json(0, []) }
+    }
+    if !assume_yes {
+        for r in candidates.deletable { ui.line("  $r") }
+        if !Prompter.confirm("Delete these $count recording(s) from the device? This cannot be undone", false)? { fail failure("aborted; nothing deleted") }
+    }
+    let done = delete_each(ctx, candidates.deletable)?
+    ui.line(ui.paint("${done.deleted} of $count recording(s) deleted from the device.", .Bold))
+    done
+}
+
+pub fn run_delete(ctx: Ctx) needs { CommandServices } fails { Failure, pocket.Error } {
+    let deleted = if ctx.args.flag("downloaded") { delete_downloaded(ctx, ctx.store(), since_from_flags(ctx)?, ctx.args.flag("yes"))? } else { delete_one_recording(ctx)? }
+    ctx.ui.emit(deleted.json)
+    if !deleted.complete { fail .Reported }
+}
+
+priv fn delete_one_recording(ctx: Ctx) -> Deleted needs { CommandServices } fails { Failure, pocket.Error } {
+    if ctx.args.text("date") is .None || ctx.args.text("timestamp") is .None { fail failure("pass --date and --timestamp, or --downloaded") }
+    let recording = recording_from_flags(ctx)?
+    if !ctx.args.flag("yes") && !Prompter.confirm("Delete ${recording.id} from the device? This cannot be undone", false)? { fail failure("aborted; nothing deleted") }
+    let turn = ctx.take_turn("delete")?
+    defer turn.end()
+    delete_each(ctx, [recording])?
+}

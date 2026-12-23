@@ -1,0 +1,309 @@
+namespace pocket_ble
+
+priv const LIMIT: u64 = 20 * pocket.SECOND
+
+/// How connecting fails.
+priv fn connect_failure(timeout: u64) -> str needs { pocket.Radio } { try { let link = pocket.Radio.connect(FAKE_ADDRESS, timeout)?; "connected as ${link.raw}" } catch { e => "$e" } }
+
+/// What a search finds.
+priv fn search_result() -> str needs { pocket.Radio } { try { if pocket.Radio.find(FAKE_ADDRESS, LIMIT)? is .Some(_) { "it" } else { "nothing there" } } catch { e => "$e" } }
+
+priv fn connected() -> pocket.LinkId needs { pocket.Radio } fails { pocket.Error } { pocket.Radio.connect(FAKE_ADDRESS, LIMIT)? }
+
+priv fn calls_of(script: std.sync.Shared<std.sync.Mutex<Script>>) -> Vec<str> {
+    std.sync.Shared.with_mutex<Script, Vec<str>>(script, { (mut s: Script) -> Vec<str> => s.calls.clone() })
+}
+
+priv fn times_called(script: std.sync.Shared<std.sync.Mutex<Script>>, name: str) -> u64 {
+    let calls = calls_of(script)
+    let times: u64 = 0
+    for call in calls { if call == name { times += 1 } }
+    times
+}
+
+/// Every object the system gave out has been released, once.
+priv fn assert_nothing_kept(script: std.sync.Shared<std.sync.Mutex<Script>>) {
+    let (given, released): (Vec<u64>, Vec<u64>) = ([], [])
+    scripted(script, { (mut s: Script) -> () => given = s.given.clone(); released = s.released.clone() })
+    given.sort_by(|a, b| a.cmp(b))
+    released.sort_by(|a, b| a.cmp(b))
+    assert released == given
+}
+
+test "a scan lists what advertised and lets every object go" {
+    let script = new_script(Script {})
+    defer std.sync.Shared.release_mutex(move script)
+    provide { std.sys.Clock.Test, System.Fake(script), CoreBluetooth } {
+        let found = pocket.Radio.scan(5 * pocket.SECOND)?
+        assert found == [pocket.Advertisement { address: FAKE_ADDRESS, name: .Some("PKT01"), rssi: .Some(-50) }]
+        assert calls_of(script) == ["start", "scan", "stop scan"]
+        assert_nothing_kept(script)
+    }
+}
+
+test "an adapter that cannot be used says why" {
+    let cases: Vec<(i64, bool, str)> = [(4, true, "Bluetooth is off"), (2, true, "no Bluetooth adapter found"), (3, true, "Permission denied"), (5, false, "Permission denied"), (0, true, "Bluetooth was not ready within 60s")]
+    for (power, is_permitted, reason) in cases {
+        let script = new_script(Script { power, is_permitted })
+        defer std.sync.Shared.release_mutex(move script)
+        provide { std.sys.Clock.Test, System.Fake(script), CoreBluetooth } {
+            let said = try { let _ = pocket.Radio.scan(pocket.SECOND)?; "it worked" } catch { pocket.Error.NoAdapter { reason } => reason.clone(), e => "$e" }
+            assert said == reason
+            assert !calls_of(script).contains("scan")
+        }
+    }
+}
+
+test "a device is found once it advertises, whatever the case of its address" {
+    let script = new_script(Script {})
+    defer std.sync.Shared.release_mutex(move script)
+    provide { std.sys.Clock.Test, System.Fake(script), CoreBluetooth } {
+        let found = pocket.Radio.find(pocket.ascii_lower(FAKE_ADDRESS), LIMIT)?
+        assert found is .Some(_)
+        assert std.sys.Clock.now() < pocket.SECOND
+        assert_nothing_kept(script)
+        scripted(script, { (mut s: Script) -> () => s.is_advertising = false })
+        let gone = pocket.Radio.find(FAKE_ADDRESS, LIMIT)?
+        assert gone is .None
+        assert std.sys.Clock.now() >= LIMIT
+        assert connect_failure(LIMIT) == "${pocket.Error.DeviceNotFound { address: FAKE_ADDRESS }}"
+    }
+}
+
+test "connecting discovers the device, subscribes to its replies and closes cleanly" {
+    let script = new_script(Script {})
+    defer std.sync.Shared.release_mutex(move script)
+    provide { std.sys.Clock.Test, System.Fake(script), CoreBluetooth } {
+        let link = connected()?
+        assert calls_of(script) == ["start", "scan", "stop scan", "connect", "services", "characteristics", "notify", "on $FAKE_COMMAND"]
+        pocket.Radio.write_command(link, "APP&BAT")?
+        pocket.Radio.set_audio_subscription(link, true)?
+        pocket.Radio.set_audio_subscription(link, true)?
+        pocket.Radio.set_audio_subscription(link, false)?
+        pocket.Radio.disconnect(link)?
+        assert calls_of(script)[8..] == ["notify", "on $FAKE_AUDIO", "notify", "off $FAKE_AUDIO", "notify", "off $FAKE_COMMAND", "cancel"]
+        scripted(script, { (mut s: Script) -> () => assert s.written == ["APP&BAT"] })
+        assert_nothing_kept(script)
+        pocket.Radio.disconnect(link)?
+    }
+}
+
+test "the permission, which is slow to ask for, is asked for once while the adapter stays on" {
+    let script = new_script(Script {})
+    defer std.sync.Shared.release_mutex(move script)
+    provide { std.sys.Clock.Test, System.Fake(script), CoreBluetooth } {
+        for _ in 0..3 { pocket.Radio.disconnect(connected()?)? }
+        scripted(script, { (mut s: Script) -> () => assert s.permission_checks == 1 })
+        let now = std.sys.Clock.now()
+        scripted(script, { (mut s: Script) -> () => s.is_permitted = false; s.report(.PowerChanged { state: 3 }, now) })
+        assert search_result() == "${pocket.Error.NoAdapter { reason: PERMISSION_DENIED }}"
+    }
+}
+
+test "what the device sends comes in order with its arrival time, then the end, once" {
+    let script = new_script(Script {})
+    defer std.sync.Shared.release_mutex(move script)
+    provide { std.sys.Clock.Test, System.Fake(script), CoreBluetooth } {
+        let link = connected()?
+        let start = std.sys.Clock.now()
+        notify(script, pocket.UUID_COMMAND, "MCU&OK", pocket.MILLISECOND)
+        notify(script, pocket.UUID_APP_COMMAND, "not for us", 2 * pocket.MILLISECOND)
+        notify(script, pocket.UUID_AUDIO, "abc", 3 * pocket.MILLISECOND)
+        scripted(script, { (mut s: Script) -> () => s.report(.Disconnected { address: FAKE_ADDRESS }, start, 4 * pocket.MILLISECOND) })
+        pocket.pause(pocket.SECOND)
+        let deadline = std.sys.Clock.now() + pocket.SECOND
+        assert pocket.Radio.next_event(link, deadline) == .Some(pocket.Arrival { at: start + pocket.MILLISECOND, event: .Reply { text: "MCU&OK" } })
+        assert pocket.Radio.next_event(link, deadline) == .Some(pocket.Arrival { at: start + 3 * pocket.MILLISECOND, event: .Audio { bytes: std.bytes.of_str("abc") } })
+        let last = pocket.Radio.next_event(link, deadline)
+        assert last is .Some(end) && end.event is .Disconnected
+        assert std.sys.Clock.now() < deadline
+        assert pocket.Radio.next_event(link, deadline) is .None
+        assert std.sys.Clock.now() >= deadline
+        let said = try { pocket.Radio.write_command(link, "APP&BAT")?; "it worked" } catch { e => "$e" }
+        assert said == "${pocket.link_error("writing a command: Runtime Error: Peripheral no longer available")}"
+        pocket.Radio.disconnect(link)?
+        assert !calls_of(script).contains("cancel")
+        assert_nothing_kept(script)
+    }
+}
+
+test "an interrupt ends the next wait for an event, after what is ready" {
+    let script = new_script(Script {})
+    defer std.sync.Shared.release_mutex(move script)
+    provide { std.sys.Clock.Test, System.Fake(script), CoreBluetooth } {
+        let link = connected()?
+        notify(script, pocket.UUID_COMMAND, "MCU&OK")
+        pocket.Radio.interrupt(false)
+        let deadline = std.sys.Clock.now() + pocket.SECOND
+        assert pocket.Radio.next_event(link, deadline) is .Some(_)
+        assert pocket.Radio.next_event(link, deadline) is .None
+        assert std.sys.Clock.now() < deadline
+        assert pocket.Radio.next_event(link, deadline) is .None
+        assert std.sys.Clock.now() >= deadline
+    }
+}
+
+test "the adapter going off ends the connection" {
+    let script = new_script(Script {})
+    defer std.sync.Shared.release_mutex(move script)
+    provide { std.sys.Clock.Test, System.Fake(script), CoreBluetooth } {
+        let link = connected()?
+        let now = std.sys.Clock.now()
+        scripted(script, { (mut s: Script) -> () => s.report(.PowerChanged { state: 4 }, now) })
+        let last = pocket.Radio.next_event(link, now + pocket.SECOND)
+        assert last is .Some(end) && end.event is .Disconnected
+        assert connect_failure(LIMIT) == "${pocket.Error.NoAdapter { reason: "Bluetooth is off" }}"
+    }
+}
+
+/// Has the adapter go off and come back, as around the Mac's sleep.
+priv fn sleep_and_wake(script: std.sync.Shared<std.sync.Mutex<Script>>, delay: u64 = 0) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    scripted(script, { (mut s: Script) -> () =>
+        s.report(.PowerChanged { state: 4 }, now, delay)
+        s.report(.PowerChanged { state: 5 }, now, delay + pocket.SECOND)
+    })
+}
+
+test "a device the system still holds after the Mac slept is let go of and found again" {
+    let script = new_script(Script {})
+    defer std.sync.Shared.release_mutex(move script)
+    provide { std.sys.Clock.Test, System.Fake(script), CoreBluetooth } {
+        let link = connected()?
+        sleep_and_wake(script)
+        let last = pocket.Radio.next_event(link, std.sys.Clock.now() + pocket.SECOND)
+        assert last is .Some(end) && end.event is .Disconnected
+        pocket.Radio.disconnect(link)?
+        pocket.pause(2 * pocket.SECOND)
+
+        let again = connected()?
+        pocket.Radio.disconnect(again)?
+        assert times_called(script, "renew") == 1
+    }
+}
+
+test "a search under way when the Mac sleeps goes on after it wakes" {
+    let script = new_script(Script { is_held: true })
+    defer std.sync.Shared.release_mutex(move script)
+    provide { std.sys.Clock.Test, System.Fake(script), CoreBluetooth } {
+        sleep_and_wake(script, pocket.SECOND)
+        assert pocket.Radio.find(FAKE_ADDRESS, LIMIT)? is .Some(_)
+        assert times_called(script, "scan") == 2
+    }
+}
+
+test "a write the system never takes is given up on and not sent" {
+    let script = new_script(Script {})
+    defer std.sync.Shared.release_mutex(move script)
+    provide { std.sys.Clock.Test, System.Fake(script), CoreBluetooth } {
+        let link = connected()?
+        scripted(script, { (mut s: Script) -> () => s.takes_writes = false })
+        let started = std.sys.Clock.now()
+        let said = try { pocket.Radio.write_command(link, "APP&BAT")?; "it worked" } catch { e => "$e" }
+        assert said == "${pocket.link_error("a command did not go out within 10s")}"
+        assert std.sys.Clock.now() - started >= WRITE_LIMIT
+        scripted(script, { (mut s: Script) -> () => assert s.written.is_empty() })
+    }
+}
+
+test "a connection that fails says at what and lets the device go" {
+    let cases: Vec<(Script, str)> = [
+        (Script { silent: ["connect"] }, "connecting timed out after 20s"),
+        (Script { failing: ["connect"] }, "connecting: Runtime Error: it broke"),
+        (Script { silent: ["services"] }, "discovering services: Timed out after 20s"),
+        (Script { silent: ["characteristics"] }, "discovering services: Timed out after 20s"),
+        (Script { is_pocket: false, silent: ["descriptors"] }, "discovering services: Timed out after 20s"),
+        (Script { failing: ["services"] }, "discovering services: Runtime Error: it broke"),
+        (Script { is_pocket: false }, "characteristic ${pocket.UUID_COMMAND} not found; is this a Pocket?"),
+        (Script { failing: ["notify"] }, "subscribing to replies: Runtime Error: it broke"),
+        (Script { silent: ["notify", "cancel"] }, "subscribing to replies: Timed out after 30s"),
+    ]
+    for (setup, message) in move cases {
+        let script = new_script(move setup)
+        defer std.sync.Shared.release_mutex(move script)
+        provide { std.sys.Clock.Test, System.Fake(script), CoreBluetooth } {
+            assert connect_failure(LIMIT) == "${pocket.link_error(message)}"
+            assert_nothing_kept(script)
+        }
+    }
+}
+
+test "raw access reads, writes and hears every characteristic" {
+    let script = new_script(Script {})
+    defer std.sync.Shared.release_mutex(move script)
+    provide { std.sys.Clock.Test, System.Fake(script), CoreBluetooth } {
+        let link = pocket.Gatt.open_gatt(FAKE_ADDRESS, LIMIT)?
+        assert !calls_of(script).contains("notify")
+        let services = pocket.Gatt.services(link)
+        assert [s.uuid.clone() for s in services] == [pocket.UUID_POCKET_SERVICE, pocket.UUID_BATTERY_SERVICE]
+        assert services[1].characteristics == [pocket.Characteristic { uuid: pocket.UUID_BATTERY_LEVEL, properties: pocket.GattProperties { read: true, write: true, notify: true }, descriptors: ["00002902-0000-1000-8000-00805f9b34fb"] }]
+
+        // A notification that arrived before the read is not its answer.
+        let now = std.sys.Clock.now()
+        scripted(script, { (mut s: Script) -> () => s.report(.Value { address: FAKE_ADDRESS, place: fake_place(FAKE_BATTERY), data: [79], error: .None }, now) })
+        assert pocket.Gatt.read_value(link, pocket.UUID_BATTERY_LEVEL)? == [80]
+        let waiting = pocket.Gatt.next_notification(link, now + LIMIT)
+        assert waiting is .Arrived { notification, .. } && notification.data == [79]
+
+        pocket.Gatt.subscribe(link, pocket.UUID_AUDIO)?
+        pocket.Gatt.write_value(link, pocket.UUID_BATTERY_LEVEL, [65], false)?
+        assert calls_of(script).contains("write")
+        let said = try { pocket.Gatt.subscribe(link, pocket.UUID_UART_RX)?; "it worked" } catch { e => "$e" }
+        assert said == "${pocket.link_error("characteristic ${pocket.UUID_UART_RX} not found")}"
+
+        assert pocket.Gatt.next_notification(link, std.sys.Clock.now() + pocket.SECOND) is .Nothing
+        pocket.Gatt.close_gatt(link)?
+        assert pocket.Gatt.next_notification(link, std.sys.Clock.now() + pocket.SECOND) is .Disconnected
+        assert_nothing_kept(script)
+    }
+}
+
+test "raw access reports what the device refuses" {
+    let script = new_script(Script { failing: ["read", "write", "notify"] })
+    defer std.sync.Shared.release_mutex(move script)
+    provide { std.sys.Clock.Test, System.Fake(script), CoreBluetooth } {
+        let link = pocket.Gatt.open_gatt(FAKE_ADDRESS, LIMIT)?
+        let read = try { let _ = pocket.Gatt.read_value(link, pocket.UUID_BATTERY_LEVEL)?; "it worked" } catch { e => "$e" }
+        let written = try { pocket.Gatt.write_value(link, pocket.UUID_BATTERY_LEVEL, [65], true)?; "it worked" } catch { e => "$e" }
+        let subscribed = try { pocket.Gatt.subscribe(link, pocket.UUID_BATTERY_LEVEL)?; "it worked" } catch { e => "$e" }
+        assert [read, written, subscribed] == ["${pocket.link_error("reading: Runtime Error: it broke")}", "${pocket.link_error("writing: Runtime Error: it broke")}", "${pocket.link_error("subscribing: Runtime Error: it broke")}"]
+    }
+}
+
+priv fn interrupt_after(delay: u64, give_up: bool) needs { pocket.Radio, std.sys.Clock } {
+    pocket.pause(delay)
+    pocket.Radio.interrupt(give_up)
+}
+
+test "another task can end a wait, a search and a connection under way" {
+    let script = new_script(Script {})
+    defer std.sync.Shared.release_mutex(move script)
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, System.Fake(script), CoreBluetooth } {
+        let started = std.sys.Clock.now()
+        let link = connected()?
+        scope {
+            let other = fork { interrupt_after(30 * pocket.MILLISECOND, false) }
+            assert pocket.Radio.next_event(link, started + LIMIT) is .None
+            std.tasks.Task.join_ok(move other)
+        }
+        pocket.Radio.disconnect(link)?
+
+        scripted(script, { (mut s: Script) -> () => s.is_advertising = false })
+        scope {
+            let other = fork { interrupt_after(30 * pocket.MILLISECOND, true) }
+            let found = search_result()
+            std.tasks.Task.join_ok(move other)
+            assert found == "nothing there"
+        }
+
+        scripted(script, { (mut s: Script) -> () => s.is_advertising = true; s.silent.push("connect") })
+        scope {
+            let other = fork { interrupt_after(50 * pocket.MILLISECOND, true) }
+            assert connect_failure(LIMIT) == "${pocket.Error.DeviceNotFound { address: FAKE_ADDRESS }}"
+            std.tasks.Task.join_ok(move other)
+        }
+        assert calls_of(script).contains("cancel")
+        assert std.sys.Clock.now() - started < 5 * pocket.SECOND
+        assert_nothing_kept(script)
+    }
+}

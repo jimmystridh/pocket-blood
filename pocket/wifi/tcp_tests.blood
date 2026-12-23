@@ -1,0 +1,75 @@
+/// The TCP transfer socket against a listener on this machine's loopback address.
+namespace pocket
+
+/// What a read gave, in a word.
+priv fn read_words(socket: SocketId, max: u64, wait: u64) -> str needs { TransferSocket, std.sys.Clock } {
+    let read = TransferSocket.read(socket, max, std.sys.Clock.now() + wait) catch { e => return "$e" }
+    match read { .Data { bytes } => std.text.from_utf8_lossy(bytes), .Closed => "closed", .TimedOut => "timed out" }
+}
+
+test "a connection delivers what was sent, waits for more, and tells its end" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { TransferSocket.Tcp(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), SECOND) } {
+            let socket = TransferSocket.dial()?
+            defer TransferSocket.close(socket)
+            let device = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move device)
+            let started = std.sys.Clock.now()
+            assert read_words(socket, 100, 50 * MILLISECOND) == "timed out"
+            assert std.sys.Clock.now() - started >= 50 * MILLISECOND
+            assert read_words(socket, 100, 0) == "timed out"
+            std.sys.Net.send(device, std.bytes.of_str("hello, pocket"))?
+            assert read_words(socket, 5, SECOND) == "hello"
+            assert read_words(socket, 100, SECOND) == ", pocket"
+            std.sys.Net.shutdown_write(device)?
+            assert read_words(socket, 100, SECOND) == "closed"
+        }
+    }
+}
+
+test "a file arrives over TCP whole, with its marker" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.Log.Null, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let size: u64 = 3_000_000
+        provide { TransferSocket.Tcp(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), SECOND) } {
+            let socket = TransferSocket.dial()?
+            defer TransferSocket.close(socket)
+            let device = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move device)
+            let whole = scope {
+                let sender: std.tasks.Task<bool, std.tasks.NoError> = fork { send_file(device, size) }
+                let received = try {
+                    let file = receive_file(socket, size, ReceiveOptions {}, { _ => }, { => .Some(std.sys.Clock.now() + 200 * MILLISECOND) })?
+                    file.marker_ok && file.data == mp3_file(size)
+                } catch { WifiStopped {} => false, _ => false }
+                std.tasks.Task.join_ok(move sender) && received
+            }
+            assert whole
+        }
+    }
+}
+
+priv fn send_file(device: std.os.Fd, size: u64) -> bool needs { std.sys.Net } {
+    try {
+        std.sys.Net.send(device, mp3_file(size))?
+        std.sys.Net.send(device, END_MARKER)?
+        true
+    } catch { _ => false }
+}
+
+test "a refused connection says so" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        let port = std.sys.Net.local_port(listener) catch { _ => 0 }
+        std.sys.Net.close_quiet(move listener)
+        provide { TransferSocket.Tcp(std.sys.SocketAddr.localhost(port), SECOND) } {
+            let refusal = try { let _ = TransferSocket.dial()?; "" } catch { e => io_message(e) }
+            assert refusal == "Connection refused (os error 61)"
+        }
+    }
+}
+
+test "the transfer socket is where the protocol says" { assert transfer_socket_address().text() == "192.168.200.1:8475" }

@@ -1,0 +1,158 @@
+/// The GATT diagnostics against the simulated device, on a clock that moves only when something
+/// waits.
+namespace pocket
+
+priv const LOGIN: str = "APP&SK&SIMKEY0123456789"
+
+priv fn open_sim() -> LinkId needs { Gatt } fails { Error } { Gatt.open_gatt(SIM_ADDRESS, 5 * SECOND)? }
+
+test "properties print short and long" {
+    let p = GattProperties { read: true, write_without_response: true, notify: true }
+    assert p.short() == "R Wn N"
+    assert p.names() == ["read", "write-without-response", "notify"]
+    assert p.writable() && p.notifies()
+}
+
+test "hints follow upstream" {
+    assert GattProperties { notify: true }.hint() == .Some("possible audio stream")
+    assert GattProperties { write: true, notify: true }.hint() == .Some("bidirectional (control?)")
+    assert GattProperties { write: true }.hint() == .Some("write-only (command?)")
+    assert GattProperties {}.hint() is .None
+    assert GattProperties { write_without_response: true }.hint() is .None
+}
+
+test "names and short forms" {
+    assert short_uuid(UUID_BATTERY_LEVEL) == "2A19"
+    assert short_uuid(UUID_COMMAND) == "001120A3"
+    assert service_name(UUID_BATTERY_SERVICE) == .Some("Battery Service")
+    assert service_name(UUID_POCKET_SERVICE) == .Some("Pocket")
+    assert service_name("0000180a-0000-1000-8000-00805f9b34fb") == .Some("Device Information")
+    assert characteristic_name(UUID_DEVICE_NAME) == .Some("Device Name")
+    assert characteristic_name(UUID_AUDIO) == .Some("Pocket audio")
+    assert characteristic_name("00000000-0000-0000-0000-000000000001") is .None
+}
+
+test "UUIDs are read in every form" {
+    assert parse_uuid("2A19") == .Some(UUID_BATTERY_LEVEL)
+    assert parse_uuid("0000FFD1") == .Some(UUID_UART_TX)
+    assert parse_uuid("001120A3-2233-4455-6677-889912345678") == .Some(UUID_COMMAND)
+    assert parse_uuid("001120a322334455667788991234567 8") is .None
+    assert parse_uuid("001120a3223344556677889912345678") == .Some(UUID_COMMAND)
+    assert parse_uuid("001120a1-2233-4455-6677-889912345678") == .Some(UUID_AUDIO)
+    assert parse_uuid("e49a25f8-f69a-11e8-8eb2-f2801f1b9fd1") == .Some(UUID_CUSTOM2_SERVICE)
+    for bad in ["", "2A1", "zz19", "001120A3-2233-4455-6677-88991234567", "éé"] { assert parse_uuid(bad) is .None }
+}
+
+test "bytes are shown as hex and text" {
+    assert describe_bytes(std.bytes.of_str("MCU&B"), 32) == "4d 43 55 26 42  [MCU&B]"
+    assert describe_bytes([0, 1, 0x41], 2) == "00 01...  [.....]"
+    assert as_text(std.bytes.of_str("PKT01\0\0")) == .Some("PKT01")
+    assert as_text([0x50]) == .Some("P")
+    assert as_text([0xff, 0]) is .None
+    assert as_text([1]) is .None
+    assert as_text([0, 0]) is .None
+}
+
+test "MP3 starts at the first sync word" {
+    assert mp3_from([0, 0, 0xff, 0xf3, 1]) == .Some([0xff, 0xf3, 1])
+    assert mp3_from(Vec.filled(300, 0u8)) is .None
+}
+
+priv fn value_of(explored: Vec<ExploredService>, uuid: str) -> Option<Result<Vec<u8>, str>> {
+    for service in explored { for e in service.characteristics { if e.characteristic.uuid == uuid { return e.value.clone() } } }
+    .Some(.Err("not listed"))
+}
+
+test "explore reads what can be read" {
+    provide { std.sys.Clock.Test, Radio.Sim(SimSetup {}), Gatt.Sim } {
+        let link = open_sim()?
+        let explored = explore(link)
+        assert value_of(explored, UUID_DEVICE_NAME) == .Some(.Ok(std.bytes.of_str("PKT01_GREY_SIM00001")))
+        assert value_of(explored, UUID_BATTERY_LEVEL) == .Some(.Ok([80]))
+        assert value_of(explored, UUID_AUDIO) is .None
+        assert [1u64 for s in explored if s.uuid == UUID_POCKET_SERVICE].len() == 1
+        Gatt.close_gatt(link)?
+        assert !SimDevice.is_connected()
+    }
+}
+
+test "sniff collects what arrives" {
+    provide { std.sys.Clock.Test, Radio.Sim(SimSetup {}), Gatt.Sim } {
+        let link = open_sim()?
+        let started = std.sys.Clock.now()
+        let written = false
+        let seen: u64 = 0
+        let sniffed = sniff(link, 2 * SECOND, [UUID_UART_RX], || {
+            if !written && std.sys.Clock.now() >= started + 100 * MILLISECOND {
+                written = true
+                Gatt.write_value(link, UUID_COMMAND, std.bytes.of_str(LOGIN), false) catch { _ => { written = false } }
+            }
+            false
+        }, { _ => seen += 1 })
+        assert written
+        assert sniffed.subscribed.contains(UUID_AUDIO)
+        assert !sniffed.subscribed.contains(UUID_UART_RX)
+        assert !sniffed.disconnected
+        let .Some(busiest) = sniffed.busiest() else { assert false; return }
+        assert busiest.characteristic == UUID_COMMAND
+        assert std.text.from_utf8_lossy(busiest.data).starts_with("MCU&SK&OK")
+        assert busiest.packets == seen
+        assert sniffed.elapsed == 2 * SECOND
+    }
+}
+
+test "sniff reports a dropped connection" {
+    provide { std.sys.Clock.Test, Radio.Sim(SimSetup {}), Gatt.Sim } {
+        let sniffed = sniff(open_sim()?, 5 * SECOND, [], || { false }, { _ => {} })
+        assert sniffed.refused == [(UUID_UART_RX, "the device dropped the connection")]
+        assert sniffed.disconnected
+        assert sniffed.elapsed < 5 * SECOND
+    }
+}
+
+test "sniff stops when asked" {
+    provide { std.sys.Clock.Test, Radio.Sim(SimSetup {}), Gatt.Sim } {
+        let link = open_sim()?
+        let started = std.sys.Clock.now()
+        let sniffed = sniff(link, 30 * SECOND, [UUID_UART_RX], || { std.sys.Clock.now() >= started + SECOND }, { _ => {} })
+        assert sniffed.elapsed == SECOND
+        assert !sniffed.disconnected
+        assert sniffed.busiest() is .None
+    }
+}
+
+test "streams are kept per characteristic, and the busiest is the one with most data" {
+    let sniffed = Sniffed {}
+    sniffed.add(GattNotification { characteristic: UUID_COMMAND, data: [1, 2] })
+    sniffed.add(GattNotification { characteristic: UUID_AUDIO, data: [3] })
+    sniffed.add(GattNotification { characteristic: UUID_AUDIO, data: [4, 5, 6] })
+    assert [s.characteristic.clone() for s in sniffed.streams] == [UUID_AUDIO, UUID_COMMAND]
+    assert sniffed.busiest() == .Some(SniffedStream { characteristic: UUID_AUDIO, packets: 2, data: [3, 4, 5, 6], last: [4, 5, 6] })
+}
+
+test "probe collects the answers to a write" {
+    provide { std.sys.Clock.Test, Radio.Sim(SimSetup {}), Gatt.Sim } {
+        let link = open_sim()?
+        assert subscribe_all(link, [UUID_UART_RX]).len() == 3
+        let commands = [c.clone() for c in writable_characteristics(link) if c.uuid == UUID_COMMAND]
+        assert commands.len() == 1
+        let responses = probe(link, commands[0], std.bytes.of_str(LOGIN), SECOND)?
+        assert responses.len() == 1
+        assert std.text.from_utf8_lossy(responses[0].notification.data).starts_with("MCU&SK&OK")
+        assert responses[0].after < SECOND
+
+        let started = std.sys.Clock.now()
+        assert probe(link, commands[0], [0], 500 * MILLISECOND)? == []
+        assert std.sys.Clock.now() - started == 500 * MILLISECOND
+    }
+}
+
+test "a dropped connection stays reported" {
+    provide { std.sys.Clock.Test, Radio.Sim(SimSetup {}), Gatt.Sim } {
+        let link = open_sim()?
+        SimDevice.drop_link()
+        assert Gatt.next_notification(link, std.sys.Clock.now() + SECOND) is .Disconnected
+        assert Gatt.next_notification(link, std.sys.Clock.now() + SECOND) is .Disconnected
+        assert std.sys.Clock.now() == 0
+    }
+}

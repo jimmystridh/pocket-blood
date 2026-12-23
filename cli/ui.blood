@@ -1,0 +1,76 @@
+/// What the user sees.
+///
+/// Results go to stdout: text, or with `--json` one JSON document. Notes, warnings, errors and
+/// progress go to stderr, so `--json` output stays clean for scripts.
+namespace pocket_cli
+
+/// How text is drawn on a terminal.
+@derive(Copy, Eq)
+pub enum Style { Plain, Bold, Dim, Green, Yellow, Red, Cyan, Blue }
+
+priv fn Style.code(s: Style) -> str {
+    match s {
+        .Plain => ""
+        .Bold => "1"
+        .Dim => "2"
+        .Green => "32"
+        .Yellow => "33"
+        .Red => "31"
+        .Cyan => "36"
+        .Blue => "34"
+    }
+}
+
+/// How to use the output streams. `color` and `progress` only make sense on a terminal, `width`
+/// characters wide.
+@derive(Copy)
+pub struct Ui { pub json: bool = false, pub color: bool = false, pub progress: bool = false, pub width: u64 = 100 }
+
+/// `text` in `style`, if colors are on.
+pub fn Ui.paint(ui: Ui, text: str, style: Style) -> str { if ui.color && style != .Plain { "\x1b[${style.code()}m$text\x1b[0m" } else { text.clone() } }
+
+pub fn write_err(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_err_bytes(std.bytes.of_str(text)) catch { _ => {} } }
+
+pub fn write_out(bytes: [u8]) needs { std.sys.Stdio } { std.sys.Stdio.write_out(bytes) catch { _ => {} } }
+
+/// A line on stderr: what is happening.
+pub fn Ui.note(ui: Ui, text: str) needs { std.sys.Stdio } { write_err("${ui.paint(text, .Dim)}\n") }
+
+/// A line on stderr that is good news.
+pub fn Ui.success(ui: Ui, text: str) needs { std.sys.Stdio } { write_err("${ui.paint(text, .Green)}\n") }
+
+pub fn Ui.warn(ui: Ui, text: str) needs { std.sys.Stdio } { write_err("${ui.paint("warning:", .Yellow)} $text\n") }
+
+pub fn Ui.error(ui: Ui, text: str) needs { std.sys.Stdio } { write_err("${ui.paint("error:", .Red)} $text\n") }
+
+/// A line of the result, unless the result is JSON.
+pub fn Ui.line(ui: Ui, text: str) needs { std.sys.Stdio } { if !ui.json { write_out(std.bytes.of_str("$text\n")) } }
+
+/// The result as JSON, if the result is JSON.
+pub fn Ui.emit(ui: Ui, value: Json) needs { std.sys.Stdio } { if ui.json { write_out(std.bytes.of_str("${value.pretty()}\n")) } }
+
+/// One JSON object on a line of its own, for streams of results (`watch`).
+pub fn Ui.emit_line(ui: Ui, value: Json) needs { std.sys.Stdio } { if ui.json { write_out(std.bytes.of_str("${value.compact()}\n")) } }
+
+/// How many characters of a terminal line `text` takes.
+pub fn char_count(text: str) -> u64 {
+    let count: u64 = 0
+    for i in 0..text.len() { if text.byte(i) & 0xc0 != 0x80 { count += 1 } }
+    count
+}
+
+pub fn padded(text: str, width: u64) -> str {
+    let len = char_count(text)
+    if len >= width { text.clone() } else { "$text${spaces(width - len)}" }
+}
+
+/// Lines of a table, columns padded to their widest cell.
+pub fn table(header: Vec<str>, rows: Vec<Vec<str>>) -> Vec<str> {
+    let widths: Vec<u64> = [char_count(h) for h in header]
+    for row in rows { for i in 0..std.num.min<u64>(row.len(), widths.len()) { widths[i] = std.num.max<u64>(widths[i], char_count(row[i])) } }
+    let lines: Vec<str> = [table_line(header, widths)]
+    for row in rows { lines.push(table_line(row, widths)) }
+    lines
+}
+
+priv fn table_line(cells: Vec<str>, widths: Vec<u64>) -> str { std.text.join([padded(cells[i], widths[i]) for i in 0..std.num.min<u64>(cells.len(), widths.len())], "  ").trim_end() }

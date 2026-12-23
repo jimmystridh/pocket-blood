@@ -1,0 +1,103 @@
+namespace pocket_tray
+
+priv fn idle_face(level: u8) -> Face { Face { level: .Some(level), look: .Idle } }
+
+priv fn pixel(pixels: [u8], x: u64, y: u64) -> (u8, u8, u8, u8) {
+    let at = (y * ICON_WIDTH + x) * 4
+    (pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3])
+}
+
+priv fn alpha(pixels: [u8], x: u64, y: u64) -> u8 { pixels[(y * ICON_WIDTH + x) * 4 + 3] }
+
+/// Mostly opaque pixels down a column right of the LED, inside the outline (rows 14 to 28).
+priv fn filled_rows(pixels: [u8]) -> u64 {
+    let rows: u64 = 0
+    for y in 14..29 { if alpha(pixels, 30, y) > 127 { rows += 1 } }
+    rows
+}
+
+priv const TOP_EDGE: u64 = 10
+
+test "the fill rises with the level" {
+    let levels: Vec<u64> = [filled_rows(draw_icon(idle_face(percent), .Dark)) for percent in [0u8, 10, 25, 50, 75, 100]]
+    for i in 1..levels.len() { assert levels[i - 1] <= levels[i] }
+    assert levels[0] < levels[3] && levels[3] < levels[5]
+    assert levels[0] >= 1
+    assert levels[5] == 15
+    assert draw_icon(idle_face(255), .Dark) == draw_icon(idle_face(100), .Dark)
+}
+
+test "the dark led is a dot above the fill and a hole in it" {
+    assert alpha(draw_icon(idle_face(10), .Dark), 11, 18) == 255
+    assert alpha(draw_icon(Face { level: .None, look: .Idle }, .Dark), 11, 18) == 255
+    assert alpha(draw_icon(idle_face(100), .Dark), 11, 18) == 0
+}
+
+test "the icon has an outline and a button" {
+    let pixels = draw_icon(idle_face(50), .Dark)
+    assert alpha(pixels, 30, TOP_EDGE) == 255
+    assert alpha(pixels, 23, 6) == 255
+    assert alpha(pixels, 10, 6) == 0
+    assert alpha(pixels, 2, 9) < 128
+}
+
+test "idle is a black template with smooth edges" {
+    let face = idle_face(60)
+    assert face.is_template()
+    let pixels = draw_icon(face, .Light)
+    assert pixels.len() == ICON_WIDTH * ICON_HEIGHT * 4
+    let smooth = false
+    for y in 0..ICON_HEIGHT { for x in 0..ICON_WIDTH {
+        let (r, g, b, a) = pixel(pixels, x, y)
+        assert r == 0 && g == 0 && b == 0
+        if a > 0 && a < 255 { smooth = true }
+    } }
+    assert smooth
+}
+
+test "out of reach the icon is faint and empty" {
+    let face = Face { level: .Some(90), look: .Offline }
+    assert face.is_template()
+    let pixels = draw_icon(face, .Dark)
+    assert filled_rows(pixels) == 0
+    let edge = alpha(pixels, 30, TOP_EDGE)
+    assert edge > 0 && edge < 128
+}
+
+test "recording lights the led dark red in a clear ring" {
+    let face = Face { level: .Some(100), look: .Recording }
+    assert !face.is_template()
+    for ink in [Ink.Dark, Ink.Light] {
+        let pixels = draw_icon(face, ink)
+        assert pixel(pixels, 13, 21) == (0x7a, 0x14, 0x14, 255)
+        assert alpha(pixels, 13, 16) == 0
+    }
+}
+
+test "a coloured card is drawn to suit the menu bar" {
+    let face = Face { level: .Some(50), look: .Paused }
+    assert pixel(draw_icon(face, .Dark), 30, TOP_EDGE) == (0, 0, 0, 255)
+    assert pixel(draw_icon(face, .Light), 30, TOP_EDGE) == (255, 255, 255, 255)
+    assert pixel(draw_icon(face, .Light), 13, 21) == (PAUSED_AMBER.r, PAUSED_AMBER.g, PAUSED_AMBER.b, 255)
+}
+
+@overflow(wrap)
+priv fn fnv_step(hash: u64, byte: u8) -> u64 { (hash ^ byte.to_u64()) * 0x100000001b3 }
+
+priv fn digest_of_all_levels(look: Look, ink: Ink) -> u64 {
+    let hash: u64 = 0xcbf29ce484222325
+    for b in draw_icon(Face { level: .None, look }, ink) { hash = fnv_step(hash, b) }
+    for level in 0..102 { for b in draw_icon(Face { level: .Some(level.to_u8()), look }, ink) { hash = fnv_step(hash, b) } }
+    hash
+}
+
+test "every face has the pixels of the Rust version" {
+    assert digest_of_all_levels(.Idle, .Dark) == 429682894521151525
+    assert digest_of_all_levels(.Idle, .Light) == 429682894521151525
+    assert digest_of_all_levels(.Recording, .Dark) == 12319016134150586601
+    assert digest_of_all_levels(.Recording, .Light) == 1964497510205727281
+    assert digest_of_all_levels(.Paused, .Dark) == 431087094198126277
+    assert digest_of_all_levels(.Paused, .Light) == 14820710515328038653
+    assert digest_of_all_levels(.Offline, .Dark) == 6245093598058782499
+    assert digest_of_all_levels(.Offline, .Light) == 6245093598058782499
+}

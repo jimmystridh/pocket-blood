@@ -1,0 +1,182 @@
+/// The simulated access point, transfer socket and host WiFi.
+namespace pocket
+
+/// How long the access point takes from `WIFIO` to accepting a client.
+priv const AP_STARTUP: u64 = 1_000_000_000
+/// After a transfer connection closes, the device refuses new ones for a while.
+priv const RELISTEN: u64 = 2_000_000_000
+/// After the switch, the device repeats the size over Bluetooth.
+priv const SIZE_ECHO: u64 = 1_200_000_000
+/// `APP&U&WIFI` without a connection open hangs the device until it reports `SHUT`.
+priv const SHUT_AFTER: u64 = 14_000_000_000
+
+/// How a transfer connection ends once everything on it has been read.
+@derive(Copy, Eq)
+pub enum SimSocketEnd { Open, Closed, Reset }
+
+/// The client's end of a transfer connection.
+pub struct SimSocket { id: u64, data: Vec<u8> = [], read: u64 = 0, end: SimSocketEnd = .Open }
+
+pub struct SimAp {
+    status: WifiStatus = .Off
+    /// How many times the access point was raised.
+    starts: u32 = 0
+    up: bool = false
+    generation: u64 = 0
+    restarted: bool = false
+    client_joined: bool = false
+    connections_left: u64 = 0
+    listen_again_at: u64 = 0
+    /// The connection the next switch to WiFi uses.
+    open_socket: Option<u64> = .None
+    sockets: Vec<SimSocket> = []
+    /// How many transfer connections were attempted.
+    dials: u32 = 0
+    /// Every host WiFi call made, in order: `setup`, `prepare <ssid> <password>`, `join`, `leave`,
+    /// `restore`.
+    host_calls: Vec<str> = []
+}
+
+pub fn SimState.raise_ap(mut s: SimState) {
+    if s.setup.faults.ignored_wifi_ups > 0 {
+        s.setup.faults.ignored_wifi_ups -= 1
+        return
+    }
+    if s.ap.restarted && s.setup.faults.ignored_wifi_ups_after_restart > 0 {
+        s.setup.faults.ignored_wifi_ups_after_restart -= 1
+        return
+    }
+    s.ap.up = true
+    s.ap.restarted = false
+    s.ap.generation += 1
+    s.ap.starts += 1
+    s.ap.status = .Starting
+    s.ap.client_joined = false
+    s.ap.connections_left = Firmware.new(s.setup.firmware).files_per_ap_session()
+    s.ap.listen_again_at = 0
+    s.reply("MCU&WIFIO")
+    s.after(AP_STARTUP, .ApReady { generation: s.ap.generation })
+}
+
+pub fn SimState.lower_ap(mut s: SimState) {
+    s.ap.up = false
+    s.ap.restarted = true
+    s.ap.status = .Off
+    s.ap.client_joined = false
+    if s.ap.open_socket is .Some(id) { s.end_socket(id, .Closed) }
+    s.ap.open_socket = .None
+    s.reply("MCU&WIFIC")
+}
+
+pub fn SimState.end_socket(mut s: SimState, id: u64, end: SimSocketEnd) { for i in 0..s.ap.sockets.len() { if s.ap.sockets[i].id == id { s.ap.sockets[i].end = end } } }
+
+pub fn SimState.fill_socket(mut s: SimState, id: u64, bytes: [u8]) { for i in 0..s.ap.sockets.len() { if s.ap.sockets[i].id == id { s.ap.sockets[i].data.push_bytes(bytes) } } }
+
+/// Marks the running Bluetooth transfer as switched and gives its data, unless there is none.
+pub fn SimState.take_switchable(mut s: SimState) -> Option<Vec<u8>> {
+    match std.Option.take(mut s.transfer) {
+        .Some(t) => {
+            let data: Option<Vec<u8>> = if t.switched { .None } else { .Some(t.data.clone()) }
+            t.switched = true
+            s.transfer = .Some(move t)
+            move data
+        }
+        .None => .None
+    }
+}
+
+pub fn SimState.switch_to_wifi(mut s: SimState) {
+    let .Some(data) = s.take_switchable() else { return }
+    let .Some(conn) = s.conn_id() else { return }
+    s.reply("MCU&U&WIFI")
+    let .Some(socket) = std.Option.take(mut s.ap.open_socket) else {
+        s.after(SHUT_AFTER, .Shut { conn })
+        return
+    }
+    if s.setup.faults.silent_wifi_transfers > 0 {
+        s.setup.faults.silent_wifi_transfers -= 1
+        return
+    }
+    let reset = s.setup.faults.wifi_resets.try_remove(0)
+    let lost = take_first(mut s.setup.faults.lost_wifi_bytes)
+    let marker = s.setup.faults.missing_end_markers == 0
+    if !marker { s.setup.faults.missing_end_markers -= 1 }
+    s.after(SIZE_ECHO, .SendWifi { conn, socket, data: move data, reset, lost, marker })
+}
+
+pub fn SimState.send_wifi(mut s: SimState, conn: u64, socket: u64, data: Vec<u8>, reset: Option<WifiReset>, lost: Option<u64>, marker: bool) {
+    s.reply("MCU&U&${data.len()}")
+    if lost is .Some(bytes) {
+        let gap = data.len() / 2
+        s.fill_socket(socket, data[0..gap])
+        s.fill_socket(socket, data[std.num.min<u64>(gap + bytes, data.len())..])
+        s.fill_socket(socket, END_MARKER)
+    } else if reset is .Some(early) {
+        s.fill_socket(socket, data[0..std.num.min<u64>(early.after_bytes, data.len())])
+        s.end_socket(socket, if early.abort { .Reset } else { .Closed })
+    } else {
+        s.fill_socket(socket, data)
+        if marker { s.fill_socket(socket, END_MARKER) }
+        s.end_socket(socket, .Closed)
+    }
+    s.ap.listen_again_at = s.now + RELISTEN
+    s.transfer = .None
+    if s.conn_id() == .Some(conn) { s.reply("MCU&OFF") }
+}
+
+pub fn SimState.dial(mut s: SimState) -> Option<u64> {
+    s.ap.dials += 1
+    if !(s.ap.up && s.ap.client_joined && s.ap.connections_left > 0 && s.now >= s.ap.listen_again_at) { return .None }
+    s.ap.connections_left -= 1
+    let id = s.fresh_id()
+    s.ap.sockets.push(SimSocket { id })
+    s.ap.open_socket = .Some(id)
+    .Some(id)
+}
+
+/// What the client's next read of a transfer connection finds.
+pub enum SimRead { Data { bytes: Vec<u8> }, Closed, Reset, Wait { until: Option<u64> } }
+
+pub fn SimState.read_socket(mut s: SimState, id: u64, max: u64) -> SimRead {
+    for i in 0..s.ap.sockets.len() {
+        if s.ap.sockets[i].id == id {
+            let from = s.ap.sockets[i].read
+            let to = std.num.min<u64>(from + max, s.ap.sockets[i].data.len())
+            // What arrived before a reset is still delivered; the reset shows once it is read.
+            if to > from {
+                s.ap.sockets[i].read = to
+                return .Data { bytes: s.ap.sockets[i].data[from..to].to_vec() }
+            }
+            match s.ap.sockets[i].end {
+                .Closed => return .Closed
+                .Reset => return .Reset
+                .Open => return .Wait { until: if s.schedule.len() > 0 { .Some(s.schedule[0].at) } else { .None } }
+            }
+        }
+    }
+    .Closed
+}
+
+pub fn SimState.close_socket(mut s: SimState, id: u64) {
+    s.ap.sockets.retain { socket => socket.id != id }
+    if s.ap.open_socket == .Some(id) { s.ap.open_socket = .None }
+}
+
+/// Notes a `join`, unless it only goes on with the last one.
+pub fn SimState.note_join(mut s: SimState) {
+    let calls = s.ap.host_calls.len()
+    if calls == 0 || s.ap.host_calls[calls - 1] != "join" { s.ap.host_calls.push("join") }
+}
+
+/// Joins this machine to the access point, if it is waiting for a client.
+pub fn SimState.join(mut s: SimState) -> bool {
+    if !(s.ap.up && s.ap.status == .WaitingForClient) { return false }
+    s.ap.client_joined = true
+    s.ap.status = .ClientJoined
+    true
+}
+
+pub fn SimState.leave(mut s: SimState) {
+    s.ap.client_joined = false
+    if s.ap.up { s.ap.status = .WaitingForClient }
+}
