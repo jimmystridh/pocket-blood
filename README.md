@@ -17,7 +17,7 @@ socket, so commands of either version work with an agent of the other.
 
 ## Build
 
-Needs Blood 0.0.23 and the Xcode command line tools.
+Needs Blood 0.0.24 and the Xcode command line tools.
 
 ```sh
 mkdir -p build
