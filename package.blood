@@ -1,0 +1,2 @@
+/// The program of this workspace. Naming it here lets `pocket_tray` use `pocket_cli` as a library too.
+Package { name: "pocket_workspace", entry: "pocket_cli.main" }

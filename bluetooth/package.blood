@@ -1,7 +1,6 @@
 /// A Pocket over Bluetooth, through CoreBluetooth.
 Package {
     name: "pocket_ble"
-    entry: "pocket_ble.main"
     deps: [Dep { name: "pocket", allow_ffi: true }, Dep { name: "objc", allow_ffi: true }]
     ffi: Ffi {
         symbols: [

@@ -9,6 +9,7 @@ socket, so commands of either version work with an agent of the other.
 |---|---|
 | `pocket/` | The library: protocol, sessions, downloads, store, repair, WiFi transfer, agent, and a simulated device |
 | `bluetooth/` | CoreBluetooth, behind the library's `Radio` and `Gatt` services |
+| `scan/` | A small program that shows whether Bluetooth works, without connecting to a Pocket |
 | `cli/` | The `pocket` command |
 | `tray/` | The menu bar app |
 | `tray-bundle/` | Makes `Pocket Tray.app` |
@@ -17,7 +18,7 @@ socket, so commands of either version work with an agent of the other.
 
 ## Build
 
-Needs Blood 0.0.24 and the Xcode command line tools.
+Needs Blood 0.0.26 and the Xcode command line tools.
 
 ```sh
 mkdir -p build

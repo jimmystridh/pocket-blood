@@ -1,4 +1,4 @@
 Workspace {
-    members: ["pocket", "bluetooth", "cli", "tray", "tray-bundle", "bench", "vendor/objc", "vendor/toml"]
-    toolchain: "0.0.24"
+    members: ["pocket", "bluetooth", "scan", "cli", "tray", "tray-bundle", "bench", "vendor/objc", "vendor/toml"]
+    toolchain: "0.0.26"
 }

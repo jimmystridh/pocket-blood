@@ -1,0 +1,7 @@
+/// A program that shows whether Bluetooth works, without connecting to a Pocket.
+Package {
+    name: "pocket_scan"
+    entry: "pocket_scan.main"
+    deps: [Dep { name: "pocket", allow_ffi: true }, Dep { name: "pocket_ble", allow_ffi: true }]
+    ffi: Ffi {}
+}
