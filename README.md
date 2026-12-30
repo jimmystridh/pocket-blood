@@ -14,11 +14,11 @@ socket, so commands of either version work with an agent of the other.
 | `tray/` | The menu bar app |
 | `tray-bundle/` | Makes `Pocket Tray.app` |
 | `bench/` | Workloads for comparing with the Rust version, and an agent for a simulated device |
-| `vendor/` | Blood's `objc` and `toml` packages |
+| `vendor/` | Blood 0.0.27's `objc` and `toml` packages |
 
 ## Build
 
-Needs Blood 0.0.26 and the Xcode command line tools.
+Needs Blood 0.0.27 and the Xcode command line tools.
 
 ```sh
 mkdir -p build
@@ -57,6 +57,8 @@ through the menu and quits.
 ```sh
 blood test pocket        # or bluetooth, cli, tray, tray-bundle
 ```
+
+The vendored Objective-C test uses the installed compiler and standard library to check a temporary package against `vendor/objc`. Run `blood test` from the workspace root to include it.
 
 Nothing in these tests needs a device, Bluetooth, WiFi or the user's files. Four more run against a real
 Pocket, and pass without doing anything unless `POCKET_HW=1`. They only read from the device. Quit

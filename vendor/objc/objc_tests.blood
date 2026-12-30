@@ -641,53 +641,6 @@ test "live Darwin try_c_fn passes null context (arg 0) without trapping" {
     }
 }
 
-priv fn objc_skip_std_dir(name: str) -> bool {
-    name == "compress" || name == "cli" || name == "ws" || name == "perf" || name == "sim" || name == "url" || name == "bigint" || name == "hot"
-}
-
-priv fn objc_skip_std_file(name: str) -> bool {
-    name == "bigint.blood" || name == "draw.blood" || name == "tape.blood" || name == "gen.blood"
-        || name == "hot.blood"
-        || name == "url.blood" || name == "uuid.blood" || name == "fs_ops.blood"
-}
-
-priv fn objc_skip_std_test_file(name: str) -> bool {
-    name == "fs_contract.blood" || name == "host_helpers.blood"
-        || name == "layers.blood" || name == "memfs.blood"
-}
-
-priv fn objc_skip_std_map_file(name: str) -> bool {
-    name == "ordered.blood" || name == "secure.blood"
-}
-
-@derive(Copy)
-priv enum ObjcStdDir { Root, Test, Map, Other }
-
-priv fn objc_copy_std_tree(src_dir: str, dst_dir: str, dir: ObjcStdDir) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.make_dir_all(dst_dir)?
-    for entry: std.sys.DirEntry in std.sys.Fs.list(src_dir)? {
-        if entry.name == "." || entry.name == ".." { continue }
-        let from: str = "$src_dir/${entry.name}"
-        let to: str = "$dst_dir/${entry.name}"
-        if entry.kind is std.sys.FileKind.Dir {
-            if !(dir is .Root && objc_skip_std_dir(entry.name)) {
-                let next: ObjcStdDir = if dir is .Root { if entry.name == "test" { ObjcStdDir.Test } else if entry.name == "map" { ObjcStdDir.Map } else { ObjcStdDir.Other } } else { ObjcStdDir.Other }
-                objc_copy_std_tree(from, to, next)?
-            }
-        } else if entry.kind is std.sys.FileKind.File {
-            if entry.name.ends_with(".blood")
-                && !entry.name.ends_with("_tests.blood")
-                && entry.name != "tests.blood"
-                && entry.name != "package.blood"
-                && !(dir is .Root && objc_skip_std_file(entry.name))
-                && !(dir is .Test && objc_skip_std_test_file(entry.name))
-                && !(dir is .Map && objc_skip_std_map_file(entry.name)) {
-                std.sys.Fs.write(to, std.sys.Fs.read(from)?)?
-            }
-        }
-    }
-}
-
 priv fn objc_copy_pkg(src_dir: str, dst_dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(dst_dir)?
     for entry: std.sys.DirEntry in std.sys.Fs.list(src_dir)? {
@@ -696,17 +649,6 @@ priv fn objc_copy_pkg(src_dir: str, dst_dir: str) needs { std.sys.Fs } fails { s
             std.sys.Fs.write("$dst_dir/${entry.name}", std.sys.Fs.read("$src_dir/${entry.name}")?)?
         }
     }
-}
-
-priv fn objc_find_repo_root() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    for base: str in [".", "..", "../.."] {
-        if std.sys.Fs.exists("$base/std/package.blood")?
-            && std.sys.Fs.exists("$base/pkg/objc/package.blood")?
-            && std.sys.Fs.exists("$base/pkg/objc/objc.blood")? {
-            return std.sys.Fs.resolve(base)?
-        }
-    }
-    ""
 }
 
 priv fn objc_test_compiler() -> str needs { std.sys.Env } {
@@ -729,7 +671,6 @@ priv fn objc_run_blood(compiler: str, db: str, cwd: str, verb: str, flag: str, t
         if kv.starts_with("BLOOD_STD_STORE=") || kv.starts_with("BLOOD_CALLS=") || kv.starts_with("BLOOD_DB=") { continue }
         envp.push(kv.clone())
     }
-    envp.push("BLOOD_STD_STORE=0")
     envp.push("BLOOD_CALLS=off")
     cmd.env = .Some(envp)
     std.sys.Process.run_status(cmd)?
@@ -753,21 +694,18 @@ test "external package rejects out-of-order and direct pool token operations whi
     provide { std.os.Libc, std.sys.ProcSys, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
         let compiler: str = objc_test_compiler()
         assert compiler.len() > 0u64
-        let repo_root: str = objc_find_repo_root()?
-        assert repo_root.len() > 0u64
+        let source = std.sys.Fs.resolve("vendor/objc")?
 
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("objc-pool-pop")?
         defer std.r#test.TempDir.close_quiet(move td)
         let ws: str = td.join("ws")?
         let db: str = td.join("db")?
 
-        objc_copy_std_tree("$repo_root/std", "$ws/std", ObjcStdDir.Root)?
-        std.sys.write_text("$ws/std/package.blood", "Package { name: \"std\", trust: .Std, batches: [Batch { name: \"std\", include: [\"std/\"] }] }\n")?
-        objc_copy_pkg("$repo_root/pkg/objc", "$ws/pkg/objc")?
-        std.sys.write_text("$ws/workspace.blood", "Workspace { members: [\"std\", \"pkg/objc\", \"caller\"] }\n")?
+        objc_copy_pkg(source, "$ws/pkg/objc")?
+        std.sys.write_text("$ws/workspace.blood", "Workspace { members: [\"pkg/objc\", \"caller\"] }\n")?
 
         std.sys.Fs.make_dir_all("$ws/caller")?
-        std.sys.write_text("$ws/caller/package.blood", "Package { name: \"caller\", deps: [Dep { name: \"objc\", allow_ffi: true }], batches: [Batch { name: \"caller\", include: [\"caller/\"] }] }\n")?
+        std.sys.write_text("$ws/caller/package.blood", "Package { name: \"caller\", deps: [Dep { name: \"objc\", allow_ffi: true }] }\n")?
         let ok_src: str = std.text.join([
             "namespace caller;",
             "",
