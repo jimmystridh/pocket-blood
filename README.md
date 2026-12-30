@@ -14,11 +14,11 @@ socket, so commands of either version work with an agent of the other.
 | `tray/` | The menu bar app |
 | `tray-bundle/` | Makes `Pocket Tray.app` |
 | `bench/` | Workloads for comparing with the Rust version, and an agent for a simulated device |
-| `vendor/` | Blood 0.0.27's `objc` and `toml` packages |
+| `vendor/` | Blood 0.0.28's `objc` and `toml` packages |
 
 ## Build
 
-Needs Blood 0.0.27 and the Xcode command line tools.
+Needs Blood 0.0.28 and the Xcode command line tools.
 
 ```sh
 mkdir -p build
