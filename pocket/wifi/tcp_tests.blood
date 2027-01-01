@@ -8,7 +8,7 @@ priv fn read_words(socket: SocketId, max: u64, wait: u64) -> str needs { Transfe
 }
 
 test "a connection delivers what was sent, waits for more, and tells its end" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.os.Libc } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
         defer std.sys.Net.close_quiet(move listener)
         provide { TransferSocket.Tcp(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), SECOND) } {
@@ -30,7 +30,7 @@ test "a connection delivers what was sent, waits for more, and tells its end" {
 }
 
 test "a file arrives over TCP whole, with its marker" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.Log.Null, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.os.Libc, std.Log.Null, std.tasks.Tasks = std.tasks.PoolTasks } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
         defer std.sys.Net.close_quiet(move listener)
         let size: u64 = 3_000_000
@@ -61,7 +61,7 @@ priv fn send_file(device: std.os.Fd, size: u64) -> bool needs { std.sys.Net } {
 }
 
 test "a refused connection says so" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.os.Libc } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
         let port = std.sys.Net.local_port(listener) catch { _ => 0 }
         std.sys.Net.close_quiet(move listener)

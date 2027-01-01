@@ -16,7 +16,7 @@ priv const UP_ONE_LINE: str = "\x1b[1A"
 
 /// The terminal. Without one (stdin is not a terminal) nothing can be asked, and questions fail
 /// with how to answer them up front.
-pub layer Prompter.Terminal(interactive: bool): Prompter needs { std.sys.Stdio, std.sys.Tty, Interrupts } {
+pub layer Prompter.Terminal(interactive: bool): Prompter needs { std.sys.Stdio, std.sys.Tty, std.os.Libc, Interrupts } {
     fn confirm(question: str, default: bool) -> bool fails { Failure } {
         if !interactive { fail failure("$question: cannot ask without a terminal; pass --yes to go ahead") }
         write_err("$question ${if default { "[Y/n]" } else { "[y/N]" }} ")
@@ -64,7 +64,7 @@ priv fn read_line() -> str needs { std.sys.Stdio } fails { Failure } {
 priv fn ends_line(typed: [u8]) -> bool { typed.len > 0 && typed[typed.len - 1] == '\n' }
 
 /// One key: y, n, or Enter for `default`.
-priv fn read_yes_or_no(default: bool) -> bool needs { std.sys.Stdio, std.sys.Tty } fails { Failure } {
+priv fn read_yes_or_no(default: bool) -> bool needs { std.sys.Stdio, std.sys.Tty, std.os.Libc } fails { Failure } {
     let stdin = std.os.from_raw(0i32)
     defer { let _ = std.os.into_raw(move stdin) }
     let mode = std.sys.Tty.raw_mode(stdin) catch { e => fail io_failure("could not read the answer", e) }

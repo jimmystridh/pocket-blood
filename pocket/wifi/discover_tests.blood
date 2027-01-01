@@ -28,7 +28,7 @@ priv fn loopback_listener() -> std.os.Fd needs { std.sys.Net } fails { std.sys.I
 priv fn sweep_of(first: u16, last: u16) -> ScanOptions { ScanOptions { first, last, timeout: 500 * MILLISECOND, workers: 4 } }
 
 test "a listening port is found among closed ones" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.os.Libc } {
         let listener = loopback_listener()?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
@@ -40,7 +40,7 @@ test "a listening port is found among closed ones" {
 }
 
 test "a closed port is a clean negative" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.os.Libc } {
         let listener = loopback_listener()?
         let port = std.sys.Net.local_port(listener) catch { _ => 0 }
         std.sys.Net.close_quiet(move listener)
@@ -51,7 +51,7 @@ test "a closed port is a clean negative" {
 }
 
 test "open ports come back ascending" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.os.Libc } {
         let one = loopback_listener()?
         defer std.sys.Net.close_quiet(move one)
         let two = loopback_listener()?
@@ -67,7 +67,7 @@ test "open ports come back ascending" {
 }
 
 test "a sweep that is asked to stop ends" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.os.Libc } {
         let asked: u64 = 0
         let outcome = try {
             let _ = scan_ports(std.sys.Ipv4Addr.LOCALHOST, sweep_of(1, 65_535), { _ => }, { => asked += 1; asked == 3 })?

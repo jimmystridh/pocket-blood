@@ -9,7 +9,7 @@ pub const DIAL_TIMEOUT: u64 = 3_000_000_000
 
 /// Dials `address` ([[transfer_socket_address]] for a real device) over TCP, for up to `timeout`
 /// ([[DIAL_TIMEOUT]]). A [[SocketId]] is the connection's file descriptor.
-pub layer TransferSocket.Tcp(address: std.sys.SocketAddr, timeout: u64): TransferSocket needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub layer TransferSocket.Tcp(address: std.sys.SocketAddr, timeout: u64): TransferSocket needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } {
     fn dial() -> SocketId fails { std.sys.IoError } { dial_transfer_socket(address, timeout)? }
     fn read(socket: SocketId, max: u64, deadline: u64) -> SocketRead fails { std.sys.IoError } {
         let fd = std.os.from_raw(socket.raw.to_i32())

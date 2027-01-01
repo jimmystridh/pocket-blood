@@ -30,12 +30,12 @@ pub fn main() -> u8 {
 }
 
 /// How wide the help is: the terminal, or `COLUMNS`, at most 100 characters.
-priv fn output_width() -> u64 needs { std.sys.Tty, std.sys.Env } {
+priv fn output_width() -> u64 needs { std.sys.Tty, std.sys.Env, std.os.Libc } {
     for fd in [STDERR, 1i32, STDIN] { if terminal_width(fd) is .Some(columns) { return std.num.min<u64>(columns, HELP_WIDTH) } }
     std.num.min<u64>(parse_whole(std.sys.Env.var("COLUMNS") ?? "") ?? USUAL_WIDTH, HELP_WIDTH)
 }
 
-priv fn terminal_width(fd: i32) -> Option<u64> needs { std.sys.Tty } {
+priv fn terminal_width(fd: i32) -> Option<u64> needs { std.sys.Tty, std.os.Libc } {
     let stream = std.os.from_raw(fd)
     defer { let _ = std.os.into_raw(move stream) }
     let size = std.sys.Tty.winsize(stream) catch { _ => return .None }
@@ -46,7 +46,7 @@ priv fn terminal_width(fd: i32) -> Option<u64> needs { std.sys.Tty } {
 /// which nothing touches before a command looks for a device.
 pub bundle MachineServices = {
     pocket.Radio, pocket.Gatt, pocket.TransferSocket, pocket.HostSystem, pocket.ManualPrompt, pocket.UnixSockets, RunningAgent, Prompter, Interrupts,
-    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Random, std.tasks.Tasks, std.Log
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Random, std.tasks.Tasks, std.Log, std.os.Libc
 }
 
 /// Picks how this machine joins the device's WiFi, should the command need that.

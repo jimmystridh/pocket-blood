@@ -121,13 +121,13 @@ pub layer Bench.Scripted: Bench, Prompter, Interrupts, pocket.HostSystem, Runnin
 }
 
 /// Files in memory, a clock that only waits move, and programs that do nothing.
-pub layer TestMachine = { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.Log.Null, Bench.Scripted }
+pub layer TestMachine = { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.Log.Null, std.os.Libc, Bench.Scripted }
 
 /// The same with real files and programs, for what those decide: file permissions and `--exec`.
-pub layer RealFilesMachine = { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.Log.Null, Bench.Scripted }
+pub layer RealFilesMachine = { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.Log.Null, std.os.Libc, Bench.Scripted }
 
 pub bundle DeviceServices = { pocket.Radio, pocket.SimDevice, pocket.Gatt, pocket.TransferSocket, pocket.HostWifi }
-pub bundle TestServices = { DeviceServices, Bench, Prompter, Interrupts, pocket.HostSystem, RunningAgent, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.Log }
+pub bundle TestServices = { DeviceServices, Bench, Prompter, Interrupts, pocket.HostSystem, RunningAgent, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.Log, std.os.Libc }
 
 /// The radio, with the planned steps happening to the device while it waits.
 pub layer Radio.Eventful: pocket.Radio needs { pocket.Radio, pocket.SimDevice, Bench, std.sys.Clock } {

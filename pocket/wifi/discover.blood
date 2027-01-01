@@ -74,7 +74,7 @@ priv struct Sweep { scan: PortScan, probes: Vec<Probe> = [] }
 
 /// Sweeps `host` for listening TCP sockets, calling `on_open` for each as it is found. `should_stop` is
 /// asked throughout; once it says so the sweep fails with [[WifiStopped]].
-pub fn scan_ports(host: std.sys.Ipv4Addr, options: ScanOptions, on_open: u16 -> (), should_stop: () -> bool) -> PortScan needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WifiStopped } {
+pub fn scan_ports(host: std.sys.Ipv4Addr, options: ScanOptions, on_open: u16 -> (), should_stop: () -> bool) -> PortScan needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { WifiStopped } {
     let scanned: u64 = if options.first <= options.last { (options.last - options.first).to_u64() + 1 } else { 0 }
     let sweep = Sweep { scan: PortScan { host, scanned } }
     let poller = std.sys.Poll.open() catch { e => return sweep.failed("could not watch for connections: ${io_message(e)}") }
@@ -125,7 +125,7 @@ priv fn Sweep.refused(mut s: Sweep, port: u16, error: std.sys.IoError) {
 }
 
 /// Starts connecting to `port`.
-priv fn Sweep.probe(mut s: Sweep, mut poller: std.sys.Poller, port: u16, timeout: u64, on_open: u16 -> ()) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn Sweep.probe(mut s: Sweep, mut poller: std.sys.Poller, port: u16, timeout: u64, on_open: u16 -> ()) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } {
     let started = std.sys.Net.connect_start(std.sys.SocketAddr.v4(s.scan.host, port)) catch { e => {
         s.refused(port, e)
         return
@@ -148,7 +148,7 @@ priv fn Sweep.probe(mut s: Sweep, mut poller: std.sys.Poller, port: u16, timeout
 }
 
 /// Takes the probe of `port` out of the sweep, its socket no longer watched.
-priv fn Sweep.take_probe(mut s: Sweep, mut poller: std.sys.Poller, port: u64) -> Option<std.os.Fd> needs { std.sys.Poll } {
+priv fn Sweep.take_probe(mut s: Sweep, mut poller: std.sys.Poller, port: u64) -> Option<std.os.Fd> needs { std.sys.Poll, std.os.Libc } {
     for i in 0..s.probes.len() {
         if s.probes[i].port.to_u64() == port {
             let socket = s.probes[i].socket
@@ -161,7 +161,7 @@ priv fn Sweep.take_probe(mut s: Sweep, mut poller: std.sys.Poller, port: u64) ->
 }
 
 /// The attempt at `port` succeeded or failed.
-priv fn Sweep.settle(mut s: Sweep, mut poller: std.sys.Poller, port: u64, on_open: u16 -> ()) needs { std.sys.Net, std.sys.Poll } {
+priv fn Sweep.settle(mut s: Sweep, mut poller: std.sys.Poller, port: u64, on_open: u16 -> ()) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     match s.take_probe(mut poller, port) {
         .Some(fd) => {
             let refusal: Option<std.sys.IoError> = try { std.sys.Net.connect_finish(fd)?; .None } catch { e => .Some(e) }
@@ -175,11 +175,11 @@ priv fn Sweep.settle(mut s: Sweep, mut poller: std.sys.Poller, port: u64, on_ope
     }
 }
 
-priv fn Sweep.drop_expired(mut s: Sweep, mut poller: std.sys.Poller, now: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn Sweep.drop_expired(mut s: Sweep, mut poller: std.sys.Poller, now: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let expired: Vec<u16> = [probe.port for probe in s.probes if probe.gives_up_at <= now]
     for port in expired { match s.take_probe(mut poller, port.to_u64()) { .Some(fd) => std.sys.Net.close_quiet(move fd), .None => {} } }
 }
 
-priv fn Sweep.abandon_probes(mut s: Sweep) needs { std.sys.Net } {
+priv fn Sweep.abandon_probes(mut s: Sweep) needs { std.sys.Net, std.os.Libc } {
     while s.probes.try_pop() is .Some(probe) { std.sys.Net.close_quiet(std.os.from_raw(probe.socket)) }
 }
